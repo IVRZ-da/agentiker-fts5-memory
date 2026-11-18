@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Pre-Commit Hook fuer agentiker-fts5-memory.
+
+Blockierend:
+   1. Secret-/Token-Muster im Commit
+   2. Merge-Conflict-Marker
+   3. Trailing Whitespace (git diff --cached --check)
+   4. Syntax-Check (ast.parse auf alle geaenderten .py)
+   5. pytest (tests/)
+
+Warnend (kein Abbruch):
+   6. Version-Consistency plugin.yaml / pyproject.toml / CHANGELOG.md
+   7. CHANGELOG nicht aktualisiert, obwohl Code sich aendert
+
+Installation:  git config core.hooksPath .githooks
+Umgehen:      SKIP_PRECOMMIT=1 git commit ...   (oder --no-verify, nur im Notfall)
+"""
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SECRET_PATTERNS = [
+    (r"(?i)\b(api[_-]?key|secret|token|passwd|password)\s*[:=]\s*['\"][A-Za-z0-9_\-]{16,}", "moeglicher Secret-Wert"),
+    (r"ghp_[A-Za-z0-9]{30,}", "GitHub-Token"),
+    (r"sk-[A-Za-z0-9]{20,}", "OpenAI-artiger Key"),
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "Private Key"),
+    (r"(?i)bearer\s+[A-Za-z0-9\-._~+/]{30,}", "Bearer-Token"),
+]
+CONFLICT = re.compile(r"^(<{7}|={7}|>{7})( |$)", re.M)
+
+
+def run(cmd: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def staged_files() -> list[Path]:
+    code, out = run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"])
+    return [ROOT / line for line in out.splitlines() if line.strip()] if code == 0 else []
+
+
+def check_secrets(files: list[Path], errors: list[str]) -> None:
+    for path in files:
+        if not path.is_file() or path.suffix in {".db", ".png", ".jpg", ".ico"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for pattern, label in SECRET_PATTERNS:
+            if re.search(pattern, text):
+                errors.append(f"Secret-Verdacht ({label}) in {path.relative_to(ROOT)}")
+
+
+def check_conflicts(files: list[Path], errors: list[str]) -> None:
+    for path in files:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if CONFLICT.search(text):
+            errors.append(f"Merge-Conflict-Marker in {path.relative_to(ROOT)}")
+
+
+def check_syntax(files: list[Path], errors: list[str]) -> None:
+    for path in files:
+        if path.suffix != ".py" or not path.is_file():
+            continue
+        try:
+            ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError as exc:
+            errors.append(f"Syntaxfehler in {path.relative_to(ROOT)}:{exc.lineno}: {exc.msg}")
+
+
+def check_versions(warnings: list[str]) -> None:
+    versions = {}
+    pyproject = ROOT / "pyproject.toml"
+    plugin_yaml = ROOT / "plugin.yaml"
+    changelog = ROOT / "CHANGELOG.md"
+    if pyproject.is_file():
+        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.M)
+        if match:
+            versions["pyproject.toml"] = match.group(1)
+    if plugin_yaml.is_file():
+        match = re.search(r"^version:\s*(\S+)", plugin_yaml.read_text(encoding="utf-8"), re.M)
+        if match:
+            versions["plugin.yaml"] = match.group(1).strip("\"'")
+    if changelog.is_file():
+        match = re.search(r"^##\s*\[([0-9]+\.[0-9]+\.[0-9]+)\]",
+                          changelog.read_text(encoding="utf-8"), re.M)
+        if match:
+            versions["CHANGELOG.md"] = match.group(1)
+    if len(set(versions.values())) > 1:
+        warnings.append("Versionen laufen auseinander: "
+                        + ", ".join(f"{k}={v}" for k, v in versions.items()))
+
+
+def main() -> int:
+    files = staged_files()
+    if not files:
+        return 0
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    check_secrets(files, errors)
+    check_conflicts(files, errors)
+    check_syntax(files, errors)
+    check_versions(warnings)
+
+    code, out = run(["git", "diff", "--cached", "--check"])
+    if code != 0:
+        errors.append(f"Whitespace/EOF-Probleme:\n{out}")
+
+    if any(p.suffix == ".py" and p.is_file() for p in files) and (ROOT / "tests").is_dir():
+        code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x", "--no-header"])
+        if code != 0:
+            errors.append(f"pytest fehlgeschlagen:\n{out[-1500:]}")
+
+    if any(p.name in {"store.py", "__init__.py", "importer.py"} for p in files):
+        changelog = ROOT / "CHANGELOG.md"
+        if changelog.is_file() and changelog not in files:
+            warnings.append("Code geaendert, CHANGELOG.md nicht — bitte pruefen")
+
+    for warning in warnings:
+        print(f"  ⚠️  {warning}")
+    if errors:
+        print("\n🔴 Commit abgebrochen:")
+        for error in errors:
+            print(f"  - {error}")
+        return 1
+    print(f"  ✓ pre-commit ok ({len(files)} Dateien)")
+    return 0
+
+
+if __name__ == "__main__":
+    if __import__("os").environ.get("SKIP_PRECOMMIT") == "1":
+        sys.exit(0)
+    sys.exit(main())
