@@ -1,0 +1,272 @@
+"""agentiker-fts5-memory — Hermes memory provider auf SQLite-FTS5-Basis.
+
+Zero-Token-Prinzip: beim Schreiben und beim Lesen wird kein LLM aufgerufen.
+BM25 liefert die Rangfolge, das Budget ist hart gedeckelt.
+
+Aktivierung: `memory.provider: fts5_memory` in ~/.hermes/config.yaml.
+Ersetzt den externen Provider (z.B. honcho); die built-in MEMORY.md bleibt unberuehrt.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any, Optional
+
+try:  # als Paket geladen (Hermes)
+    from .store import DEFAULT_DB, Store, build_match_query
+except ImportError:  # standalone (Tests, direkter Import)
+    from store import DEFAULT_DB, Store, build_match_query  # type: ignore
+
+logger = logging.getLogger(__name__)
+
+PLUGIN_VERSION = "0.1.0"
+INDICATOR = "FTS5"
+
+DEFAULTS = {
+    "enabled": True,
+    "prefetchTokens": 400,
+    "maxHits": 6,
+    "minScore": 0.0,
+    "dbPath": DEFAULT_DB,
+    "snippetChars": 300,
+    "includeSources": "",  # kommasepariert, leer = alle
+}
+
+
+def _load_settings() -> dict[str, Any]:
+    """Liest memory.fts5Memory aus config.yaml; jeder Fehler faellt auf Defaults zurueck."""
+    cfg = dict(DEFAULTS)
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        raw = load_config_readonly() or {}
+        section = (raw.get("memory") or {}).get("fts5Memory") or {}
+        if isinstance(section, dict):
+            for key, value in section.items():
+                if key in cfg and value is not None:
+                    cfg[key] = value
+    except Exception:  # Konfiguration ist optional
+        pass
+    # Umgebung ueberschreibt Config (praktisch fuer Tests)
+    for key, env in (("dbPath", "FTS5_MEMORY_DB"), ("prefetchTokens", "FTS5_MEMORY_TOKENS"),
+                     ("maxHits", "FTS5_MEMORY_MAX_HITS")):
+        val = os.environ.get(env)
+        if val:
+            cfg[key] = int(val) if key != "dbPath" else val
+    return cfg
+
+
+def _truncate(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rsplit(" ", 1)[0] + "…"
+
+
+class Fts5MemoryProvider:
+    """MemoryProvider-Implementierung. Haelt genau eine Store-Instanz pro Agent."""
+
+    def __init__(self, settings: Optional[dict[str, Any]] = None):
+        self._settings = settings or _load_settings()
+        self._store: Optional[Store] = None
+        self._session_id = ""
+        self._turns = 0
+        self._last_hits = 0
+
+    # ------------------------------------------------------------ ABC-Vertrag
+    @property
+    def name(self) -> str:
+        return "fts5_memory"
+
+    def is_available(self) -> bool:
+        if not self._settings.get("enabled", True):
+            return False
+        try:
+            self._store_instance()
+            return True
+        except Exception as exc:  # pragma: no cover - Umgebungsfehler
+            logger.debug("fts5_memory nicht verfuegbar: %s", exc)
+            return False
+
+    def unavailable_reason(self) -> str:
+        if not self._settings.get("enabled", True):
+            return "fts5Memory.enabled ist false"
+        return "SQLite-Datei nicht beschreibbar"
+
+    def initialize(self, session_id: str, **kwargs) -> None:
+        self._session_id = session_id or ""
+        try:
+            stats = self._store_instance().stats()
+            logger.debug("fts5_memory: %s Eintraege (%s)", stats["entries"], stats["db_path"])
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory initialize: %s", exc)
+
+    def identity_signature(self) -> dict[str, Any]:
+        return {"provider": "fts5_memory", "version": PLUGIN_VERSION, "indicator": INDICATOR}
+
+    def shutdown(self) -> None:
+        if self._store is not None:
+            self._store.close()
+            self._store = None
+
+    # ------------------------------------------------------------- Prompt-Teil
+    def system_prompt_block(self) -> str:
+        """Bewusst klein: laeuft in jedem Turn mit."""
+        try:
+            total = self._store_instance().stats()["entries"]
+        except Exception:
+            total = 0
+        if not total:
+            return ""
+        return (f"FTS5-Memory aktiv ({total} Eintraege). Fuer exakte Fakten (Ports, Pfade, "
+                f"Unit-Namen, Regeln) fts5_memory_search nutzen — schneller und verlaesslicher "
+                f"als Raten.")
+
+    def prefetch(self, query: str, *, session_id: str = "") -> str:
+        """BM25-Suche mit hartem Budget. Leerer String = kein Kontext, keine Tokens."""
+        if not self._settings.get("enabled", True):
+            return ""
+        budget_tokens = int(self._settings.get("prefetchTokens", 400))
+        if budget_tokens <= 0:
+            return ""
+        try:
+            hits = self._store_instance().search(
+                query, limit=int(self._settings.get("maxHits", 6)))
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory prefetch: %s", exc)
+            return ""
+        min_score = float(self._settings.get("minScore", 0.0) or 0.0)
+        if min_score:
+            hits = [h for h in hits if h["score"] <= min_score]
+        include = (self._settings.get("includeSources") or "").strip()
+        if include:
+            allowed = {s.strip() for s in include.split(",") if s.strip()}
+            hits = [h for h in hits if h["source"] in allowed]
+        if not hits:
+            self._last_hits = 0
+            return ""
+
+        snippet = int(self._settings.get("snippetChars", 300))
+        budget_chars = budget_tokens * 4
+        lines, used = ["<fts5-memory>"], len("<fts5-memory>")
+        for hit in hits:
+            scope = hit.get("scope") or hit.get("source") or "memory"
+            line = f"- [{scope}] {_truncate(hit['content'], snippet)}"
+            if used + len(line) + 1 > budget_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        if len(lines) == 1:
+            self._last_hits = 0
+            return ""
+        lines.append("</fts5-memory>")
+        self._last_hits = len(lines) - 2
+        return "\n".join(lines)
+
+    def recall_status(self):
+        try:
+            from agent.memory_provider import RecallStatus
+        except Exception:  # pragma: no cover
+            return None
+        if not self._last_hits:
+            return None
+        return RecallStatus(provider_label=INDICATOR, count=self._last_hits, glyph="⌕")
+
+    def sync_turn(self, *args, **kwargs) -> None:
+        """Bewusst leer: Turn-Texte sind Rauschen. Persistenz laeuft ueber on_memory_write
+        oder das Tool fts5_memory_add."""
+        self._turns += 1
+
+    def on_memory_write(self, action: str, target: str, content: str,
+                        metadata: Optional[dict[str, Any]] = None) -> None:
+        """Spiegelt Writes des built-in memory-Tools in den Index."""
+        try:
+            if action in {"add", "patch"} and content:
+                self._store_instance().add(content, source=target or "memory",
+                                           origin="memory.md", scope=target or "")
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory on_memory_write: %s", exc)
+
+    # ------------------------------------------------------------------- Tools
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        def schema(name: str, description: str, props: dict[str, Any],
+                   required: list[str] | None = None) -> dict[str, Any]:
+            return {"name": name, "description": description,
+                    "parameters": {"type": "object", "properties": props,
+                                   "required": required or []}}
+
+        return [
+            schema("fts5_memory_search",
+                   "Exakte Volltextsuche im lokalen FTS5-Memory (BM25). Nutze es fuer Ports, "
+                   "Pfade, systemd-Unit-Namen, Regeln und fruehere Fakten statt zu raten.",
+                   {"query": {"type": "string", "description": "Suchbegriffe, Freitext"},
+                    "limit": {"type": "integer", "description": "Treffer (default 6)"},
+                    "scope": {"type": "string", "description": "optional: nur ein Scope/Skill"}},
+                   ["query"]),
+            schema("fts5_memory_add",
+                   "Speichert einen Fakt idempotent im FTS5-Memory (Dedupe ueber Inhalts-Hash).",
+                   {"content": {"type": "string", "description": "Der Fakt, ein bis drei Saetze"},
+                    "scope": {"type": "string", "description": "optional: Thema/Skill"},
+                    "source": {"type": "string", "description": "manual|skill|reference|memory"}},
+                   ["content"]),
+            schema("fts5_memory_list",
+                   "Listet die zuletzt gespeicherten Eintraege (chronologisch).",
+                   {"limit": {"type": "integer"}, "scope": {"type": "string"}}),
+            schema("fts5_memory_forget",
+                   "Loescht einen Eintrag per ID (siehe fts5_memory_search/list).",
+                   {"id": {"type": "integer"}}, ["id"]),
+            schema("fts5_memory_stats",
+                   "Zeigt Anzahl, Quellen, Scopes und Dateigroesse des FTS5-Memory.", {}),
+        ]
+
+    def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
+        try:
+            store = self._store_instance()
+            if tool_name == "fts5_memory_search":
+                hits = store.search(str(args.get("query", "")),
+                                    limit=int(args.get("limit", self._settings.get("maxHits", 6))),
+                                    scope=str(args.get("scope", "") or ""))
+                if not hits:
+                    return json.dumps({"results": [], "hint": "kein Treffer"}, ensure_ascii=False)
+                return json.dumps({"results": [
+                    {"id": h["id"], "score": round(h["score"], 3), "scope": h["scope"],
+                     "source": h["source"], "content": h["content"]} for h in hits]},
+                    ensure_ascii=False)
+
+            if tool_name == "fts5_memory_add":
+                new_id = store.add(str(args.get("content", "")),
+                                   source=str(args.get("source", "manual")),
+                                   scope=str(args.get("scope", "") or ""), origin="tool")
+                return json.dumps({"added": new_id is not None, "id": new_id}, ensure_ascii=False)
+
+            if tool_name == "fts5_memory_list":
+                rows = store.list_recent(limit=int(args.get("limit", 20)),
+                                         scope=str(args.get("scope", "") or ""))
+                return json.dumps({"entries": rows}, ensure_ascii=False)
+
+            if tool_name == "fts5_memory_forget":
+                ok = store.forget(int(args.get("id", 0)))
+                return json.dumps({"deleted": ok}, ensure_ascii=False)
+
+            if tool_name == "fts5_memory_stats":
+                return json.dumps(store.stats(), ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"error": f"unbekanntes Tool: {tool_name}"}, ensure_ascii=False)
+
+    # ---------------------------------------------------------------- intern
+    def _store_instance(self) -> Store:
+        if self._store is None:
+            self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
+        return self._store
+
+
+def create_provider(settings: Optional[dict[str, Any]] = None) -> Fts5MemoryProvider:
+    """Fabrik fuer Tests und fuer register()."""
+    return Fts5MemoryProvider(settings)
+
+
+def register(ctx) -> None:
+    """Hermes-Plugin-Einstiegspunkt."""
+    ctx.register_memory_provider(Fts5MemoryProvider(_load_settings()))

@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Importiert den vorhandenen Wissensbestand in den FTS5-Store.
+
+Quellen:
+  - ~/.hermes/memories/MEMORY.md   (Bloecke, Trenner ist eine Zeile mit "§")
+  - ~/.hermes/memories/USER.md     (dito)
+  - ~/.hermes/skills/**/SKILL.md   (in Chunks)
+  - ~/.hermes/skills/**/references/*.md (in Chunks)
+
+Idempotent: der Store dedupliziert ueber sha1(content). Ein erneuter Lauf aendert nichts,
+ausser es sind neue Inhalte dazugekommen.
+
+Aufruf:
+  python3 importer.py --dry-run
+  python3 importer.py
+  python3 importer.py --db /pfad/memory.db --verbose
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import sys
+from typing import Iterator
+
+try:  # als Paket
+    from .store import DEFAULT_DB, Store
+except ImportError:  # standalone
+    from store import DEFAULT_DB, Store  # type: ignore
+
+HERMES_HOME = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+MEMORIES = [os.path.join(HERMES_HOME, "memories", "MEMORY.md"),
+            os.path.join(HERMES_HOME, "memories", "USER.md")]
+SKILLS_ROOT = os.path.join(HERMES_HOME, "skills")
+MAX_CHUNK = 800
+
+
+def split_blocks(text: str) -> list[str]:
+    """MEMORY.md-Struktur: Bloecke getrennt durch eine Zeile mit nur '§'."""
+    parts = re.split(r"\n\s*§\s*\n", text)
+    return [p.strip() for p in parts if p and p.strip() and p.strip() != "§"]
+
+
+def chunk_markdown(text: str, max_chars: int = MAX_CHUNK) -> list[str]:
+    """Teilt Markdown an '## '-Ueberschriften und danach an Absaetzen.
+
+    Chunks behalten die jeweilige Ueberschrift als Praefix (Kontext fuer BM25), damit
+    ein Treffer ohne die Datei lesbar bleibt.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+
+    sections: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## ") and current:
+            sections.append("\n".join(current).strip())
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        sections.append("\n".join(current).strip())
+
+    chunks: list[str] = []
+    for section in sections:
+        if len(section) <= max_chars:
+            chunks.append(section)
+            continue
+        headline = section.splitlines()[0] if section.startswith("#") else ""
+        buf = ""
+        for para in re.split(r"\n\s*\n", section):
+            para = para.strip()
+            if not para:
+                continue
+            candidate = f"{buf}\n\n{para}".strip()
+            if len(candidate) > max_chars and buf:
+                chunks.append(buf)
+                buf = f"{headline}\n{para}".strip() if headline else para
+            else:
+                buf = candidate
+        if buf:
+            chunks.append(buf)
+    return [c for c in chunks if len(c) >= 40]
+
+
+def iter_sources(verbose: bool = False) -> Iterator[dict]:
+    for path in MEMORIES:
+        if not os.path.exists(path):
+            continue
+        scope = os.path.basename(path).replace(".md", "").lower()
+        source = "memory" if scope == "memory" else "user"
+        if verbose:
+            print(f"  {path} -> {scope}")
+        for i, block in enumerate(split_blocks(open(path, encoding="utf-8").read()), 1):
+            yield {"content": block, "source": source, "origin": path,
+                   "scope": f"{scope}:{i}"}
+
+    skill_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "SKILL.md"), recursive=True))
+    ref_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "references", "*.md"),
+                                 recursive=True))
+    for path in skill_files + ref_files:
+        skill = os.path.basename(os.path.dirname(path))
+        _, _, tail = path.partition(os.sep + "skills" + os.sep)
+        origin = f"skills/{tail}" if tail else path
+        source = "skill" if path.endswith("SKILL.md") else "reference"
+        if verbose:
+            print(f"  {origin} -> {skill}")
+        try:
+            text = open(path, encoding="utf-8", errors="replace").read()
+        except Exception as exc:  # pragma: no cover
+            print(f"  WARNUNG: {path}: {exc}", file=sys.stderr)
+            continue
+        for chunk in chunk_markdown(text):
+            yield {"content": chunk, "source": source, "origin": origin, "scope": skill}
+
+
+def import_all(store: Store, dry_run: bool = False, verbose: bool = False) -> dict:
+    items = list(iter_sources(verbose=verbose))
+    if dry_run:
+        by_source: dict[str, int] = {}
+        for item in items:
+            by_source[item["source"]] = by_source.get(item["source"], 0) + 1
+        would = len({i["content"].strip() for i in items})
+        return {"dry_run": True, "candidates": len(items), "unique": would,
+                "by_source": by_source}
+    added = store.add_many(items)
+    return {"dry_run": False, "candidates": len(items), "added": added,
+            "stats": store.stats()}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default=DEFAULT_DB)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    store = Store(args.db)
+    result = import_all(store, dry_run=args.dry_run, verbose=args.verbose)
+    if args.dry_run:
+        print(f"DRY-RUN: {result['candidates']} Kandidaten, {result['unique']} eindeutig")
+        for k, v in sorted(result["by_source"].items()):
+            print(f"  {k:12s} {v}")
+    else:
+        stats = result["stats"]
+        print(f"importiert: {result['added']} neu von {result['candidates']} Kandidaten")
+        print(f"Bestand: {stats['entries']} Eintraege, {stats['db_bytes'] / 1024:.0f} KB")
+        for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1]):
+            print(f"  {k:12s} {v}")
+    store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

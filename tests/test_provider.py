@@ -1,0 +1,192 @@
+"""Tests fuer den Provider: ABC-Vertrag, Budget-Cap, Tool-Dispatch, on_memory_write."""
+import json
+import os
+
+import pytest
+
+import fts5_memory as plugin
+from fts5_memory import DEFAULTS, Fts5MemoryProvider
+
+FAKTEN = [
+    ("Firecrawl API laeuft auf Port 3002", "firecrawl-monitor", "skill"),
+    ("Der Storefront liegt in /home/jo/ivory-green-poc/apps/storefront", "ivory-green-prod", "skill"),
+    ("honcho-api.service und honcho-deriver.service sind aktiv", "ivory-green-prod", "skill"),
+    ("Versionierung in 0.00.01-Schritten, keine Major-Spruenge", "memory:2", "memory"),
+]
+
+
+@pytest.fixture()
+def provider(tmp_path):
+    settings = dict(DEFAULTS)
+    settings.update({"dbPath": os.path.join(tmp_path, "p.db"), "prefetchTokens": 400})
+    prov = Fts5MemoryProvider(settings)
+    prov.initialize("test-session")
+    for content, scope, source in FAKTEN:
+        prov.handle_tool_call("fts5_memory_add",
+                              {"content": content, "scope": scope, "source": source})
+    yield prov
+    prov.shutdown()
+
+
+@pytest.fixture()
+def leer(tmp_path):
+    settings = dict(DEFAULTS)
+    settings["dbPath"] = os.path.join(tmp_path, "leer.db")
+    prov = Fts5MemoryProvider(settings)
+    prov.initialize("empty")
+    yield prov
+    prov.shutdown()
+
+
+class TestAbcVertrag:
+    def test_name(self, provider):
+        assert provider.name == "fts5_memory"
+
+    def test_is_available(self, provider):
+        assert provider.is_available() is True
+
+    def test_disabled_ist_nicht_verfuegbar(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "x.db"), "enabled": False})
+        prov = Fts5MemoryProvider(settings)
+        assert prov.is_available() is False
+        assert prov.prefetch("irgendwas") == ""
+
+    def test_identity_signature(self, provider):
+        sig = provider.identity_signature()
+        assert sig["provider"] == "fts5_memory" and sig["version"] == plugin.PLUGIN_VERSION
+
+    def test_tool_schemas(self, provider):
+        names = {s["name"] for s in provider.get_tool_schemas()}
+        assert names == {"fts5_memory_search", "fts5_memory_add", "fts5_memory_list",
+                         "fts5_memory_forget", "fts5_memory_stats"}
+        for schema in provider.get_tool_schemas():
+            assert schema["parameters"]["type"] == "object"
+
+    def test_sync_turn_ist_harmlos(self, provider):
+        provider.sync_turn("user text", "assistant text")
+        assert provider.prefetch("Port") != ""
+
+
+class TestPromptBlock:
+    def test_leerer_store_kein_block(self, leer):
+        assert leer.system_prompt_block() == ""
+
+    def test_block_nennt_anzahl_und_bleibt_klein(self, provider):
+        block = provider.system_prompt_block()
+        assert "4 Eintraege" in block
+        assert len(block) < 400
+
+
+class TestPrefetch:
+    def test_leerer_store_kein_kontext(self, leer):
+        assert leer.prefetch("Firecrawl Port") == ""
+
+    def test_ohne_treffer_kein_kontext(self, provider):
+        assert provider.prefetch("Quantenphysik Wurmloch") == ""
+
+    def test_treffer_im_budget(self, provider):
+        block = provider.prefetch("Auf welchem Port laeuft die Firecrawl API?")
+        assert "<fts5-memory>" in block and "</fts5-memory>" in block
+        assert "3002" in block
+
+    def test_budget_cap_wird_eingehalten(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "b.db"), "prefetchTokens": 40,
+                         "maxHits": 10})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("x")
+        for i in range(10):
+            prov.handle_tool_call("fts5_memory_add",
+                                  {"content": f"Port {3000 + i} gehoert zu Dienst Nummer {i} " * 3,
+                                   "scope": "s"})
+        block = prov.prefetch("Port Dienst")
+        assert len(block) / 4 <= 60  # 40 Tokens Budget plus Tag-Overhead
+        prov.shutdown()
+
+    def test_budget_null_schaltet_ab(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "z.db"), "prefetchTokens": 0})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("x")
+        prov.handle_tool_call("fts5_memory_add", {"content": "Port 3002"})
+        assert prov.prefetch("Port") == ""
+        prov.shutdown()
+
+    def test_snippet_wird_gekuerzt(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "s.db"), "snippetChars": 50})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("x")
+        prov.handle_tool_call("fts5_memory_add", {"content": "Port 3002 " + "fuellwort " * 80})
+        block = prov.prefetch("Port")
+        assert len(block) < 400
+        prov.shutdown()
+
+    def test_recall_status(self, provider):
+        provider.prefetch("Firecrawl Port")
+        status = provider.recall_status()
+        if status is not None:  # im Standalone fehlt agent.memory_provider
+            assert status.provider_label == "FTS5"
+
+
+class TestTools:
+    def test_search(self, provider):
+        out = json.loads(provider.handle_tool_call("fts5_memory_search", {"query": "Storefront"}))
+        assert out["results"] and "storefront" in out["results"][0]["content"]
+
+    def test_search_ohne_treffer(self, provider):
+        out = json.loads(provider.handle_tool_call("fts5_memory_search", {"query": "Wurmloch"}))
+        assert out["results"] == [] and "hint" in out
+
+    def test_add_idempotent(self, provider):
+        args = {"content": "neuer Fakt zum Testen", "scope": "test"}
+        first = json.loads(provider.handle_tool_call("fts5_memory_add", args))
+        second = json.loads(provider.handle_tool_call("fts5_memory_add", args))
+        assert first["added"] is True and second["added"] is False
+
+    def test_list(self, provider):
+        out = json.loads(provider.handle_tool_call("fts5_memory_list", {"limit": 2}))
+        assert len(out["entries"]) == 2
+
+    def test_forget(self, provider):
+        hit = json.loads(provider.handle_tool_call("fts5_memory_search", {"query": "Storefront"}))
+        entry_id = hit["results"][0]["id"]
+        assert json.loads(provider.handle_tool_call("fts5_memory_forget", {"id": entry_id}))["deleted"]
+        after = json.loads(provider.handle_tool_call("fts5_memory_search", {"query": "Storefront"}))
+        assert after["results"] == []
+
+    def test_stats(self, provider):
+        out = json.loads(provider.handle_tool_call("fts5_memory_stats", {}))
+        assert out["entries"] == 4 and "db_bytes" in out
+
+    def test_unbekanntes_tool(self, provider):
+        out = json.loads(provider.handle_tool_call("gibt_es_nicht", {}))
+        assert "error" in out
+
+
+class TestMemoryWriteSpiegelung:
+    def test_add_wird_gespiegelt(self, provider):
+        provider.on_memory_write("add", "memory", "Gespiegelter Fakt ueber Port 4711")
+        hits = json.loads(provider.handle_tool_call("fts5_memory_search", {"query": "4711"}))
+        assert hits["results"] and hits["results"][0]["source"] == "memory"
+
+    def test_remove_wird_ignoriert(self, provider):
+        before = json.loads(provider.handle_tool_call("fts5_memory_stats", {}))["entries"]
+        provider.on_memory_write("remove", "memory", "geloeschter Text")
+        after = json.loads(provider.handle_tool_call("fts5_memory_stats", {}))["entries"]
+        assert before == after
+
+
+class TestRegister:
+    def test_register_ruft_ctx(self):
+        class Ctx:
+            def __init__(self):
+                self.provider = None
+
+            def register_memory_provider(self, provider):
+                self.provider = provider
+
+        ctx = Ctx()
+        plugin.register(ctx)
+        assert isinstance(ctx.provider, Fts5MemoryProvider)

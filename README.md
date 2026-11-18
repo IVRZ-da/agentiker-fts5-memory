@@ -1,0 +1,126 @@
+# agentiker-fts5-memory
+
+A Hermes Agent memory provider built on SQLite FTS5 and BM25. **Zero LLM calls on write,
+zero LLM calls on read, no network, no API keys, no cloud.** One SQLite file.
+
+Built for the case that made embeddings look bad: exact operational facts. Ports, file paths,
+systemd unit names, credential locations, standing rules. A vector store answers "what is
+semantically similar"; BM25 answers "where does 3002 appear".
+
+## Why
+
+Measured on a 45-question facts suite (40 scorable, 5 negative) against the same corpus:
+
+| Source | Accuracy | Latency | Tokens per turn |
+|---|---|---|---|
+| Always-on memory files | 100 % | 0 ms | ~2,300 |
+| **FTS5 top-4 (this provider)** | **90.0 %** | **5.3 ms** | 0 (≤400 with hits) |
+| FTS5 top-10 | 92.5 % | 5.5 ms | 0 |
+| Hosted memory service, hybrid retrieval | 5.0 % | 150 ms | ~1,300 first turn |
+| Hosted memory service, dialectic | 25.0 % | 31 s | — |
+
+Background: Zero-Mem (arXiv 2607.29377) reports 0 memory tokens per query at +10 % F1;
+arXiv 2606.06448 shows plain BM25 (55.8 %) beating HippoRAG v2 (47.4 %) on MemoryAgentBench
+at a fraction of the construction cost.
+
+## Install
+
+```bash
+# 1. copy or clone into your plugins directory
+git clone https://git.agentiker.de/johannes/agentiker-fts5-memory.git \
+  ~/.hermes/plugins/fts5_memory
+
+# 2. let Hermes validate and enable it
+hermes plugins validate ~/.hermes/plugins/fts5_memory
+hermes plugins enable fts5_memory
+
+# 3. index the existing corpus (memory files, skills, references)
+cd ~/.hermes/plugins/fts5_memory && python3 importer.py
+
+# 4. make it the active provider
+hermes config set memory.provider fts5_memory
+```
+
+Restart the gateway afterwards (`hermes gateway restart` from a shell outside the gateway) —
+Python modules of a running gateway are cached, so a fresh import needs a process restart.
+
+## Configuration
+
+```yaml
+memory:
+  provider: fts5_memory
+  fts5Memory:
+    enabled: true
+    prefetchTokens: 400    # hard budget for the injected block
+    maxHits: 6             # hits per turn
+    minScore: 0.0          # bm25 cutoff (bm25 is negative; 0 = accept all matches)
+    snippetChars: 300      # truncation per hit
+    dbPath: ~/.hermes/fts5_memory/memory.db
+    includeSources: ""     # comma list: manual,skill,reference,memory,user
+```
+
+Environment overrides: `FTS5_MEMORY_DB`, `FTS5_MEMORY_TOKENS`, `FTS5_MEMORY_MAX_HITS`.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `fts5_memory_search` | BM25 full-text search, optional scope filter |
+| `fts5_memory_add` | Add a fact (idempotent via content hash) |
+| `fts5_memory_list` | Recent entries, chronological |
+| `fts5_memory_forget` | Delete by id |
+| `fts5_memory_stats` | Count, sources, scopes, file size |
+
+## How it works
+
+- **Schema**: `entries` (id, created_at, source, origin, scope, content, hash) with an
+  external-content FTS5 table and triggers that keep the index in sync.
+- **Tokenizer**: `unicode61 remove_diacritics 2` — umlauts and plain spellings match the
+  same way, the stored text stays untouched.
+- **Query**: lowercased, sliced on `-_./:`, stop words and question fillers removed, every
+  term becomes a prefix term.
+- **Retrieval**: two-stage. First AND over all terms (precise), then OR to fill up. This
+  lifted the measured accuracy from 72.5 % to 90.0 % — a single OR pass drowns in documents
+  that share one common word.
+- **Budget**: the injected block is capped at `prefetchTokens * 4` characters, cut at word
+  boundaries, 300 characters per hit. No hits means no block, which means zero tokens.
+- **Threading**: one SQLite connection per thread (`threading.local`), WAL, `timeout=10`.
+  Hermes calls `prefetch()` and tool handlers from different threads; a shared connection
+  raises `SQLite objects created in a thread can only be used in that same thread`.
+- **Idempotence**: every entry is hashed (SHA-1 of the stripped content). Re-importing the
+  same corpus adds nothing.
+
+## Cost model
+
+| | Tokens |
+|---|---|
+| Write (index, add, import) | 0 |
+| Read (search, prefetch) | 0 |
+| Always-on system prompt | about 300 characters when the store is non-empty, `""` when empty |
+| Injected context | ≤ `prefetchTokens`, 0 without hits |
+
+## Development
+
+```bash
+cd ~/.hermes/plugins/fts5_memory
+python -m pytest tests -q        # 48 tests
+python3 importer.py --dry-run    # what would be indexed
+```
+
+The plugin has no runtime dependencies. `sqlite3` and FTS5 ship with CPython; both
+`3.11` and `3.14` are tested.
+
+## Layout
+
+```
+__init__.py    provider (MemoryProvider contract) + register()
+store.py       SQLite FTS5 store: schema, query building, BM25 search
+importer.py    corpus import (memory files, skills, references), idempotent
+tests/         pytest suite
+DESIGN.md      design decisions and trade-offs
+MEASUREMENT.md measurement against the 45-question suite
+```
+
+## License
+
+MIT
