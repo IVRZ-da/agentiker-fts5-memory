@@ -26,6 +26,10 @@ def test_version_sync_plugin_yaml_runtime_changelog():
         f"plugin.yaml {yaml_version} != PLUGIN_VERSION {plugin.PLUGIN_VERSION}")
     assert changelog_version == plugin.PLUGIN_VERSION, (
         f"CHANGELOG {changelog_version} != PLUGIN_VERSION {plugin.PLUGIN_VERSION}")
+    pyproject_match = re.search(r'^version\s*=\s*"([0-9.]+)"', _lies("pyproject.toml"), re.M)
+    assert pyproject_match is not None, "pyproject.toml ohne version"
+    assert pyproject_match.group(1) == plugin.PLUGIN_VERSION, (
+        f"pyproject.toml {pyproject_match.group(1)} != PLUGIN_VERSION {plugin.PLUGIN_VERSION}")
 
 
 def test_identity_signature_nennt_dieselbe_version():
