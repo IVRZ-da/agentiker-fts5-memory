@@ -1,56 +1,87 @@
-# Phase C — Messung agentiker-fts5-memory
+# Messung agentiker-fts5-memory
 
-Datum: 2026-11-18. Suite: 45 Fakten-Fragen (40 bewertbar, 5 Negativ) aus Phase P0.
+Suite: 45 Fakten-Fragen (`~/.hermes/cache/memory-benchmark/questions.json`, Phase P0),
+40 bewertbar + 5 Negativ-Fragen. Rubric: `evaluate.py` (exact match auf expected-Strings).
+
+Messbarer Aufruf (kein ad hoc mehr): `python3 tests/bench.py`
+
+```
+python3 tests/bench.py                               # Tabelle K=4,6,10
+python3 tests/bench.py --k 4 --variants "6x300,4x400" # Prefetch-Konfigurationen vergleichen
+python3 tests/bench.py --k 4 --assert-min 86         # als Regressionsschwelle
+```
 
 ## Aufbau
 
-- Store: `~/.hermes/fts5_memory/memory.db`, 21.414 Einträge / 22,6 MB
-- Quellen: MEMORY.md (5), USER.md (9), SKILL.md (4.385), references/*.md (17.015)
+- Store: `~/.hermes/fts5_memory/memory.db`, 21.438 Einträge / 22 MB
+- Quellen: MEMORY.md (5 Blöcke), USER.md (9), SKILL.md (4.415), references/*.md (17.015)
 - Chunkung: 800 Zeichen, Markdown an `##`-Überschriften, Überschrift bleibt als Präfix
-- Suche: zweistufig — erst AND über alle Terme (präzise), dann OR zum Auffüllen
-- Query: lowercase, Stoppwörter + Fragefloskeln entfernt, Komposita an `-_. /:` zerlegt,
-  jeder Term als Präfix
+- Suche: AND-Pool **und** OR-Pool werden beide voll ausgeschöpft, dedupliziert und nach
+  (Priorität, bm25) gemischt — AND-Treffer zuerst
+- Query: lowercase, Stoppwörter entfernt, Komposita an `-_. /:` zerlegt, Präfix-Terme,
+  deutsche Umschrift wird auf die Index-Konvention gefaltet (`ae → a`, weil der Index mit
+  `remove_diacritics 2` läuft und „Pläne" als `plane` speichert)
 
-## Ergebnis
+## Vier Messgrößen (K=4, Budget 400 Tokens)
 
-| Top-k | Quote | Latenz avg | Latenz max |
-|---|---|---|---|
-| 4 | 90,0 % (36/40) | 5,3 ms | 14,0 ms |
-| 6 | 90,0 % (36/40) | 5,5 ms | 14,3 ms |
-| 10 | 92,5 % (37/40) | 5,5 ms | 14,9 ms |
-
-Kategorien bei Top-4: ports 10/10, paths 9/10, units 7/8, conventions 5/7, credentials 5/5.
-
-Zum Vergleich (gleiche Suite, gleiche Bewertung):
-
-| Quelle | Quote | Latenz |
+| Messgröße | Quote | Bedeutung |
 |---|---|---|
-| MEMORY.md + USER.md (Phase A, nach Migration) | 100 % (45/45) | 0 ms, aber ~2.300 Tok/Turn always-on |
-| **FTS5 Top-4** | **90,0 %** | 5,3 ms, 0 Tok always-on |
-| FTS5 Top-10 | 92,5 % | 5,5 ms |
-| Honcho Hybrid-Retrieval (Phase B) | 5,0 % | 150 ms |
-| Honcho Dialektik (Phase B) | 25,0 % | 31.100 ms |
+| `fts5_topk` | 88,9 % (40/45) | Top-4-Chunks **vollständig** — Obergrenze des Retriebals |
+| `fts5_prefetch` | **86,7 % (39/45)** | der Block, den das Modell wirklich sieht (Snippet + Budget) |
+| `always_on` | 35,6 % (16/45) | MEMORY.md + USER.md allein, 2.164 Tok/Turn |
+| `both` | 93,3 % (42/45) | prefetch-Block + always-on |
 
-## Die vier Fehlschläge und ihre Ursache
+Latenz prefetch: 7,2 ms Mittel. Blockgröße: 1.357 Zeichen Mittel, 1.614 Maximum (Budget 400
+Tokens = 1.600 Zeichen greift hart).
+
+## Was sich geändert hat (und warum)
+
+Ausgangslage war **75,6 %** im prefetch-Block, nicht 90 %. Die alte 90-%-Zahl aus der
+Phase-C-Abnahme galt für Top-4-**Rohchunks**; der Block hatte drei Verlustquellen:
+
+| Ursache | Fälle | Fix |
+|---|---|---|
+| Snippet war ein Kopf-Abschnitt: stand der Port/Unit-Name ab Zeichen 300 im Chunk, fehlte er im Block | P01, F07, F08, U04, C01, P07 | `_snippet()` gleitet mit einem Fenster über den Chunk und nimmt die term-dichteste Stelle |
+| `search()` brach nach dem AND-Pool ab, sobald genug Treffer da waren | Ranking | beide Pools ausschöpfen (`pool_cap = max(limit*3, 24)`), dann mischen |
+| Frage schreibt `Plaene`, Index speichert `plane` | F10 | Umlaut-Faltung der Query-Terme (nur zusätzlich, nie als Ersatz) |
+
+Verworfen, weil gemessen ohne Gewinn:
+
+- **Atomare Bezeichner-Einträge** (Units, Pfade, Ports als eigene Kurz-Einträge): 12.036
+  zusätzliche Einträge, +5 MB, Quote unverändert 86,7 % — wieder ausgebaut.
+- **Kopf + Fenster kombiniert**: 84,4 % bei 400 Zeichen, zusätzlich kippten zwei
+  Negativ-Fragen (N01, N03) in Scheinantworten.
+- **Kleineres Snippet, mehr Treffer** (6×300, 5×330): 82,2 %.
+
+## Die verbleibenden sechs Lücken
 
 | ID | Frage | Ursache |
 |---|---|---|
-| F10 | „Wo liegen die plan_follow-Plaene?" | Mehrzahl/Orthografie: der Bestand sagt `plans`, die Frage `plaene` — kein lexikalischer Treffer |
-| U08 | „systemd-Unit fuer Dovecot/IMAP?" | Der Chunk mit `dovecot.service` liegt in einem anderen Abschnitt als die Dovecot-Überschriften, die ranken |
-| K03 | „Ist git push --no-verify erlaubt?" | Antwort steht in USER.md als „NIEMALS"; das Wort „erlaubt" fehlt dort, OR wird von 17.015 reference-Chunks überstimmt |
-| K07 | „Ab welcher Aufwandsgrenze muss ein Plan angelegt werden?" | Die Frage enthält keines der Antwortwörter („2 Minuten"). Nur semantische Suche würde das lösen |
+| U03 | systemd-Unit des lokalen uncensored Modells | Chunk mit `llama-uncensored.service` ist nicht in Top-4; das Fenster zeigt das dichtere „Profil unfiltered"-Chunk |
+| U07 | systemd-Unit des Storefront-Prozesses | dito (`storefront.service` rankt nicht) |
+| U08 | systemd-Unit für Dovecot/IMAP | `dovecot.service` steht in einem anderen Abschnitt als die rankenden Dovecot-Überschriften |
+| K03 | Ist `git push --no-verify` erlaubt? | Chunks mit dem *Befehl* ranken, nicht der Chunk mit der *Regel* („NIEMALS") |
+| K07 | Ab welcher Aufwandsgrenze ein Plan? | Frage enthält keines der Antwortwörter („2 Minuten") — semantisch, nicht lexikalisch |
+| N05 | IP des Backup-Servers in Falkenstein | Negativ-Frage, aber der Block enthält Rauschen → wird als Scheinantwort gezählt |
 
-Alle vier sind die bekannte Grenze lexikalischer Suche. K03 und K07 stehen in MEMORY.md und
-sind damit ohnehin immer im Prompt; F10 und U08 sind über `fts5_memory_search` mit
-anders formulierter Query (z.B. „plans Verzeichnis", „Dovecot service unit") erreichbar.
+Alle sechs sind die Grenze lexikalischer Suche: drei Bezeichner-Ranking-Fälle, zwei
+semantische, ein Rauschfall. `fts5_memory_search` mit anders formulierter Query (z. B.
+„dovecot service unit") findet sie.
 
-## Abnahme gegen die Roadmap-Kriterien
+## Budget-Kurve (Was kostet mehr Kontext?)
 
-| Kriterium | Ziel | erreicht |
+| Budget | Block Ø | Quote |
 |---|---|---|
-| Trefferquote P0-Suite | ≥ 90 % | 90,0 % (Top-4), 92,5 % (Top-10) |
-| Tokens pro Turn | ≤ 500 | 0 always-on, ≤ 400 bei Treffer, 0 ohne Treffer |
-| Latenz | ≤ 30 ms | 5,5 ms avg, 14,9 ms max |
-| LLM-Calls beim Schreiben/Lesen | 0 | 0 (keine API-Aufrufe im Modul, keine Abhängigkeiten) |
+| 400 Tok / 4 Hits | 1.357 Zeichen | 86,7 % |
+| 600 Tok / 6 Hits | 2.123 Zeichen | 88,9 % |
+| 800 Tok / 8 Hits | 2.853 Zeichen | 91,1 % |
+| 1000 Tok / 10 Hits | 3.590 Zeichen | 93,3 % |
 
-Alle vier Kriterien erfüllt. Empfehlung: `maxHits: 6` beibehalten, `prefetchTokens: 400`.
+Für +4,6 Prozentpunkte bräuchte es 600 zusätzliche Tokens pro Turn. Der always-on-Block
+kostet 2.164 Tokens und liefert allein nur 35,6 % — er ist als **Kontext** teuer, als
+**Rückfall** aber der Grund, warum die Kombination bei 93,3 % liegt. Deshalb bleibt er.
+
+## Entscheidung
+
+Defaults: `prefetchTokens: 400`, `maxHits: 4`, `snippetChars: 400`.
+Regressionsschwelle für `verify.sh`/CI: **`bench.py --k 4 --assert-min 86`**.

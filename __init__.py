@@ -14,22 +14,22 @@ import os
 from typing import Any, Optional
 
 try:  # als Paket geladen (Hermes)
-    from .store import DEFAULT_DB, Store, build_match_query
+    from .store import DEFAULT_DB, Store, build_match_query, query_terms
 except ImportError:  # standalone (Tests, direkter Import)
-    from store import DEFAULT_DB, Store, build_match_query  # type: ignore
+    from store import DEFAULT_DB, Store, build_match_query, query_terms  # type: ignore
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.1.1"
 INDICATOR = "FTS5"
 
 DEFAULTS = {
     "enabled": True,
     "prefetchTokens": 400,
-    "maxHits": 6,
+    "maxHits": 4,
     "minScore": 0.0,
     "dbPath": DEFAULT_DB,
-    "snippetChars": 300,
+    "snippetChars": 400,
     "includeSources": "",  # kommasepariert, leer = alle
 }
 
@@ -62,6 +62,45 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rsplit(" ", 1)[0] + "…"
+
+
+def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
+    """Fenster-Ausschnitt statt Kopf-Abschnitt: das Fenster, das die meisten Frageterme zeigt.
+
+    Der Kopf eines Chunks enthaelt oft nur die Überschrift; der gesuchte Port, Pfad oder
+    Unit-Name steht weiter unten. Deshalb gleitet ein Fenster der Breite `limit` über den
+    Text und die Stelle mit der besten Term-Abdeckung gewinnt. Gleichstand -> frueheste
+    Stelle, damit das Verhalten deterministisch bleibt.
+    """
+    flat = " ".join((text or "").split())
+    if len(flat) <= limit:
+        return flat
+    terms = [t for t in (terms or []) if t]
+    if not terms:
+        return _truncate(flat, limit)
+    low = flat.lower()
+    positions = {0}
+    for term in terms:
+        start = 0
+        while len(positions) < 48:
+            p = low.find(term, start)
+            if p < 0:
+                break
+            positions.add(max(0, p - limit // 4))
+            start = p + 1
+    best, best_hits = 0, -1
+    for pos in sorted(positions):
+        window = low[pos: pos + limit]
+        hits = sum(1 for term in terms if term in window)
+        if hits > best_hits:
+            best, best_hits = pos, hits
+    end = min(len(flat), best + limit)
+    piece = flat[best:end].strip()
+    if best > 0:
+        piece = "…" + piece.split(" ", 1)[-1]
+    if end < len(flat):
+        piece = piece.rsplit(" ", 1)[0] + "…"
+    return piece
 
 
 class Fts5MemoryProvider:
@@ -149,10 +188,14 @@ class Fts5MemoryProvider:
 
         snippet = int(self._settings.get("snippetChars", 300))
         budget_chars = budget_tokens * 4
+        try:
+            terms = query_terms(query)
+        except Exception:  # pragma: no cover - defensiv
+            terms = []
         lines, used = ["<fts5-memory>"], len("<fts5-memory>")
         for hit in hits:
             scope = hit.get("scope") or hit.get("source") or "memory"
-            line = f"- [{scope}] {_truncate(hit['content'], snippet)}"
+            line = f"- [{scope}] {_snippet(hit['content'], snippet, terms)}"
             if used + len(line) + 1 > budget_chars:
                 break
             lines.append(line)

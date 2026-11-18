@@ -94,16 +94,35 @@ def query_terms(query: str) -> list[str]:
     return ordered
 
 
+def _umlaut_variant(token: str) -> str:
+    """Deutsche Umschrift auf die Index-Konvention bringen (ae->a, oe->o, ue->u, ss->s).
+
+    Der FTS5-Index laeuft mit remove_diacritics=2, dort wird "Pläne" zu "plane". Eine
+    Frage, die "Plaene" schreibt, wuerde ohne diese Faltung nie treffen. Die Variante wird
+    nur ZUSÄTZLICH in die OR-Query gehaengt, nie als Ersatz — dadurch entsteht hoechstens
+    etwas Rauschen, nie ein verlorener Treffer.
+    """
+    out = token.replace("ae", "a").replace("oe", "o").replace("ue", "u").replace("ss", "s")
+    return out if out != token and len(out) >= MIN_TOKEN else ""
+
+
 def build_match_query(query: str) -> str:
     """Baut eine FTS5-MATCH-Expression aus freiem Text (OR-Verknuepfung, Praefix-Terme).
 
     Reine Fragewoerter werden entfernt; bleibt nichts uebrig, ist das Ergebnis leer und
-    der Aufrufer injiziert keinen Kontext.
+    der Aufrufer injiziert keinen Kontext. Zu jedem Term kommt, falls abweichend, die
+    umschrift-gefaltete Variante dazu (siehe _umlaut_variant).
     """
     terms = query_terms(query)
     if not terms:
         return ""
-    return " OR ".join(f'"{t}"*' for t in terms)
+    expanded: list[str] = []
+    for term in terms:
+        expanded.append(term)
+        variant = _umlaut_variant(term)
+        if variant:
+            expanded.append(variant)
+    return " OR ".join(f'"{t}"*' for t in expanded)
 
 
 def build_and_query(query: str) -> str:
@@ -190,24 +209,28 @@ class Store:
 
     # ------------------------------------------------------------------ reads
     def search(self, query: str, limit: int = 6, scope: str = "") -> list[dict[str, Any]]:
-        """Zweistufige BM25-Suche: erst alle Terme (AND), dann OR zum Auffuellen.
+        """Zweistufige BM25-Suche: AND-Treffer zuerst, dann OR-Treffer als Auffuellung.
 
-        AND-Treffer zuerst, weil sie die Frage wirklich enthalten; OR fuellt auf, ohne
-        die präzisen Treffer zu verdraengen. Rueckgabe nach bm25 (kleiner = besser).
+        Beide Pools werden ausgeschoepft (kein vorzeitiger Abbruch), dedupliziert und nach
+        (Prioritaet, bm25) gemischt: ein Chunk, der alle Frageterme enthaelt, steht vor einem
+        Chunk, der nur ein haeufiges Wort trifft. Rueckgabe nach bm25 (kleiner = besser).
         """
         limit = max(1, int(limit))
+        pool_cap = max(limit * 3, 24)
         collected: list[dict[str, Any]] = []
         seen: set[int] = set()
-        for match in (build_and_query(query), build_match_query(query)):
+        for prio, match in ((0, build_and_query(query)), (1, build_match_query(query))):
             if not match:
                 continue
-            for row in self._run_match(match, limit, scope):
+            for row in self._run_match(match, pool_cap, scope):
                 if row["id"] in seen:
                     continue
                 seen.add(row["id"])
+                row["_prio"] = prio
                 collected.append(row)
-            if len(collected) >= limit:
-                break
+        collected.sort(key=lambda r: (r["_prio"], r["score"]))
+        for row in collected:
+            row.pop("_prio", None)
         return collected[:limit]
 
     def _run_match(self, match: str, limit: int, scope: str) -> list[dict[str, Any]]:

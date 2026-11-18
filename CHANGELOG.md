@@ -3,6 +3,34 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.1] — 2026-11-18
+
+### Fixed
+- `prefetch` zeigte nur den Kopf eines Chunks: stand der gesuchte Port, Pfad oder Unit-Name
+  ab Zeichen 300, fehlte er im Kontext. `_snippet()` gleitet jetzt mit einem Fenster über den
+  Chunk und nimmt die term-dichteste Stelle (Standard 400 statt 300 Zeichen).
+- `search()` brach nach dem AND-Pool ab, sobald `limit` Treffer da waren — der OR-Pool wurde
+  dann nie befragt. Beide Pools werden jetzt voll ausgeschöpft (`pool_cap = max(limit*3, 24)`),
+  dedupliziert und nach (Priorität, bm25) gemischt.
+- Query-Terme wurden nicht auf die Index-Konvention gefaltet: „Plaene“ traf nie auf das als
+  `plane` gespeicherte „Pläne“. Deutsche Umschrift wird jetzt zusätzlich expandiert
+  (`ae→a`, `oe→o`, `ue→u`, `ss→s`), nie als Ersatz.
+- `tests/bench.py` macht die Recall-Messung reproduzierbar (Top-k, echter prefetch-Block,
+  always-on, Kombination, Prefetch-Varianten, `--assert-min` als Regressionsschwelle).
+
+### Changed
+- Defaults: `maxHits: 4`, `snippetChars: 400` (vorher 6 / 300) — gemessen die beste
+  Kombination im 400-Token-Budget.
+
+### Removed
+- Versuch mit atomaren Bezeichner-Einträgen (Units, Pfade, Ports als eigene Kurz-Einträge)
+  wieder verworfen: 12.036 zusätzliche Einträge, +5 MB, Quote unverändert.
+
+### Measured
+- 45-Fakten-Suite, 400-Token-Budget: prefetch-Block **86,7 %** (vorher 75,6 %),
+  Top-4-Rohchunks 88,9 %, always-on allein 35,6 %, Kombination 93,3 %.
+- Budget-Kurve: 600 Tok → 88,9 %, 800 Tok → 91,1 %, 1000 Tok → 93,3 %.
+
 ## [0.1.0] — 2026-11-18
 
 ### Added
