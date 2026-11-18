@@ -1,0 +1,20 @@
+# Coverage-Konfiguration fuer agentiker-fts5-memory.
+# Messbereich: nur der Produktivcode des Plugins, nie tests/.
+[run]
+source = .
+omit =
+    tests/*
+    tests/*/*
+    setup.py
+
+[report]
+show_missing = true
+skip_covered = false
+# Gate: das ist die Schwelle, die der Pre-Commit-Hook prueft (--cov-fail-under
+# setzt denselben Wert, damit pytest und report konsistent sind).
+fail_under = 90
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
+    if TYPE_CHECKING:
+    raise NotImplementedError

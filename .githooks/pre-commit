@@ -6,11 +6,13 @@ Blockierend:
    2. Merge-Conflict-Marker
    3. Trailing Whitespace (git diff --cached --check)
    4. Syntax-Check (ast.parse auf alle geaenderten .py)
-   5. pytest (tests/)
+   5. Ruff (E,F,I,W) auf geaenderte .py — Konfiguration aus pyproject.toml
+   6. pytest (tests/) inkl. Coverage-Gate >= 90 % (--cov-fail-under, .coveragerc)
 
 Warnend (kein Abbruch):
-   6. Version-Consistency plugin.yaml / pyproject.toml / CHANGELOG.md
-   7. CHANGELOG nicht aktualisiert, obwohl Code sich aendert
+   7. Version-Consistency plugin.yaml / pyproject.toml / CHANGELOG.md
+   8. CHANGELOG nicht aktualisiert, obwohl Code sich aendert
+   9. ruff / pytest-cov nicht installiert (Gate kann dann nicht greifen)
 
 Installation:  git config core.hooksPath .githooks
 Umgehen:      SKIP_PRECOMMIT=1 git commit ...   (oder --no-verify, nur im Notfall)
@@ -18,12 +20,16 @@ Umgehen:      SKIP_PRECOMMIT=1 git commit ...   (oder --no-verify, nur im Notfal
 from __future__ import annotations
 
 import ast
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+COVERAGE_MIN = 90
+PYTEST_TIMEOUT = 900
 SECRET_PATTERNS = [
     (r"(?i)\b(api[_-]?key|secret|token|passwd|password)\s*[:=]\s*['\"][A-Za-z0-9_\-]{16,}", "moeglicher Secret-Wert"),
     (r"ghp_[A-Za-z0-9]{30,}", "GitHub-Token"),
@@ -34,8 +40,11 @@ SECRET_PATTERNS = [
 CONFLICT = re.compile(r"^(<{7}|={7}|>{7})( |$)", re.M)
 
 
-def run(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+def run(cmd: list[str], timeout: int = 600) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"Timeout nach {timeout}s: {' '.join(cmd)}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
@@ -79,6 +88,56 @@ def check_syntax(files: list[Path], errors: list[str]) -> None:
             errors.append(f"Syntaxfehler in {path.relative_to(ROOT)}:{exc.lineno}: {exc.msg}")
 
 
+def ruff_binary() -> str | None:
+    found = shutil.which("ruff")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "ruff"
+    return str(fallback) if fallback.is_file() else None
+
+
+def check_ruff(files: list[Path], errors: list[str], warnings: list[str]) -> None:
+    targets = [str(p.relative_to(ROOT)) for p in files if p.suffix == ".py" and p.is_file()]
+    if not targets:
+        return
+    binary = ruff_binary()
+    if binary is None:
+        warnings.append("ruff nicht gefunden — Lint-Check uebersprungen (pip install ruff)")
+        return
+    code, out = run([binary, "check", "--no-cache", *targets], timeout=120)
+    if code != 0:
+        errors.append(f"ruff-Befunde:\n{out[-2000:]}")
+
+
+def check_tests_and_coverage(errors: list[str], warnings: list[str]) -> None:
+    """Ein Lauf: Tests plus Coverage-Gate.
+
+    Ohne --cov misst pytest-cov nichts und --cov-fail-under kann nie greifen,
+    deshalb laufen beide Schwellen in genau diesem Aufruf.
+    """
+    if not (ROOT / "tests").is_dir():
+        return
+    code, _ = run([sys.executable, "-c", "import pytest_cov"])
+    if code != 0:
+        warnings.append("pytest-cov fehlt — Coverage-Gate uebersprungen (pip install pytest-cov)")
+        code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x",
+                         "--no-header", "-p", "no:warnings"], timeout=PYTEST_TIMEOUT)
+        if code != 0:
+            errors.append(f"pytest fehlgeschlagen:\n{out[-1500:]}")
+        return
+
+    code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x", "--no-header",
+                     "-p", "no:warnings", "--cov=.", "--cov-report=term-missing",
+                     f"--cov-fail-under={COVERAGE_MIN}"], timeout=PYTEST_TIMEOUT)
+    total = next((line for line in out.splitlines() if line.startswith("TOTAL")), "")
+    if code == 124:
+        errors.append(f"pytest/Coverage: {out} (Tests blockieren oder zu langsam)")
+    elif code != 0:
+        errors.append(f"pytest/Coverage fehlgeschlagen (Gate {COVERAGE_MIN} %):\n{out[-2000:]}")
+    elif total:
+        print(f"  ✓ {total}")
+
+
 def check_versions(warnings: list[str]) -> None:
     versions = {}
     pyproject = ROOT / "pyproject.toml"
@@ -112,16 +171,15 @@ def main() -> int:
     check_secrets(files, errors)
     check_conflicts(files, errors)
     check_syntax(files, errors)
+    check_ruff(files, errors, warnings)
     check_versions(warnings)
 
     code, out = run(["git", "diff", "--cached", "--check"])
     if code != 0:
         errors.append(f"Whitespace/EOF-Probleme:\n{out}")
 
-    if any(p.suffix == ".py" and p.is_file() for p in files) and (ROOT / "tests").is_dir():
-        code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x", "--no-header"])
-        if code != 0:
-            errors.append(f"pytest fehlgeschlagen:\n{out[-1500:]}")
+    if any(p.suffix == ".py" and p.is_file() for p in files):
+        check_tests_and_coverage(errors, warnings)
 
     if any(p.name in {"store.py", "__init__.py", "importer.py"} for p in files):
         changelog = ROOT / "CHANGELOG.md"
@@ -140,6 +198,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if __import__("os").environ.get("SKIP_PRECOMMIT") == "1":
+    if os.environ.get("SKIP_PRECOMMIT") == "1":
         sys.exit(0)
     sys.exit(main())

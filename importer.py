@@ -37,8 +37,13 @@ MAX_CHUNK = 800
 
 
 def split_blocks(text: str) -> list[str]:
-    """MEMORY.md-Struktur: Bloecke getrennt durch eine Zeile mit nur '§'."""
-    parts = re.split(r"\n\s*§\s*\n", text)
+    """MEMORY.md-Struktur: Bloecke getrennt durch eine Zeile mit nur '§'.
+
+    Zeilenweise Trennung, nicht ``\\s*`` um das §: ``\\s`` schluckt auch
+    Zeilenumbrueche, wodurch zwei aufeinanderfolgende Trenner samt Inhalt
+    verschmolzen (Restblock begann mit '§').
+    """
+    parts = re.split(r"(?m)^[ \t]*§[ \t]*$", text)
     return [p.strip() for p in parts if p and p.strip() and p.strip() != "§"]
 
 
@@ -74,7 +79,7 @@ def chunk_markdown(text: str, max_chars: int = MAX_CHUNK) -> list[str]:
         buf = ""
         for para in re.split(r"\n\s*\n", section):
             para = para.strip()
-            if not para:
+            if not para:  # pragma: no cover - section ist getrimmt, Split liefert keine leeren Teile
                 continue
             candidate = f"{buf}\n\n{para}".strip()
             if len(candidate) > max_chars and buf:

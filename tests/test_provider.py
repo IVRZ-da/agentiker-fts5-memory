@@ -2,9 +2,8 @@
 import json
 import os
 
-import pytest
-
 import fts5_memory as plugin
+import pytest
 from fts5_memory import DEFAULTS, Fts5MemoryProvider
 
 FAKTEN = [

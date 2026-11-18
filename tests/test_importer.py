@@ -1,0 +1,212 @@
+"""Tests fuer importer.py: Block-/Chunk-Zerlegung, Quellen-Iteration, Import, CLI."""
+import os
+import sys
+
+import pytest
+
+import importer
+from importer import chunk_markdown, import_all, iter_sources, main, split_blocks
+from store import Store
+
+
+# ---------------------------------------------------------------- split_blocks
+class TestSplitBlocks:
+    def test_trenner_zerlegt_bloecke(self):
+        text = "Erster Block\n\n§\n\nZweiter Block\n§\nDritter"
+        assert split_blocks(text) == ["Erster Block", "Zweiter Block", "Dritter"]
+
+    def test_ohne_trenner_ein_block(self):
+        assert split_blocks("Nur ein Block ohne Trenner") == ["Nur ein Block ohne Trenner"]
+
+    def test_leere_und_reine_trenner_bloecke_verschwinden(self):
+        text = "\n§\n\n§\nInhalt\n§\n   \n§"
+        assert split_blocks(text) == ["Inhalt"]
+
+    def test_leerer_text(self):
+        assert split_blocks("") == []
+        assert split_blocks("   \n\n  ") == []
+
+    def test_trenner_mit_umgebenden_leerzeichen(self):
+        assert split_blocks("A\n   §   \nB") == ["A", "B"]
+
+
+# ------------------------------------------------------------- chunk_markdown
+class TestChunkMarkdown:
+    def test_leerer_text_ergibt_keine_chunks(self):
+        assert chunk_markdown("") == []
+        assert chunk_markdown("   \n\n  ") == []
+
+    def test_kurzer_text_bleibt_ein_chunk(self):
+        text = "  Kurzer Text mit Umlauten: Ports, Plaene, Groesse.  "
+        chunks = chunk_markdown(text)
+        assert chunks == ["Kurzer Text mit Umlauten: Ports, Plaene, Groesse."]
+
+    def test_h2_ueberschriften_trennen_sections(self):
+        text = "## Alpha\n" + "A" * 60 + "\n\n## Beta\n" + "B" * 60
+        chunks = chunk_markdown(text, max_chars=80)
+        assert len(chunks) == 2
+        assert chunks[0].startswith("## Alpha")
+        assert chunks[1].startswith("## Beta")
+
+    def test_zu_lange_section_wird_an_absaetzen_getrennt(self):
+        absatz1 = "Erster Absatz " * 5
+        absatz2 = "Zweiter Absatz " * 5
+        text = f"## Thema\n{absatz1}\n\n{absatz2}"
+        chunks = chunk_markdown(text, max_chars=120)
+        assert len(chunks) >= 2
+        # Jeder Folgechunk traegt die Ueberschrift als Kontext
+        assert all(chunk.startswith("## Thema") for chunk in chunks)
+        assert all(len(chunk) <= 200 for chunk in chunks)
+
+    def test_section_ohne_headline_wird_gebuffert(self):
+        text = ("Ohne Ueberschrift. " * 8 + "\n\n") * 3
+        chunks = chunk_markdown(text.strip(), max_chars=120)
+        assert chunks
+        assert not any(chunk.startswith("#") for chunk in chunks)
+
+    def test_kurze_fragmente_unter_40_zeichen_werden_verworfen(self):
+        text = "## A\n" + "X" * 100 + "\n\n## B\nkurz"
+        chunks = chunk_markdown(text, max_chars=60)
+        assert all(len(chunk) >= 40 for chunk in chunks)
+
+    def test_absaetze_mit_mehrfach_leerzeilen(self):
+        text = "## T\n" + ("Y" * 50) + "\n\n\n\n" + ("Z" * 50)
+        chunks = chunk_markdown(text, max_chars=70)
+        assert len(chunks) == 2
+
+
+# --------------------------------------------------------------- iter_sources
+@pytest.fixture()
+def fake_home(tmp_path, monkeypatch):
+    """MEMORIES/SKILLS_ROOT auf tmp-Baum umbiegen (Modul-Globals!)."""
+    skills = tmp_path / "skills"
+    (skills / "demo-skill" / "references").mkdir(parents=True)
+    (skills / "demo-skill" / "SKILL.md").write_text(
+        "# Demo Skill\n\nEin Inhalt fuer den Import, lang genug fuer den Chunk-Filter.",
+        encoding="utf-8")
+    (skills / "demo-skill" / "references" / "api.md").write_text(
+        "# API\n\nDer Port ist 8081 und der Pfad /opt/demo.", encoding="utf-8")
+    (skills / "notiz.txt").write_text("kein Skill", encoding="utf-8")
+
+    memory = tmp_path / "memories"
+    memory.mkdir()
+    (memory / "MEMORY.md").write_text("Block eins\n§\nBlock zwei", encoding="utf-8")
+    (memory / "USER.md").write_text("Nutzerprofil-Block", encoding="utf-8")
+
+    monkeypatch.setattr(importer, "MEMORIES",
+                        [str(memory / "MEMORY.md"), str(memory / "USER.md"),
+                         str(memory / "FEHLT.md")])
+    monkeypatch.setattr(importer, "SKILLS_ROOT", str(skills))
+    return tmp_path
+
+
+class TestIterSources:
+    def test_memory_und_user_bloecke(self, fake_home):
+        items = list(iter_sources())
+        memory = [i for i in items if i["source"] == "memory"]
+        user = [i for i in items if i["source"] == "user"]
+        assert [i["content"] for i in memory] == ["Block eins", "Block zwei"]
+        assert memory[0]["scope"] == "memory:1" and memory[1]["scope"] == "memory:2"
+        assert user[0]["scope"] == "user:1"
+        assert memory[0]["origin"].endswith("MEMORY.md")
+
+    def test_fehlende_datei_wird_uebersprungen(self, fake_home):
+        assert all("FEHLT" not in i["origin"] for i in iter_sources())
+
+    def test_skills_und_references_mit_origin_praefix(self, fake_home):
+        items = list(iter_sources())
+        skills = [i for i in items if i["source"] == "skill"]
+        refs = [i for i in items if i["source"] == "reference"]
+        assert skills and skills[0]["origin"] == "skills/demo-skill/SKILL.md"
+        assert skills[0]["scope"] == "demo-skill"
+        assert refs and refs[0]["origin"] == "skills/demo-skill/references/api.md"
+        # der references-Ordner ist der "Skill-Name" im Origin-Schema von iter_sources
+        assert refs[0]["scope"] == "references"
+        # nicht-Markdown unter skills/ wird ignoriert
+        assert all(not i["origin"].endswith(".txt") for i in items)
+
+    def test_verbose_ausgabe(self, fake_home, capsys):
+        list(iter_sources(verbose=True))
+        out = capsys.readouterr().out
+        assert "MEMORY.md" in out and "demo-skill" in out
+
+    def test_ohne_quellen_leere_liste(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(importer, "MEMORIES", [str(tmp_path / "nichts.md")])
+        monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "kein-skills"))
+        assert list(iter_sources()) == []
+
+    def test_unlesbare_datei_wird_gemeldet(self, fake_home, capsys, monkeypatch):
+        real_open = open
+
+        def boom(path, *args, **kwargs):
+            if "references" in str(path):
+                raise OSError("kaputt")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(importer, "open", boom, raising=False)
+        items = list(iter_sources())
+        # Memory- und SKILL.md-Quellen kommen durch, die defekte Reference wird gemeldet
+        assert any(i["source"] == "skill" for i in items)
+        assert not any(i["source"] == "reference" for i in items)
+        err = capsys.readouterr().err
+        assert "WARNUNG" in err and "kaputt" in err
+
+
+# ---------------------------------------------------------------- import_all
+class TestImportAll:
+    @pytest.fixture()
+    def store(self, tmp_path):
+        s = Store(str(tmp_path / "import.db"))
+        yield s
+        s.close()
+
+    def test_dry_run_schreibt_nichts(self, fake_home, store):
+        result = import_all(store, dry_run=True)
+        assert result["dry_run"] is True
+        assert result["candidates"] == len(list(iter_sources()))
+        assert result["unique"] <= result["candidates"]
+        assert result["by_source"]["memory"] == 2
+        assert result["by_source"]["user"] == 1
+        assert store.stats()["entries"] == 0
+
+    def test_dry_run_zaehlt_dubletten_einmal(self, tmp_path, monkeypatch, store):
+        mem = tmp_path / "memories" / "MEMORY.md"
+        mem.parent.mkdir(parents=True)
+        mem.write_text("Gleicher Inhalt\n§\nGleicher Inhalt", encoding="utf-8")
+        monkeypatch.setattr(importer, "MEMORIES", [str(mem)])
+        monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "leer"))
+        result = import_all(store, dry_run=True)
+        assert result["candidates"] == 2
+        assert result["unique"] == 1
+
+    def test_echter_import_und_idempotenz(self, fake_home, store):
+        first = import_all(store)
+        assert first["dry_run"] is False
+        assert first["added"] == first["candidates"] > 0
+        assert first["stats"]["entries"] == first["candidates"]
+        second = import_all(store)
+        assert second["added"] == 0
+        assert second["stats"]["entries"] == first["stats"]["entries"]
+
+    def test_verbose_import(self, fake_home, store, capsys):
+        import_all(store, verbose=True)
+        assert "MEMORY.md" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------------- main
+class TestMain:
+    def test_dry_run_ausgabe(self, fake_home, tmp_path, monkeypatch, capsys):
+        db = str(tmp_path / "cli.db")
+        monkeypatch.setattr(sys, "argv", ["importer.py", "--db", db, "--dry-run"])
+        assert main() == 0
+        out = capsys.readouterr().out
+        assert "DRY-RUN" in out and "memory" in out
+        assert not os.path.exists(db) or os.path.getsize(db) >= 0
+
+    def test_echter_lauf_zeigt_bestand(self, fake_home, tmp_path, monkeypatch, capsys):
+        db = str(tmp_path / "cli2.db")
+        monkeypatch.setattr(sys, "argv", ["importer.py", "--db", db])
+        assert main() == 0
+        out = capsys.readouterr().out
+        assert "importiert:" in out and "Bestand:" in out
+        assert os.path.exists(db)

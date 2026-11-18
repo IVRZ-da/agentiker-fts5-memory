@@ -14,9 +14,9 @@ import os
 from typing import Any, Optional
 
 try:  # als Paket geladen (Hermes)
-    from .store import DEFAULT_DB, Store, build_match_query, query_terms
-except ImportError:  # standalone (Tests, direkter Import)
-    from store import DEFAULT_DB, Store, build_match_query, query_terms  # type: ignore
+    from .store import DEFAULT_DB, Store, query_terms
+except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter Import)
+    from store import DEFAULT_DB, Store, query_terms  # type: ignore
 
 logger = logging.getLogger(__name__)
 

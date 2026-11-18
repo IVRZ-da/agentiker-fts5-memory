@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from store import Store, build_match_query, STOPWORDS
+from store import STOPWORDS, Store, build_match_query
 
 
 @pytest.fixture()
@@ -160,3 +160,18 @@ class TestStore:
         assert errors == [], errors
         assert store.stats()["entries"] >= 5
         store.close()
+
+
+class TestStoreRandfaelle:
+    def test_search_bei_kaputtem_fts_index_gibt_leere_liste(self, store):
+        # FTS-Tabelle weg -> sqlite3.OperationalError, Suche darf nicht crashen
+        store._connect().execute("DROP TABLE entries_fts")
+        assert store.search("Port 3002") == []
+
+    def test_list_recent_mit_scope(self, store):
+        store.add("Fakt im Scope skill", source="skill", scope="skill")
+        store.add("Fakt im Scope memory", source="memory", scope="memory")
+        treffer = store.list_recent(limit=5, scope="skill")
+        assert len(treffer) == 1
+        assert treffer[0]["scope"] == "skill"
+        assert store.list_recent(limit=5) != []

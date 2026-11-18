@@ -3,6 +3,35 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.2] — 2026-11-18
+
+### Added
+- `tests/test_importer.py` (24 Tests): `split_blocks`, `chunk_markdown`, `iter_sources`,
+  `import_all` (dry-run, Dedupe, Idempotenz) und `main()` — importer.py von 0 % auf 100 %.
+- `tests/test_provider_edges.py` (24 Tests): Settings-Pfade (Config, Env-Override, kaputte
+  Config), `_truncate`/`_snippet`-Fenster, `minScore`-/`includeSources`-Filter, Budget-Grenze,
+  `unavailable_reason`, `recall_status` (mit `agent`-Stub), Fehler-JSON in `handle_tool_call`,
+  `create_provider`.
+- `TestStoreRandfaelle`: Suche bei gedropptem FTS-Index (OperationalError → leere Liste) und
+  `list_recent` mit Scope.
+  Gesamt-Coverage **68,3 % → 100,0 %** (432 Statements, 0 Miss, 98 Tests).
+- `.coveragerc`: Messbereich nur Produktivcode (tests/ omitted), `fail_under = 90`.
+- Pre-Commit-Hook: **Ruff (E,F,I,W) blockierend** auf geänderte `.py`, **Coverage-Gate
+  ≥ 90 % blockierend** (`--cov=. --cov-fail-under=90` im selben pytest-Lauf), Timeouts
+  (pytest 900 s, ruff 120 s), klare Warnung wenn `pytest-cov`/`ruff` fehlen.
+- `[tool.ruff]` in pyproject.toml: `line-length = 110`, `select = [E,F,I,W]`.
+
+### Fixed
+- `importer.split_blocks()`: das `\s*` um das `§` schluckte auch Zeilenumbrüche — zwei
+  aufeinanderfolgende Trenner verschmolzen Blöcke, der Folgeblock begann mit `§`.
+  Trennung läuft jetzt zeilenweise (`^[ \t]*§[ \t]*$`).
+- `__init__.py`: ungenutzter Import `build_match_query` entfernt (Ruff F401).
+
+### Verified
+- Gate negativ: `COVERAGE_MIN = 100` bei 98 % Code → Commit blockiert (Exit 1, „Required
+  test coverage of 100% not reached"), positiv: 90 → grün mit `✓ TOTAL 432 0 100%`.
+- Messung identisch mit `/usr/bin/python3` und Hermes-venv (kein umgebungsabhängiger Pfad).
+
 ## [0.1.1] — 2026-11-18
 
 ### Fixed
