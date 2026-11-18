@@ -210,3 +210,61 @@ class TestMain:
         out = capsys.readouterr().out
         assert "importiert:" in out and "Bestand:" in out
         assert os.path.exists(db)
+
+
+class TestReconcile:
+    """import_all haelt den Store deckungsgleich mit den Quelldateien."""
+
+    def _store(self, tmp_path):
+        import os as _os
+
+        from store import Store
+
+        return Store(_os.path.join(tmp_path, "reconcile.db"))
+
+    def test_geaenderte_datei_ersetzt_alten_chunk(self, tmp_path, monkeypatch):
+        mem = tmp_path / "MEMORY.md"
+        mem.write_text("Block alt\n", encoding="utf-8")
+        monkeypatch.setattr(importer, "MEMORIES", [str(mem)])
+        monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "keine-skills"))
+
+        store = self._store(tmp_path)
+        import_all(store)
+        assert {r["content"] for r in store.list_recent(limit=10)} == {"Block alt"}
+
+        mem.write_text("Block neu\n", encoding="utf-8")
+        result = import_all(store)
+        inhalte = {r["content"] for r in store.list_recent(limit=10)}
+        assert inhalte == {"Block neu"}, "der alte Chunk muss verschwunden sein"
+        assert result["added"] == 1 and result["removed"] == 1
+        store.close()
+
+    def test_geloeschte_datei_faellt_aus_dem_index(self, tmp_path, monkeypatch):
+        a, b = tmp_path / "A.md", tmp_path / "B.md"
+        a.write_text("Inhalt A\n", encoding="utf-8")
+        b.write_text("Inhalt B\n", encoding="utf-8")
+        monkeypatch.setattr(importer, "MEMORIES", [str(a), str(b)])
+        monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "keine-skills"))
+
+        store = self._store(tmp_path)
+        import_all(store)
+        assert len(store.list_recent(limit=10)) == 2
+
+        b.unlink()
+        result = import_all(store)
+        assert result["stale"] == 1
+        assert {r["content"] for r in store.list_recent(limit=10)} == {"Inhalt A"}
+        store.close()
+
+    def test_import_all_schreibt_frische_metadaten(self, tmp_path, monkeypatch):
+        mem = tmp_path / "MEMORY.md"
+        mem.write_text("Ein Block\n", encoding="utf-8")
+        monkeypatch.setattr(importer, "MEMORIES", [str(mem)])
+        monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "keine-skills"))
+
+        store = self._store(tmp_path)
+        import_all(store)
+        stats = store.stats()
+        assert stats["last_indexed"], "last_indexed muss nach dem Lauf gesetzt sein"
+        assert store.get_meta("last_index_added") == "1"
+        store.close()

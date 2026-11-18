@@ -189,3 +189,43 @@ class TestRegister:
         ctx = Ctx()
         plugin.register(ctx)
         assert isinstance(ctx.provider, Fts5MemoryProvider)
+
+
+class TestSearchToolBudget:
+    """Das Tool liefert Snippets mit Budget statt roher Chunks (bis 9 KB pro Treffer)."""
+
+    def test_search_tool_budget(self, provider):
+        import json
+
+        store = provider._store_instance()
+        for i in range(8):
+            store.add(f"Port 3002 Fakt {i} " + "details " * 100)
+        out = provider.handle_tool_call("fts5_memory_search",
+                                        {"query": "Port 3002", "limit": 10})
+        data = json.loads(out)
+        assert len(out) <= 6500, f"{len(out)} Zeichen Antwort"
+        assert data["results"], "es muss Treffer geben"
+        assert all(len(r["content"]) <= 401 for r in data["results"])
+
+    def test_search_tool_snippet_null_gibt_vollen_chunk(self, provider):
+        import json
+
+        provider._store_instance().add("Port 3002 " + "y" * 900)
+        out = provider.handle_tool_call("fts5_memory_search",
+                                        {"query": "Port 3002", "snippet": 0})
+        inhalt = json.loads(out)["results"][0]["content"]
+        assert len(inhalt) > 800
+
+    def test_search_tool_max_chars_begrenzt_trefferzahl(self, provider):
+        import json
+
+        store = provider._store_instance()
+        for i in range(10):
+            store.add(f"Port 3002 Eintrag {i} " + "z" * 500)
+        out = provider.handle_tool_call("fts5_memory_search",
+                                        {"query": "Port 3002", "limit": 10, "max_chars": 1000})
+        data = json.loads(out)
+        # Invariante: das Budget wird eingehalten, ausser der erste Treffer sprengt es allein
+        assert data["chars"] <= 1000 or len(data["results"]) == 1
+        assert len(out) < 2600
+        assert all(len(r["content"]) <= 401 for r in data["results"])

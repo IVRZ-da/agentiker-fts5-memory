@@ -118,7 +118,7 @@ class TestProviderRandfaelle:
         assert "FTS5-Memory aktiv" in block and "fts5_memory_search" in block
 
     def test_prefetch_min_score_filtert_alles(self, provider):
-        provider._settings["minScore"] = -1000.0
+        provider._settings["minScore"] = 1000.0
         provider.handle_tool_call("fts5_memory_add",
                                   {"content": "Firecrawl Port 3002", "source": "memory"})
         assert provider.prefetch("Firecrawl Port") == ""

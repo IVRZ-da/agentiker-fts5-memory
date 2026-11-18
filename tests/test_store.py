@@ -175,3 +175,309 @@ class TestStoreRandfaelle:
         assert len(treffer) == 1
         assert treffer[0]["scope"] == "skill"
         assert store.list_recent(limit=5) != []
+
+
+ALT_SCHEMA = """
+CREATE TABLE entries (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT    NOT NULL,
+  source     TEXT    NOT NULL DEFAULT 'manual',
+  origin     TEXT    NOT NULL DEFAULT '',
+  scope      TEXT    NOT NULL DEFAULT '',
+  content    TEXT    NOT NULL,
+  hash       TEXT    NOT NULL UNIQUE
+);
+CREATE VIRTUAL TABLE entries_fts USING fts5(
+  content, scope, content='entries', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 2"
+);
+CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN
+  INSERT INTO entries_fts(rowid, content, scope) VALUES (new.id, new.content, new.scope);
+END;
+CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, content, scope)
+    VALUES('delete', old.id, old.content, old.scope);
+END;
+CREATE TRIGGER entries_au AFTER UPDATE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, content, scope)
+    VALUES('delete', old.id, old.content, old.scope);
+  INSERT INTO entries_fts(rowid, content, scope) VALUES (new.id, new.content, new.scope);
+END;
+"""
+
+ALT_EINTRAEGE = [
+    # (content, origin, scope) — so wie der alte Importer sie geschrieben hat
+    ("Firecrawl API laeuft auf Port 3002", "skills/ivory-green/demo-skill/references/api.md",
+     "references"),
+    ("honcho-api.service laeuft nicht mehr", "skills/devops/demo-skill/SKILL.md", "demo-skill"),
+    ("MEMORY.md Block ohne Skill", "/home/jo/.hermes/memories/MEMORY.md", "memory:1"),
+]
+
+
+def _alte_db(path):
+    """Legt einen Store im Schema von 0.1.2 an (ohne skill-Spalte)."""
+    import hashlib
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.executescript(ALT_SCHEMA)
+    for content, origin, scope in ALT_EINTRAEGE:
+        conn.execute(
+            "INSERT INTO entries(created_at, source, origin, scope, content, hash) "
+            "VALUES('2026-01-01T00:00:00', 'skill', ?, ?, ?, ?)",
+            (origin, scope, content, hashlib.sha1(content.encode()).hexdigest()))
+    conn.commit()
+    return conn
+
+
+class TestSkill:
+    """skill-Spalte: Filter fuer references-Chunks, ohne das BM25-Ranking zu verschieben."""
+
+    def test_skill_from_origin(self):
+        from store import skill_from_origin
+
+        assert skill_from_origin("skills/ivory-green/medusa-v2/SKILL.md") == "medusa-v2"
+        assert skill_from_origin("skills/devops/nginx/references/x.md") == "nginx"
+        assert skill_from_origin("/home/jo/.hermes/memories/MEMORY.md") == ""
+        assert skill_from_origin("tool") == ""
+        assert skill_from_origin("") == ""
+
+    def test_add_setzt_skill_aus_origin(self, store):
+        store.add("Fakt aus einer Referenz", origin="skills/cat/mein-skill/references/r.md")
+        row = store.get(1)
+        assert row is not None
+        assert row["skill"] == "mein-skill"
+        assert row["scope"] == ""  # scope bleibt, was der Aufrufer setzt
+
+    def test_skill_filter_findet_references_chunks(self, store):
+        store.add("Port 3002 gehoert zu Firecrawl", scope="references",
+                  origin="skills/a/ziel-skill/references/api.md")
+        store.add("Port 3002 gehoert zu was anderem", scope="references",
+                  origin="skills/a/anderer-skill/references/api.md")
+        treffer = store.search("Port 3002", skill="ziel-skill")
+        assert len(treffer) == 1
+        assert treffer[0]["skill"] == "ziel-skill"
+        # gleicher Filter ueber scope liefert weiterhin beide (scope ist nicht der Skill)
+        assert len(store.search("Port 3002", scope="references")) == 2
+
+    def test_skill_column_migration_backfill(self, tmp_path):
+        path = os.path.join(tmp_path, "alt.db")
+        conn = _alte_db(path)
+        conn.close()
+
+        store = Store(path)  # Migration laeuft hier
+        rows = {r["origin"]: r for r in store.list_recent(limit=10)}
+        ref = rows["skills/ivory-green/demo-skill/references/api.md"]
+        assert ref["skill"] == "demo-skill"
+        assert ref["scope"] == "references"  # Ranking-Anker bleibt unangetastet
+        assert rows["skills/devops/demo-skill/SKILL.md"]["skill"] == "demo-skill"
+        assert rows["/home/jo/.hermes/memories/MEMORY.md"]["skill"] == ""
+        assert store.stats()["by_skill"]["demo-skill"] == 2
+        store.close()
+
+        # zweiter Start: idempotent, kein Backfill mehr
+        store2 = Store(path)
+        assert store2.stats()["entries"] == 3
+        assert store2.get(1)["skill"] == "demo-skill"
+        store2.close()
+
+    def test_ranking_snapshot_unchanged(self, tmp_path):
+        """Kernbeweis: die skill-Spalte steht nicht im FTS-Index, bm25 bleibt identisch."""
+        path = os.path.join(tmp_path, "snapshot.db")
+        conn = _alte_db(path)
+        query = '"port"* OR "firecrawl"* OR "honcho"*'
+
+        def snapshot(c):
+            return [(r[0], round(r[1], 6)) for r in c.execute(
+                "SELECT e.id, bm25(entries_fts) FROM entries_fts JOIN entries e "
+                "ON e.id = entries_fts.rowid WHERE entries_fts MATCH ? "
+                "ORDER BY 2, 1", (query,))]
+
+        vorher = snapshot(conn)
+        conn.close()
+        assert vorher, "Fixture muss Treffer liefern"
+
+        store = Store(path)  # Migration laeuft hier
+        nachher = snapshot(store._connect())
+        store.close()
+
+        assert nachher == vorher  # identische IDs UND identische bm25-Scores
+
+    def test_add_many_mit_leerem_content_und_ohne_rows(self, store):
+        assert store.add_many([]) == 0
+        assert store.add_many([{"content": ""}, {"content": "   "}]) == 0
+        assert store.stats()["entries"] == 0
+
+    def test_list_recent_mit_skill(self, store):
+        store.add("Referenzfakt im Skill", scope="references",
+                  origin="skills/a/mein-skill/references/r.md")
+        store.add("Fakt in anderem Skill", scope="references",
+                  origin="skills/a/fremd-skill/references/r.md")
+        treffer = store.list_recent(limit=5, skill="mein-skill")
+        assert len(treffer) == 1
+        assert treffer[0]["skill"] == "mein-skill"
+
+    def test_update_trigger_synct_content_aber_nicht_skill(self, store):
+        entry_id = store.add("alter Text zum Suchen", origin="skills/a/b/SKILL.md")
+        conn = store._connect()
+
+        conn.execute("UPDATE entries SET skill='neuer-skill' WHERE id=?", (entry_id,))
+        conn.commit()
+        assert store.search("alter") != []  # FTS unberuehrt, Treffer bleibt
+
+        conn.execute("UPDATE entries SET content='voellig neuer Text' WHERE id=?", (entry_id,))
+        conn.commit()
+        assert store.search("alter") == []
+        assert store.search("voellig") != []
+
+
+
+class TestStatsCache:
+    """stats() laeuft in system_prompt_block() in JEDEM Turn — es muss billig sein."""
+
+    def test_stats_cache_hits_under_1ms(self, store):
+        import time
+
+        store.add("Fakt fuer den Cache", source="manual")
+        store.stats()  # Cache fuellen
+        start = time.perf_counter()
+        for _ in range(20):
+            store.stats()
+        pro_aufruf = (time.perf_counter() - start) / 20
+        assert pro_aufruf < 0.001, f"{pro_aufruf * 1000:.3f} ms pro gecachtem Aufruf"
+
+    def test_stats_freshness_after_external_write(self, store):
+        vorher = store.stats()
+        assert vorher["entries"] >= 0
+        # zweite Store-Instanz = zweiter Prozess (Cron-Reindex) auf derselben Datei
+        zweiter = Store(store.db_path)
+        zweiter.add("Fakt aus einem anderen Prozess")
+        zweiter.close()
+
+        nachher = store.stats()
+        assert nachher["entries"] == vorher["entries"] + 1
+        assert nachher["newest_entry"] >= vorher["newest_entry"]
+
+    def test_stats_liefert_last_indexed_aus_meta(self, store):
+        store.add("irgendein Fakt")
+        store.set_meta("last_index_run", "2026-11-18T04:30:00")
+        assert store.stats()["last_indexed"] == "2026-11-18T04:30:00"
+        assert store.get_meta("gibt-es-nicht", "fallback") == "fallback"
+
+    def test_file_stamp_ohne_dateien(self, tmp_path):
+        s = Store.__new__(Store)  # nur der Pfad zaehlt, kein Schema noetig
+        s.db_path = os.path.join(tmp_path, "gibtsnicht.db")
+        assert s._file_stamp() == (0, 0, 0, 0)
+
+
+class TestAndPool:
+    """AND-Pool nur bei kurzen Queries: ab 6 Termen laeuft er ins Leere, kostet aber Zeit.
+
+    Schwelle 5 statt 4, weil Frage P01 der Bench-Suite genau fuenf Terme hat und ohne den
+    AND-Pool aus dem 400-Token-Block faellt (gemessen: Schwelle 4 -> 84,4 %, 5 -> 86,7 %).
+    """
+
+    def test_and_pool_skipped_above_5_terms(self, store, monkeypatch):
+        from store import AND_MAX_TERMS
+
+        assert AND_MAX_TERMS == 5
+        gesehen = []
+        original = store._run_match
+
+        def spion(match, limit, scope="", skill=""):
+            gesehen.append(match)
+            return original(match, limit, scope, skill)
+
+        monkeypatch.setattr(store, "_run_match", spion)
+        store.add("alpha beta gamma delta epsilon zeta")
+
+        store.search("alpha beta gamma delta epsilon zeta")
+        assert gesehen, "Suche muss mindestens den OR-Pool absetzen"
+        assert not any(" AND " in m for m in gesehen), "6 Terme: kein AND-Pool"
+
+        gesehen.clear()
+        store.search("alpha beta gamma delta epsilon")
+        assert any(" AND " in m for m in gesehen), "5 Terme: AND-Pool zuerst"
+
+
+class TestReconciliation:
+    """Der Importer ersetzt pro Quelldatei; ein Abbruch darf NICHTS loeschen."""
+
+    def test_replace_origins_ersetzt_je_datei(self, store):
+        store.add_many([
+            {"content": "alter Chunk eins", "origin": "skills/a/x/SKILL.md", "source": "skill",
+             "scope": "x"},
+            {"content": "alter Chunk zwei", "origin": "skills/a/x/SKILL.md", "source": "skill",
+             "scope": "x"},
+            {"content": "unberuehrt andere Datei", "origin": "skills/a/y/SKILL.md",
+             "source": "skill", "scope": "y"},
+        ])
+        result = store.replace_origins({"skills/a/x/SKILL.md": [
+            {"content": "neuer Chunk", "origin": "skills/a/x/SKILL.md", "source": "skill",
+             "scope": "x"}]})
+        assert result == {"added": 1, "removed": 2}
+        inhalte = {r["content"] for r in store.list_recent(limit=10)}
+        assert inhalte == {"neuer Chunk", "unberuehrt andere Datei"}
+
+    def test_replace_origins_ignoriert_leeren_und_tool_origin(self, store):
+        store.add("manueller Fakt ohne origin", source="manual", origin="")
+        store.add("Fakt aus dem Tool", source="manual", origin="tool")
+        store.replace_origins({"": [{"content": "boese", "source": "skill"}],
+                               "tool": [{"content": "auch boese", "source": "skill"}]})
+        inhalte = {r["content"] for r in store.list_recent(limit=10)}
+        assert "manueller Fakt ohne origin" in inhalte
+        assert "Fakt aus dem Tool" in inhalte
+
+    def test_replace_origins_rollback_laesst_alte_eintraege_stehen(self, store, monkeypatch):
+        store.add_many([
+            {"content": "datei A alt", "origin": "skills/a/a/SKILL.md", "source": "skill"},
+            {"content": "datei B alt", "origin": "skills/a/b/SKILL.md", "source": "skill"},
+        ])
+        aufrufe = {"n": 0}
+        original = store._insert_rows
+
+        def kaputt(conn, rows):
+            aufrufe["n"] += 1
+            if aufrufe["n"] == 2:
+                raise RuntimeError("Simulierter Abbruch mitten im Batch")
+            return original(conn, rows)
+
+        monkeypatch.setattr(store, "_insert_rows", kaputt)
+        with pytest.raises(RuntimeError):
+            store.replace_origins({
+                "skills/a/a/SKILL.md": [{"content": "datei A neu", "source": "skill"}],
+                "skills/a/b/SKILL.md": [{"content": "datei B neu", "source": "skill"}],
+            })
+        monkeypatch.undo()
+
+        inhalte = {r["content"] for r in store.list_recent(limit=10)}
+        assert "datei A alt" in inhalte, "Rollback muss den bereits geloeschten Origin zurueckholen"
+        assert "datei B alt" in inhalte
+        assert "datei A neu" not in inhalte
+
+    def test_purge_missing_origins_entfernt_geloeschte_dateien(self, store):
+        store.add_many([
+            {"content": "datei eins", "origin": "skills/a/x/SKILL.md", "source": "skill"},
+            {"content": "datei zwei", "origin": "skills/a/gone/SKILL.md", "source": "skill"},
+            {"content": "manuell", "source": "manual", "origin": "tool"},
+        ])
+        weg = store.purge_missing_origins({"skills/a/x/SKILL.md"})
+        assert weg == 1
+        inhalte = {r["content"] for r in store.list_recent(limit=10)}
+        assert "datei zwei" not in inhalte
+        assert {"datei eins", "manuell"} <= inhalte
+
+    def test_optimize_haelt_den_index_funktionsfaehig(self, store):
+        store.add("Port 3002 gehoert zu Firecrawl")
+        result = store.optimize()
+        assert {"busy", "log_frames", "checkpointed", "vacuumed"} <= set(result)
+        assert store.search("Port 3002")
+
+    def test_optimize_vacuumt_bei_viel_freien_seiten(self, store):
+        for i in range(300):
+            store.add(f"Fakt Nummer {i} mit etwas Text zum Fuellen")
+        store._connect().execute("DELETE FROM entries")
+        store._connect().commit()
+        result = store.optimize(vacuum_freelist_pct=1.0)
+        assert result["vacuumed"] is True
+        assert result["freelist_pages"] >= 0

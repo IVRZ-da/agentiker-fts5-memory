@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.1"
+PLUGIN_VERSION = "0.1.3"
 INDICATOR = "FTS5"
 
 DEFAULTS = {
@@ -30,6 +30,7 @@ DEFAULTS = {
     "minScore": 0.0,
     "dbPath": DEFAULT_DB,
     "snippetChars": 400,
+    "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
 }
 
@@ -171,13 +172,17 @@ class Fts5MemoryProvider:
             return ""
         try:
             hits = self._store_instance().search(
-                query, limit=int(self._settings.get("maxHits", 6)))
+                query, limit=int(self._settings.get("maxHits", 4)))
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory prefetch: %s", exc)
             return ""
+        # bm25 liefert negative Werte, kleiner = besser. minScore ist die Mindest-Relevanz:
+        # 0 laesst alles durch, 1.0 nur Treffer mit -bm25 >= 1. Vorher stand hier
+        # "score <= minScore" — ein positiver minScore warf damit genau die besten Treffer weg
+        # und behielt die schlechten.
         min_score = float(self._settings.get("minScore", 0.0) or 0.0)
-        if min_score:
-            hits = [h for h in hits if h["score"] <= min_score]
+        if min_score > 0:
+            hits = [h for h in hits if -h["score"] >= min_score]
         include = (self._settings.get("includeSources") or "").strip()
         if include:
             allowed = {s.strip() for s in include.split(",") if s.strip()}
@@ -186,7 +191,7 @@ class Fts5MemoryProvider:
             self._last_hits = 0
             return ""
 
-        snippet = int(self._settings.get("snippetChars", 300))
+        snippet = int(self._settings.get("snippetChars", 400))
         budget_chars = budget_tokens * 4
         try:
             terms = query_terms(query)
@@ -194,8 +199,11 @@ class Fts5MemoryProvider:
             terms = []
         lines, used = ["<fts5-memory>"], len("<fts5-memory>")
         for hit in hits:
-            scope = hit.get("scope") or hit.get("source") or "memory"
-            line = f"- [{scope}] {_snippet(hit['content'], snippet, terms)}"
+            # Label bewusst aus scope/source, NICHT aus skill: der Skill-Name ist laenger
+            # ("ivory-green" statt "references") und kostet im 400-Token-Budget messbar
+            # Recall (86,7 % -> 84,4 %). Im Tool-Output steht skill weiterhin drin.
+            label = hit.get("scope") or hit.get("source") or "memory"
+            line = f"- [{label}] {_snippet(hit['content'], snippet, terms)}"
             if used + len(line) + 1 > budget_chars:
                 break
             lines.append(line)
@@ -245,7 +253,13 @@ class Fts5MemoryProvider:
                    "Pfade, systemd-Unit-Namen, Regeln und fruehere Fakten statt zu raten.",
                    {"query": {"type": "string", "description": "Suchbegriffe, Freitext"},
                     "limit": {"type": "integer", "description": "Treffer (default 6)"},
-                    "scope": {"type": "string", "description": "optional: nur ein Scope/Skill"}},
+                    "scope": {"type": "string", "description": "optional: nur ein Scope"},
+                    "skill": {"type": "string",
+                              "description": "optional: nur ein Skill (auch dessen references)"},
+                    "snippet": {"type": "integer",
+                                "description": "Zeichen pro Treffer (default 400, 0 = voller Chunk)"},
+                    "max_chars": {"type": "integer",
+                                  "description": "Gesamtbudget der Antwort (default 6000 Zeichen)"}},
                    ["query"]),
             schema("fts5_memory_add",
                    "Speichert einen Fakt idempotent im FTS5-Memory (Dedupe ueber Inhalts-Hash).",
@@ -267,25 +281,47 @@ class Fts5MemoryProvider:
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
-                hits = store.search(str(args.get("query", "")),
-                                    limit=int(args.get("limit", self._settings.get("maxHits", 6))),
-                                    scope=str(args.get("scope", "") or ""))
+                query = str(args.get("query", ""))
+                hits = store.search(query,
+                                    limit=int(args.get("limit", self._settings.get("maxHits", 4))),
+                                    scope=str(args.get("scope", "") or ""),
+                                    skill=str(args.get("skill", "") or ""))
                 if not hits:
                     return json.dumps({"results": [], "hint": "kein Treffer"}, ensure_ascii=False)
-                return json.dumps({"results": [
-                    {"id": h["id"], "score": round(h["score"], 3), "scope": h["scope"],
-                     "source": h["source"], "content": h["content"]} for h in hits]},
-                    ensure_ascii=False)
+                # Budget auch fuer das Tool: ein Volltext-Chunk kann bis 9.000 Zeichen haben,
+                # zehn Treffer waeren ~2.400 Tokens. Default: 400 Zeichen pro Treffer (Fenster
+                # an der term-dichtesten Stelle) und 6.000 Zeichen fuer die ganze Antwort.
+                terms = query_terms(query)
+                snippet_chars = int(args.get("snippet", self._settings.get("snippetChars", 400)))
+                budget = int(args.get("max_chars", self._settings.get("toolMaxChars", 6000)))
+                results: list[dict[str, Any]] = []
+                used = 0
+                for hit in hits:
+                    text = (_snippet(hit["content"], snippet_chars, terms)
+                            if snippet_chars > 0 else hit["content"])
+                    size = len(text) + 120  # JSON-Rahmen je Treffer
+                    if results and used + size > budget:
+                        break
+                    results.append({"id": hit["id"], "score": round(hit["score"], 3),
+                                    "scope": hit["scope"], "skill": hit.get("skill", ""),
+                                    "source": hit["source"], "content": text})
+                    used += size
+                payload: dict[str, Any] = {"results": results,
+                                           "chars": used,
+                                           "omitted": max(0, len(hits) - len(results))}
+                return json.dumps(payload, ensure_ascii=False)
 
             if tool_name == "fts5_memory_add":
                 new_id = store.add(str(args.get("content", "")),
                                    source=str(args.get("source", "manual")),
-                                   scope=str(args.get("scope", "") or ""), origin="tool")
+                                   scope=str(args.get("scope", "") or ""), origin="tool",
+                                   skill=str(args.get("skill", "") or ""))
                 return json.dumps({"added": new_id is not None, "id": new_id}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_list":
                 rows = store.list_recent(limit=int(args.get("limit", 20)),
-                                         scope=str(args.get("scope", "") or ""))
+                                         scope=str(args.get("scope", "") or ""),
+                                         skill=str(args.get("skill", "") or ""))
                 return json.dumps({"entries": rows}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_forget":

@@ -3,6 +3,51 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.3] — 2026-11-18
+
+### Added
+- `entries.skill` (nicht im FTS5-Index) + Index + automatische Migration mit Backfill aus
+  `origin`: die 17.015 references-Chunks trugen als `scope` nur „references" und waren damit
+  für den Scope-Filter unsichtbar (79 % des Bestands). `fts5_memory_search(skill=...)` und
+  `fts5_memory_list(skill=...)` filtern jetzt auf den echten Skill-Namen.
+  `scope` bleibt unverändert, weil er als Ranking-Anker im BM25-Index steht (Test
+  `test_ranking_snapshot_unchanged` vergleicht IDs **und** bm25-Scores vor/nach der Migration).
+- `stats()` cached sein Ergebnis über `(mtime, size)` von DB **und** WAL-Datei: 11,4 ms → 0,005 ms
+  pro Turn (läuft in `system_prompt_block()`), invalidiert auch bei Schreibvorgängen aus einem
+  anderen Prozess (Cron-Reindex).
+- `stats()` liefert `last_indexed` und `newest_entry`; der Reindex schreibt `last_index_run`.
+- `meta`-Tabelle (key/value) für Index-Metadaten.
+- `Store.replace_origins()` / `purge_missing_origins()`: der Import ist jetzt eine Reconciliation
+  pro Quelldatei (Hash-Diff statt additiv). Geänderte Skill-Abschnitte hinterlassen keine alten
+  Chunks mehr, gelöschte Dateien fallen aus dem Index.
+- `Store.optimize()`: FTS-Segment-Merge + `wal_checkpoint(PASSIVE)` + VACUUM nur bei > 15 %
+  freien Seiten.
+- `index` auf `entries.origin`: ohne ihn war jeder Import ein Full Table Scan pro Datei
+  (15 s für 1.891 Dateien).
+- `fts5_memory_search` hat `snippet` und `max_chars`. Antworten sind gedeckelt (Default 400
+  Zeichen je Treffer, 6.000 Zeichen gesamt) statt bis zu 9,5 KB roher Chunk.
+- Cronjob `fts5-memory-reindex` (täglich 04:30, no-agent) mit Lockfile, Log und Rotation.
+- Tests: `TestSkill`, `TestStatsCache`, `TestAndPool`, `TestReconciliation`, `TestSearchToolBudget`,
+  `test_version_sync_*` — 123 Tests, Coverage 100 %.
+
+### Changed
+- AND-Pool läuft nur noch bis 5 Frageterme (darüber praktisch immer leer). Schwelle 4 kostet
+  Recall (86,7 % → 84,4 %, Frage P01) — 5 hält die Quote.
+- `add_many()` und `replace_origins()` schreiben in einer Transaktion; `add_many` zählt per
+  COUNT-Differenz statt `total_changes` (die FTS-Trigger zählten mit).
+- `UPDATE`-Trigger nur noch auf `content, scope` (`AFTER UPDATE OF`): ein `skill`-Backfill über
+  21.000 Zeilen schrieb vorher den kompletten FTS-Index neu (4,3 s → 1,7 s).
+- `MIN_TOKEN` 3 → 2: kurze Fakten wie `v2`, `22`, `db` waren nicht suchbar.
+- Reihenfolge der Defaults vereinheitlicht: `maxHits` überall 4, `snippetChars` überall 400.
+
+### Fixed
+- `minScore` war invertiert: geprüft wurde `score <= minScore`, bm25 ist aber negativ — ein
+  positiver `minScore` behielt damit die schlechtesten Treffer und warf die besten weg.
+  Jetzt: Mindest-Relevanz `-score >= minScore`, 0 = alles.
+- `db_bytes` in `stats()` lieferte die WAL-Größe statt der DB-Größe.
+- Prefetch-Label bleibt `scope`/`source`: ein Skill-Name im Label kostet im 400-Token-Budget
+  messbar Recall (86,7 % → 84,4 %).
+
 ## [0.1.2] — 2026-11-18
 
 ### Added
