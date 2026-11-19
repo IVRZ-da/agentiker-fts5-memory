@@ -64,10 +64,28 @@ class TestChunkMarkdown:
         assert chunks
         assert not any(chunk.startswith("#") for chunk in chunks)
 
-    def test_kurze_fragmente_unter_40_zeichen_werden_verworfen(self):
-        text = "## A\n" + "X" * 100 + "\n\n## B\nkurz"
+    def test_reine_ueberschriften_chunks_werden_verworfen(self):
+        """Ein Chunk ohne eine einzige Inhaltszeile traegt keinen Fakt."""
+        text = "## A\n" + "X" * 100 + "\n\n## B\n\n## C\n"
         chunks = chunk_markdown(text, max_chars=60)
-        assert all(len(chunk) >= 40 for chunk in chunks)
+        assert chunks
+        assert not any(chunk.strip() in {"## B", "## C"} for chunk in chunks)
+
+    def test_kurze_inhalts_chunks_bleiben_erhalten(self):
+        """Regression: ein kurzer, aber vollstaendiger Fakt darf nicht verschwinden."""
+        text = "## A\n" + "X" * 100 + "\n\n## Ports\nPort 3002"
+        chunks = chunk_markdown(text, max_chars=60)
+        assert any("Port 3002" in chunk for chunk in chunks)
+
+    def test_ein_satz_absatz_unter_40_zeichen_bleibt(self):
+        text = "## Team\nAnna ist dabei."
+        chunks = chunk_markdown(text, max_chars=200)
+        assert chunks == ["## Team\nAnna ist dabei."]
+
+    def test_leerer_text_und_nur_markup(self):
+        assert chunk_markdown("") == []
+        assert chunk_markdown("   \n\n  ") == []
+        assert chunk_markdown("## Nur eine Ueberschrift") == []
 
     def test_absaetze_mit_mehrfach_leerzeilen(self):
         text = "## T\n" + ("Y" * 50) + "\n\n\n\n" + ("Z" * 50)

@@ -48,6 +48,18 @@ def split_blocks(text: str) -> list[str]:
     return [p.strip() for p in parts if p and p.strip() and p.strip() != "§"]
 
 
+def _nur_ueberschriften(chunk: str) -> bool:
+    """True, wenn der Chunk ausschliesslich aus Ueberschriften besteht.
+
+    Frueher wurde pauschal alles unter 40 Zeichen verworfen. Das traf auch kurze, aber
+    vollstaendige Fakten ("Port 3002", ein Ein-Satz-Absatz). Massgeblich ist nicht die
+    Laenge, sondern ob ueberhaupt Inhalt da ist: ein Chunk aus lauter ``#``-Zeilen
+    traegt keinen Fakt.
+    """
+    zeilen = [z.strip() for z in chunk.splitlines() if z.strip()]
+    return bool(zeilen) and all(z.startswith("#") for z in zeilen)
+
+
 def chunk_markdown(text: str, max_chars: int = MAX_CHUNK) -> list[str]:
     """Teilt Markdown an '## '-Ueberschriften und danach an Absaetzen.
 
@@ -58,7 +70,9 @@ def chunk_markdown(text: str, max_chars: int = MAX_CHUNK) -> list[str]:
     if not text:
         return []
     if len(text) <= max_chars:
-        return [text]
+        # Auch der Kurz-Pfad muss filtern: eine Datei aus einer einzigen Ueberschrift
+        # haette sonst einen Chunk ohne Inhalt erzeugt.
+        return [] if _nur_ueberschriften(text) else [text]
 
     sections: list[str] = []
     current: list[str] = []
@@ -90,7 +104,17 @@ def chunk_markdown(text: str, max_chars: int = MAX_CHUNK) -> list[str]:
                 buf = candidate
         if buf:
             chunks.append(buf)
-    return [c for c in chunks if len(c) >= 40]
+    return [c for c in chunks if not _nur_ueberschriften(c)]
+
+
+def _lies(path: str) -> str:
+    """Liest eine Datei als UTF-8 und schliesst das Handle sicher.
+
+    Frueher stand hier ``open(path).read()`` ohne ``with``: das Handle blieb bis zum
+    GC offen. Bei einem Reindex-Lauf ueber ~1900 Dateien sammelt das Deskriptoren.
+    """
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read()
 
 
 def iter_sources(verbose: bool = False) -> Iterator[dict]:
@@ -101,7 +125,7 @@ def iter_sources(verbose: bool = False) -> Iterator[dict]:
         source = "memory" if scope == "memory" else "user"
         if verbose:
             print(f"  {path} -> {scope}")
-        for i, block in enumerate(split_blocks(open(path, encoding="utf-8").read()), 1):
+        for i, block in enumerate(split_blocks(_lies(path)), 1):
             yield {"content": block, "source": source, "origin": path,
                    "scope": f"{scope}:{i}", "skill": ""}
 
@@ -121,7 +145,7 @@ def iter_sources(verbose: bool = False) -> Iterator[dict]:
         if verbose:
             print(f"  {origin} -> {skill or '-'} (scope {scope})")
         try:
-            text = open(path, encoding="utf-8", errors="replace").read()
+            text = _lies(path)
         except Exception as exc:  # pragma: no cover
             print(f"  WARNUNG: {path}: {exc}", file=sys.stderr)
             continue

@@ -35,10 +35,12 @@ CREATE TABLE entries (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at TEXT NOT NULL,
   source     TEXT NOT NULL,              -- memory | user | skill | reference | manual
-  origin     TEXT NOT NULL DEFAULT '',   -- Dateipfad oder "manual"
+  origin     TEXT NOT NULL DEFAULT '',   -- Dateipfad, "tool" oder "memory-tool"
   scope      TEXT NOT NULL DEFAULT '',   -- z.B. Skill-Name
+  skill      TEXT NOT NULL DEFAULT '',   -- eigener Skill-Name (nicht im FTS-Index)
   content    TEXT NOT NULL,
-  hash       TEXT NOT NULL UNIQUE        -- sha1(content) für Idempotenz
+  hash       TEXT NOT NULL,              -- sha1(content) für Idempotenz
+  UNIQUE(hash, origin)                   -- Dedupe PRO Quelle, nicht global
 );
 
 CREATE VIRTUAL TABLE entries_fts USING fts5(
@@ -87,8 +89,11 @@ auf 300 Zeichen gekürzt. Kein Treffer = kein Block = 0 Tokens.
 - `sync_turn()` — bewusst leer. Turn-Texte sind Rauschen; was persistiert werden soll, geht
   über `on_memory_write` (MEMORY.md-Writes des built-in Tools) oder `fts5_memory_add`.
 - `on_memory_write()` — spiegelt Schreibvorgänge des built-in `memory`-Tools in den Index,
-  damit MEMORY.md und FTS5 nicht auseinanderlaufen.
-- `shutdown()` — Verbindung schließen.
+  damit MEMORY.md und FTS5 nicht auseinanderlaufen. Vertrag: `add | replace | remove`
+  mit `metadata["previous_content"]`; bei `replace`/`remove` wird die alte Fassung über
+  `forget_content()` entfernt. Origin ist `memory-tool`, geschützt in
+  `Store.PROTECTED_ORIGINS`, damit der Reindex die Fakten nicht als verwaiste Quelle löscht.
+- `shutdown()` — alle Verbindungen schließen (nicht nur die des aufrufenden Threads).
 
 ## Tools
 

@@ -170,11 +170,58 @@ class TestMemoryWriteSpiegelung:
         hits = json.loads(provider.handle_tool_call("fts5_memory_search", {"query": "4711"}))
         assert hits["results"] and hits["results"][0]["source"] == "memory"
 
-    def test_remove_wird_ignoriert(self, provider):
-        before = json.loads(provider.handle_tool_call("fts5_memory_stats", {}))["entries"]
-        provider.on_memory_write("remove", "memory", "geloeschter Text")
-        after = json.loads(provider.handle_tool_call("fts5_memory_stats", {}))["entries"]
-        assert before == after
+    def test_replace_ersetzt_alte_fassung(self, provider):
+        """Ein memory-tool-patch kommt als action=replace; der alte Fakt muss verschwinden."""
+        alt, neu = "Der Kennwert alpha lautet 8123", "Der Kennwert alpha lautet 8124"
+        provider.on_memory_write("add", "memory", alt)
+        provider.on_memory_write("replace", "memory", neu, {"previous_content": alt})
+        inhalte = [r["content"] for r in provider._store_instance().search("Kennwert", limit=20)]
+        assert any("8124" in c for c in inhalte)
+        assert not any("8123" in c for c in inhalte)
+
+    def test_remove_loescht_den_fakt(self, provider):
+        provider.on_memory_write("add", "memory", "Ein Fakt der wieder verschwindet")
+        provider.on_memory_write("remove", "memory", "",
+                                 {"previous_content": "Ein Fakt der wieder verschwindet"})
+        assert provider._store_instance().search("verschwindet", limit=20) == []
+
+    def test_remove_ohne_previous_content_aendert_nichts(self, provider):
+        """Ohne previous_content gibt es keine Identitaet — dann darf nichts geloescht werden."""
+        provider.on_memory_write("add", "memory", "Ein Fakt der bleibt")
+        provider.on_memory_write("remove", "memory", "")
+        assert provider._store_instance().search("bleibt", limit=20)
+
+    def test_unbekannte_action_aendert_nichts(self, provider):
+        vorher = provider._store_instance().stats()["entries"]
+        provider.on_memory_write("irgendwas_neues", "memory", "sollte ignoriert werden")
+        assert provider._store_instance().stats()["entries"] == vorher
+
+    def test_memory_tool_fakt_ueberlebt_den_reindex(self, provider):
+        """Regression: origin=memory-tool muss in PROTECTED_ORIGINS stehen.
+
+        Vorher loeschte purge_missing_origins() jeden gespiegelten Fakt, weil der
+        Origin weder geschuetzt noch eine Importer-Quelldatei war.
+        """
+        provider.on_memory_write("add", "memory", "Fakt der den Reindex ueberleben muss")
+        store = provider._store_instance()
+        store.replace_origins({"skills/x/SKILL.md": [
+            {"content": "Ein Skill-Chunk mit ausreichend Text fuer den Index.",
+             "source": "skill", "origin": "skills/x/SKILL.md", "scope": "x", "skill": "x"}]})
+        store.purge_missing_origins({"skills/x/SKILL.md"})
+        assert store.search("ueberleben", limit=20), "gespiegelter Fakt wurde vom Purge geloescht"
+
+    def test_replace_laesst_dateiimport_unberuehrt(self, provider):
+        """forget_content darf nur den memory-tool-Origin loeschen, nicht die Quelldatei."""
+        store = provider._store_instance()
+        geteilt = "Identischer Fakt aus Datei und memory-Tool"
+        store.replace_origins({"skills/y/SKILL.md": [
+            {"content": geteilt, "source": "skill", "origin": "skills/y/SKILL.md",
+             "scope": "y", "skill": "y"}]})
+        provider.on_memory_write("add", "memory", geteilt)
+        provider.on_memory_write("remove", "memory", "", {"previous_content": geteilt})
+        treffer = [r for r in store.search("Identischer Fakt", limit=20)
+                   if r["origin"] == "skills/y/SKILL.md"]
+        assert treffer, "Datei-Import wurde durch forget_content mitgeloescht"
 
 
 class TestRegister:

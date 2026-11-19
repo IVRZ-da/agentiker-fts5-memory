@@ -20,8 +20,12 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.3"
+PLUGIN_VERSION = "0.1.4"
 INDICATOR = "FTS5"
+
+# Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
+# Store.PROTECTED_ORIGINS, damit der Reindex sie nicht als verwaiste Quelle loescht.
+TOOL_ORIGIN = "memory-tool"
 
 DEFAULTS = {
     "enabled": True,
@@ -53,8 +57,18 @@ def _load_settings() -> dict[str, Any]:
     for key, env in (("dbPath", "FTS5_MEMORY_DB"), ("prefetchTokens", "FTS5_MEMORY_TOKENS"),
                      ("maxHits", "FTS5_MEMORY_MAX_HITS")):
         val = os.environ.get(env)
-        if val:
-            cfg[key] = int(val) if key != "dbPath" else val
+        if not val:
+            continue
+        if key == "dbPath":
+            cfg[key] = val
+            continue
+        # Ein kaputter Env-Wert darf nicht das ganze Plugin ausschalten: register()
+        # ruft diese Funktion ohne try, ein ValueError hier verhindert das Laden.
+        try:
+            cfg[key] = int(val)
+        except (TypeError, ValueError):
+            logger.warning("fts5_memory: %s=%r ist keine Zahl, bleibe bei %s",
+                           env, val, cfg[key])
     return cfg
 
 
@@ -231,11 +245,42 @@ class Fts5MemoryProvider:
 
     def on_memory_write(self, action: str, target: str, content: str,
                         metadata: Optional[dict[str, Any]] = None) -> None:
-        """Spiegelt Writes des built-in memory-Tools in den Index."""
+        """Spiegelt Writes des built-in memory-Tools in den Index.
+
+        Vertrag (agent/memory_provider.py): ``action`` ist ``add | replace | remove``.
+        Ein memory-tool-patch kommt als ``replace`` mit dem vollstaendigen neuen Eintrag
+        in ``content``; der alte steht in ``metadata["previous_content"]``.
+
+        ``replace`` und ``remove`` MUESSEN den alten Eintrag loeschen, sonst stehen beide
+        Fassungen im Index und das Gedaechtnis liefert widerspruechliche "exakte Fakten".
+
+        Der Origin ist ``memory-tool`` und steht in ``Store.PROTECTED_ORIGINS``: diese
+        Fakten haben keine Quelldatei und wuerden vom Reindex sonst geloescht.
+        """
         try:
-            if action in {"add", "patch"} and content:
-                self._store_instance().add(content, source=target or "memory",
-                                           origin="memory.md", scope=target or "")
+            store = self._store_instance()
+            scope = target or "memory"
+            source = target or "memory"
+            meta = metadata or {}
+            previous = str(meta.get("previous_content") or meta.get("old_text") or "")
+
+            if action == "add":
+                if content:
+                    store.add(content, source=source, origin=TOOL_ORIGIN, scope=scope)
+                return
+
+            # "patch" ist kein Vertragswert, wird aber wie "replace" behandelt, damit
+            # aeltere Caller den alten Eintrag ebenfalls verlieren.
+            if action in {"replace", "patch", "remove"}:
+                removed = store.forget_content(previous, origin=TOOL_ORIGIN) if previous else 0
+                if action != "remove" and content:
+                    store.add(content, source=source, origin=TOOL_ORIGIN, scope=scope)
+                if action != "remove" and not removed and previous:
+                    logger.debug("fts5_memory on_memory_write: previous_content ohne Treffer "
+                                 "(%d Zeichen), neue Fassung trotzdem gespiegelt", len(previous))
+                return
+
+            logger.debug("fts5_memory on_memory_write: unbekannte action %r ignoriert", action)
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory on_memory_write: %s", exc)
 

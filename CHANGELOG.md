@@ -3,6 +3,59 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.4] — 2026-11-19
+
+Bug-Hunt-Runde: zwei Datenverlust-Pfade, ein falsch zugewiesener Skill-Name und ein
+Schema-Constraint, der Inhalte verschluckte.
+
+### Fixed
+- **Datenverlust: memory-Tool-Writes wurden beim Reindex geloescht.** `on_memory_write()`
+  schrieb mit `origin="memory.md"`, der Reindex-Purge schuetzt aber nur
+  `{"", "tool"}`. Jeder per built-in `memory`-Tool gespeicherte Fakt verschwand beim
+  naechsten Cron-Lauf. Neuer eigener Origin `memory-tool`, aufgenommen in
+  `Store.PROTECTED_ORIGINS`.
+- **Widerspruechliche Fakten bei `replace`/`remove`.** Der Provider kannte nur
+  `{"add", "patch"}`, der dokumentierte Vertrag ist aber `add | replace | remove`.
+  Ein echtes `replace` wurde komplett ignoriert (alte Fassung blieb stehen), `remove`
+  ebenso. Jetzt: `forget_content(metadata["previous_content"], origin="memory-tool")`
+  vor dem Einfuegen, bei `remove` ohne Insert. `patch` bleibt als Alias fuer `replace`.
+- **`skill_from_origin()` lieferte „SKILL.md" bzw. „references".** Fuer Skills ohne
+  Kategorieordner wurde blind `parts[2]` genommen — bei `skills/yuanbao/SKILL.md` ist
+  das der Dateiname. Betraf live 110 Eintraege (4 Skills). Neue Logik entfernt den
+  Dateinamen und das `references`-Segment und nimmt das hinterste Verzeichnis.
+  Backfill laeuft einmalig ueber den Meta-Marker `skill_backfill_version` (=2).
+- **`UNIQUE(hash)` global statt pro Origin.** Derselbe Absatz in `SKILL.md` und
+  `references/` wurde nur einmal gespeichert; verschwand die Erstdatei, war der Inhalt
+  weg. Schema jetzt `UNIQUE(hash, origin)`, umgesetzt als Tabellen-Rebuild in einer
+  Transaktion (Trigger aus, Copy, DROP, RENAME, Indizes/Trigger neu, FTS-`rebuild`).
+  Ein Abbruch rollt vollstaendig zurueck.
+- **`OperationalError` in `_run_match()` wurde pauschal verschluckt.** Ein kaputter
+  Index (fehlende Tabelle, `database is locked`, `malformed`) sah fuer den Aufrufer
+  aus wie „keine Treffer". Jetzt: erwartbare MATCH-Fehler (`fts5`, `unterminated`,
+  `syntax error`, …) bleiben still, alles andere wird als `WARNING` geloggt und in
+  `Store.last_error` gesetzt.
+- **Kaputte Env-Variable liess das Plugin nicht laden.** `FTS5_MEMORY_TOKENS=abc`
+  warf `ValueError` in `_load_settings()`, die `register()` ohne try aufruft. Jetzt
+  Fallback auf den Default mit Warnung.
+- **`chunk_markdown()` verwarf alles unter 40 Zeichen** — live 654 von 22.245 Chunks
+  (2,9 %), darunter kurze, aber vollstaendige Fakten. Massgeblich ist jetzt der Inhalt:
+  verworfen wird nur ein Chunk, der ausschliesslich aus Ueberschriften besteht. Der
+  Kurz-Pfad (`len(text) <= max_chars`) filtert ebenfalls.
+- `close()` schliesst jetzt die Verbindungen **aller** Threads (Registrierung in
+  `_all_conns`, `check_same_thread=False` nur fuer das Schliessen) statt nur die des
+  Aufrufers. `__init__` raeumt bei gescheiterter Migration auf (kein offenes Handle).
+- `iter_sources()` liest Dateien mit `with` statt `open(...).read()` (Descriptor-Leck).
+- `replace_origins()` setzt den Origin aus dem Mapping-Key, wenn ein Item keinen
+  eigenen mitbringt — vorher konnte der geschriebene Origin vom verglichenen abweichen.
+- Toter Zweig in `query_terms()` entfernt (`token.isdigit() and len(token) < 2` war
+  von `MIN_TOKEN` bereits abgedeckt).
+
+### Tests
+- 154 Tests, Coverage 99,57 % (vorher 125 Tests).
+- Neue Regressionstests fuer jeden Fix, u. a. Rebuild-Rollback, Rebuild-Idempotenz,
+  ID-/FTS-Erhalt nach der Migration, Backfill-Korrektur und -Marker, Purge-Schutz fuer
+  `memory-tool`, `replace`/`remove`-Semantik, Thread-`close()`.
+
 ## [0.1.3] — 2026-11-18
 
 ### Added

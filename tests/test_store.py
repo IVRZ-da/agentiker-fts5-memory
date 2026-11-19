@@ -168,6 +168,58 @@ class TestStoreRandfaelle:
         store._connect().execute("DROP TABLE entries_fts")
         assert store.search("Port 3002") == []
 
+    def test_kaputter_index_wird_gemeldet_und_geloggt(self, store, caplog):
+        """Ein Infrastrukturfehler darf nicht wie 'keine Treffer' aussehen."""
+        store._connect().execute("DROP TABLE entries_fts")
+        with caplog.at_level("WARNING"):
+            store.search("Port 3002")
+        assert store.last_error is not None
+        assert "no such table" in store.last_error.lower()
+        assert any("SUCHINDEX" in r.message for r in caplog.records), \
+            "Infrastrukturfehler wurde nicht geloggt"
+
+    def test_fts_syntaxfehler_bleibt_still(self, store):
+        """Ein kaputter MATCH-Ausdruck ist erwartbar und darf kein Alarm sein."""
+        store.add("Port 3002 gehoert zu Firecrawl")
+        assert store._run_match('"unbalanced', 10) == []
+        assert store.last_error is None
+
+    def test_erfolgreiche_suche_laesst_last_error_leer(self, store):
+        store.add("Port 3002 gehoert zu Firecrawl")
+        assert store.search("Port 3002")
+        assert store.last_error is None
+
+    def test_query_terms_ohne_toten_zweig(self):
+        from store import query_terms
+
+        assert query_terms("Port 3002") == ["port", "3002"]
+        assert query_terms("a b c") == []  # einstellige Terme fallen ueber MIN_TOKEN raus
+        assert query_terms("") == []
+        assert query_terms(None) == []
+
+    def test_close_schliesst_verbindungen_aller_threads(self, tmp_path):
+        """close() muss auch die Verbindung eines Worker-Threads schliessen."""
+        import threading
+
+        from store import Store
+
+        store = Store(str(tmp_path / "threads.db"))
+        gesehen = {}
+
+        def worker():
+            store.add("Fakt aus dem Worker-Thread")
+            gesehen["conn"] = store._connect()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        worker_conn = gesehen["conn"]
+        store.close()
+        assert store._all_conns == []
+        # Eine geschlossene Connection wirft beim Benutzen ProgrammingError
+        with pytest.raises(Exception):
+            worker_conn.execute("SELECT 1")
+
     def test_list_recent_mit_scope(self, store):
         store.add("Fakt im Scope skill", source="skill", scope="skill")
         store.add("Fakt im Scope memory", source="memory", scope="memory")
@@ -236,11 +288,82 @@ class TestSkill:
     def test_skill_from_origin(self):
         from store import skill_from_origin
 
+        # Mit Kategorieordner
         assert skill_from_origin("skills/ivory-green/medusa-v2/SKILL.md") == "medusa-v2"
         assert skill_from_origin("skills/devops/nginx/references/x.md") == "nginx"
+        # Ohne Kategorieordner: frueher "SKILL.md" bzw. "references"
+        assert skill_from_origin("skills/yuanbao/SKILL.md") == "yuanbao"
+        assert skill_from_origin("skills/yuanbao/references/api.md") == "yuanbao"
+        assert skill_from_origin("skills/admin-ui-shared-components/SKILL.md") == \
+            "admin-ui-shared-components"
+        # Keine Skill-Quelle
         assert skill_from_origin("/home/jo/.hermes/memories/MEMORY.md") == ""
         assert skill_from_origin("tool") == ""
         assert skill_from_origin("") == ""
+
+    def test_backfill_korrigiert_falsche_skill_namen(self, tmp_path):
+        """Regression: Bestandszeilen mit skill='SKILL.md' werden beim Oeffnen korrigiert."""
+        import sqlite3 as sq
+
+        from store import Store
+
+        db = str(tmp_path / "alt.db")
+        # Alt-Stand simulieren: Schema vorhanden, skill-Werte falsch, KEIN Backfill-Marker
+        # (so sieht ein Store aus, der zuletzt mit 0.1.3 geschrieben wurde).
+        Store(db).close()
+        conn = sq.connect(db)
+        conn.execute("DELETE FROM meta WHERE key='skill_backfill_version'")
+        for content, origin, falsch in [
+            ("Chunk eins aus yuanbao", "skills/yuanbao/SKILL.md", "SKILL.md"),
+            ("Chunk zwei aus yuanbao", "skills/yuanbao/references/api.md", "references"),
+            ("Chunk drei mit Kategorie", "skills/devops/nginx/SKILL.md", "nginx"),
+        ]:
+            conn.execute(
+                "INSERT INTO entries(created_at, source, origin, scope, skill, content, hash) "
+                "VALUES('2026-01-01T00:00:00','skill',?,?,?,?,?)",
+                (origin, "", falsch, content, content))
+        conn.commit()
+        conn.close()
+
+        neu = Store(db)  # Migration laeuft beim Oeffnen
+        namen = {(r["origin"], r["skill"]) for r in neu.list_recent(limit=10)}
+        neu.close()
+        assert ("skills/yuanbao/SKILL.md", "yuanbao") in namen
+        assert ("skills/yuanbao/references/api.md", "yuanbao") in namen
+        assert ("skills/devops/nginx/SKILL.md", "nginx") in namen
+        assert all(s != "SKILL.md" and s != "references" for _, s in namen)
+
+    def test_backfill_laeuft_nur_einmal(self, tmp_path):
+        """Der Versionsmarker verhindert wiederholte Full-Scans."""
+        import sqlite3 as sq
+
+        from store import SKILL_BACKFILL_VERSION, Store
+
+        db = str(tmp_path / "marker.db")
+        Store(db).close()
+        conn = sq.connect(db)
+        conn.execute("DELETE FROM meta WHERE key='skill_backfill_version'")
+        conn.execute(
+            "INSERT INTO entries(created_at, source, origin, scope, skill, content, hash) "
+            "VALUES('2026-01-01T00:00:00','skill','skills/yuanbao/SKILL.md','','SKILL.md','x','h1')")
+        conn.commit()
+        conn.close()
+
+        Store(db).close()  # erster Lauf nach dem Versionsbump korrigiert + setzt Marker
+        conn = sq.connect(db)
+        marker = conn.execute(
+            "SELECT value FROM meta WHERE key='skill_backfill_version'").fetchone()
+        skill = conn.execute("SELECT skill FROM entries WHERE hash='h1'").fetchone()[0]
+        conn.close()
+        assert marker is not None and str(marker[0]) == SKILL_BACKFILL_VERSION
+        assert skill == "yuanbao"
+
+        # Zweiter Lauf darf nicht erneut schreiben: Wert bleibt, Marker bleibt.
+        Store(db).close()
+        conn = sq.connect(db)
+        skill2 = conn.execute("SELECT skill FROM entries WHERE hash='h1'").fetchone()[0]
+        conn.close()
+        assert skill2 == "yuanbao"
 
     def test_add_setzt_skill_aus_origin(self, store):
         store.add("Fakt aus einer Referenz", origin="skills/cat/mein-skill/references/r.md")
@@ -481,3 +604,197 @@ class TestReconciliation:
         result = store.optimize(vacuum_freelist_pct=1.0)
         assert result["vacuumed"] is True
         assert result["freelist_pages"] >= 0
+
+
+class TestHashScope:
+    """Dedupe pro (hash, origin): derselbe Text in zwei Dateien darf nicht kollidieren."""
+
+    def test_gleicher_inhalt_in_zwei_dateien_bleibt_zweimal(self, store):
+        geteilt = "Identischer Absatz in SKILL.md und in references/ derselben Skill."
+        store.replace_origins({
+            "skills/a/skillx/SKILL.md": [{"content": geteilt, "source": "skill"}],
+            "skills/a/skillx/references/r.md": [{"content": geteilt, "source": "reference"}],
+        })
+        treffer = [r for r in store.list_recent(limit=10) if r["content"] == geteilt]
+        assert len(treffer) == 2, "globales UNIQUE(hash) verschluckt die zweite Quelle"
+
+    def test_loeschen_der_erstdatei_erhaelt_den_inhalt(self, store):
+        geteilt = "Inhalt der in Datei A und Datei B steht und A ueberleben soll."
+        store.replace_origins({
+            "skills/a/a/SKILL.md": [{"content": geteilt, "source": "skill"}],
+            "skills/b/b/SKILL.md": [{"content": geteilt, "source": "skill"}],
+        })
+        store.purge_missing_origins({"skills/b/b/SKILL.md"})
+        assert store.search("ueberleben", limit=5), "Inhalt aus Datei B ist mit A verschwunden"
+
+    def test_reindex_zaehlt_deduplizierte_chunks_korrekt(self, store):
+        geteilt = "Absatz der in beiden Dateien vorkommt und nur einmal je Quelle zaehlt."
+        stats = store.replace_origins({
+            "skills/a/a/SKILL.md": [{"content": geteilt, "source": "skill"}],
+            "skills/a/b/SKILL.md": [{"content": geteilt, "source": "skill"}],
+        })
+        assert stats["added"] == 2
+        assert store.stats()["entries"] == 2
+
+    def test_mehrfach_import_ist_idempotent(self, store):
+        mapping = {"skills/a/a/SKILL.md": [{"content": "Stabiler Absatz fuer den Idempotenztest.",
+                                           "source": "skill"}]}
+        store.replace_origins(mapping)
+        zweite = store.replace_origins(mapping)
+        assert zweite["added"] == 0
+        assert store.stats()["entries"] == 1
+
+    def test_migration_baut_alten_store_um(self, tmp_path):
+        """Ein 0.1.3-Store (globales UNIQUE) wird beim Oeffnen umgebaut."""
+        import sqlite3 as sq
+
+        from store import Store
+
+        db = str(tmp_path / "alt.db")
+        conn = sq.connect(db)
+        conn.executescript("""
+            CREATE TABLE entries (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              created_at TEXT NOT NULL,
+              source TEXT NOT NULL DEFAULT 'manual',
+              origin TEXT NOT NULL DEFAULT '',
+              scope TEXT NOT NULL DEFAULT '',
+              skill TEXT NOT NULL DEFAULT '',
+              content TEXT NOT NULL,
+              hash TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE VIRTUAL TABLE entries_fts USING fts5(
+              content, scope, content='entries', content_rowid='id',
+              tokenize="unicode61 remove_diacritics 2");
+            CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN
+              INSERT INTO entries_fts(rowid, content, scope)
+                VALUES (new.id, new.content, new.scope); END;
+            CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN
+              INSERT INTO entries_fts(entries_fts, rowid, content, scope)
+                VALUES('delete', old.id, old.content, old.scope); END;
+        """)
+        conn.execute(
+            "INSERT INTO entries(id, created_at, source, origin, scope, skill, content, hash) "
+            "VALUES(1,'2026-01-01T00:00:00','skill','skills/a/a/SKILL.md','a','a',"
+            "'Alter Bestandseintrag mit Text','h-alt-1')")
+        conn.commit()
+        conn.close()
+
+        neu = Store(db)  # Migration laeuft im __init__
+        # Zweiter Origin mit identischem Inhalt ist jetzt erlaubt
+        neu.add("Alter Bestandseintrag mit Text", source="skill",
+                origin="skills/a/b/SKILL.md")
+        assert neu.stats()["entries"] == 2
+        # Bestandsdaten und FTS-Index sind intakt
+        assert neu.get(1)["content"] == "Alter Bestandseintrag mit Text"
+        assert neu.search("Bestandseintrag", limit=5)
+        # Trigger funktionieren nach dem Rebuild
+        neu.add("Neuer Eintrag nach der Migration", source="manual")
+        assert neu.search("Migration", limit=5)
+        # Zweiter Oeffnen-Vorgang ist ein No-Op
+        neu.close()
+        wieder = Store(db)
+        assert wieder.stats()["entries"] == 3
+        wieder.close()
+
+    def test_migration_rollt_bei_fehler_zurueck(self, tmp_path):
+        """Bricht der Rebuild ab, bleibt der alte Store vollstaendig intakt.
+
+        Genau das ist der gefaehrliche Fall: eine halb umgebaute Tabelle ohne Trigger
+        waere ein stiller Totalausfall der Suche. Ausloeser hier sind Reste eines
+        frueheren, abgebrochenen Rebuilds (entries_rebuild existiert noch).
+        """
+        import sqlite3 as sq
+
+        from store import Store
+
+        db = str(tmp_path / "kaputt.db")
+        conn = sq.connect(db)
+        conn.executescript("""
+            CREATE TABLE entries (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+              source TEXT NOT NULL DEFAULT 'manual', origin TEXT NOT NULL DEFAULT '',
+              scope TEXT NOT NULL DEFAULT '', skill TEXT NOT NULL DEFAULT '',
+              content TEXT NOT NULL, hash TEXT NOT NULL UNIQUE);
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE entries_rebuild (id INTEGER);
+        """)
+        conn.execute(
+            "INSERT INTO entries(id, created_at, source, origin, scope, skill, content, hash) "
+            "VALUES(1,'2026-01-01T00:00:00','skill','skills/a/a/SKILL.md','a','a','Bestand','h1')")
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(sq.OperationalError):
+            Store(db)
+
+        # Nichts darf verloren sein, der alte Constraint muss noch stehen
+        pruef = sq.connect(db)
+        inhalt = pruef.execute("SELECT content FROM entries").fetchall()
+        assert inhalt == [("Bestand",)]
+        assert Store._has_global_hash_unique(pruef) is True, \
+            "Rollback hat den Rebuild nicht zurueckgedreht"
+        pruef.close()
+
+    def test_forget_content_ohne_origin_und_leer(self, store):
+        store.add("Fakt zum Loeschen", origin="skills/a/a/SKILL.md")
+        assert store.forget_content("") == 0
+        assert store.forget_content("   ") == 0
+        assert store.forget_content("gibt es nicht") == 0
+        assert store.forget_content("Fakt zum Loeschen") == 1
+        assert store.stats()["entries"] == 0
+
+    def test_close_ist_idempotent(self, store):
+        store.add("irgendwas")
+        store.close()
+        store.close()  # zweiter Aufruf darf nicht werfen
+
+    def test_close_toleriert_bereits_geschlossene_verbindung(self, store):
+        """Eine von aussen geschlossene Verbindung darf close() nicht sprengen."""
+        conn = store._connect()
+        conn.close()
+        store.close()  # darf nicht werfen
+
+    def test_migration_erhaelt_ids_und_fts(self, tmp_path):
+        """Der Rebuild darf keine Zeile verlieren und keine rowid verschieben."""
+        import sqlite3 as sq
+
+        from store import Store
+
+        db = str(tmp_path / "ids.db")
+        conn = sq.connect(db)
+        conn.executescript("""
+            CREATE TABLE entries (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+              source TEXT NOT NULL DEFAULT 'manual', origin TEXT NOT NULL DEFAULT '',
+              scope TEXT NOT NULL DEFAULT '', skill TEXT NOT NULL DEFAULT '',
+              content TEXT NOT NULL, hash TEXT NOT NULL UNIQUE);
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE VIRTUAL TABLE entries_fts USING fts5(
+              content, scope, content='entries', content_rowid='id',
+              tokenize="unicode61 remove_diacritics 2");
+            CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN
+              INSERT INTO entries_fts(rowid, content, scope)
+                VALUES (new.id, new.content, new.scope); END;
+            CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN
+              INSERT INTO entries_fts(entries_fts, rowid, content, scope)
+                VALUES('delete', old.id, old.content, old.scope); END;
+        """)
+        for i in range(1, 51):
+            conn.execute(
+                "INSERT INTO entries(id, created_at, source, origin, scope, skill, content, hash) "
+                "VALUES(?, '2026-01-01T00:00:00','skill','skills/a/a/SKILL.md','a','a',?,?)",
+                (i, f"Bestandszeile Nummer {i} mit Inhalt", f"h{i}"))
+        conn.commit()
+        conn.close()
+
+        neu = Store(db)
+        ids = [r["id"] for r in neu.list_recent(limit=100)]
+        assert sorted(ids) == list(range(1, 51))
+        assert neu.stats()["entries"] == 50
+        # FTS-Rebuild hat alle Zeilen erfasst
+        roh = neu._connect().execute("SELECT COUNT(*) FROM entries_fts").fetchone()[0]
+        assert roh == 50
+        assert neu.search("Bestandszeile", limit=100)
+        neu.close()

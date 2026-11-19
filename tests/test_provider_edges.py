@@ -63,6 +63,23 @@ class TestLoadSettings:
         assert cfg["prefetchTokens"] == 123
         assert cfg["maxHits"] == 9
 
+    @pytest.mark.parametrize("env,wert", [
+        ("FTS5_MEMORY_TOKENS", "abc"),
+        ("FTS5_MEMORY_MAX_HITS", "vier"),
+        ("FTS5_MEMORY_TOKENS", ""),
+        ("FTS5_MEMORY_MAX_HITS", "3.5"),
+    ])
+    def test_kaputte_env_variable_crasht_nicht(self, monkeypatch, env, wert):
+        """Regression: int() ohne Schutz warf ValueError in register() und das Plugin lud nicht."""
+        monkeypatch.delenv("FTS5_MEMORY_TOKENS", raising=False)
+        monkeypatch.delenv("FTS5_MEMORY_MAX_HITS", raising=False)
+        monkeypatch.setenv(env, wert)
+        cfg = _load_settings()  # darf nicht werfen
+        schluessel = {"FTS5_MEMORY_TOKENS": "prefetchTokens",
+                      "FTS5_MEMORY_MAX_HITS": "maxHits"}[env]
+        assert isinstance(cfg[schluessel], int)
+        assert cfg[schluessel] == DEFAULTS[schluessel]
+
 
 # ------------------------------------------------------------------ Snippets
 class TestSnippet:

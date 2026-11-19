@@ -73,22 +73,28 @@ Environment overrides: `FTS5_MEMORY_DB`, `FTS5_MEMORY_TOKENS`, `FTS5_MEMORY_MAX_
 
 ## How it works
 
-- **Schema**: `entries` (id, created_at, source, origin, scope, content, hash) with an
-  external-content FTS5 table and triggers that keep the index in sync.
+- **Schema**: `entries` (id, created_at, source, origin, scope, skill, content, hash) with an
+  external-content FTS5 table and triggers that keep the index in sync. `UNIQUE(hash, origin)`
+  deduplicates per source file, so the same paragraph can live in `SKILL.md` and in
+  `references/` without one of them disappearing.
 - **Tokenizer**: `unicode61 remove_diacritics 2` — umlauts and plain spellings match the
   same way, the stored text stays untouched.
 - **Query**: lowercased, sliced on `-_./:`, stop words and question fillers removed, every
   term becomes a prefix term.
 - **Retrieval**: two-stage. First AND over all terms (precise), then OR to fill up. This
   lifted the measured accuracy from 72.5 % to 90.0 % — a single OR pass drowns in documents
-  that share one common word.
+  that share one common word. An infrastructure error on the index (missing table, lock,
+  corruption) is logged as a warning and surfaced in `Store.last_error` instead of silently
+  looking like "no hits".
 - **Budget**: the injected block is capped at `prefetchTokens * 4` characters, cut at word
   boundaries, 300 characters per hit. No hits means no block, which means zero tokens.
 - **Threading**: one SQLite connection per thread (`threading.local`), WAL, `timeout=10`.
   Hermes calls `prefetch()` and tool handlers from different threads; a shared connection
   raises `SQLite objects created in a thread can only be used in that same thread`.
+  Connections are registered so `close()` releases all of them at shutdown.
 - **Idempotence**: every entry is hashed (SHA-1 of the stripped content). Re-importing the
-  same corpus adds nothing.
+  same corpus adds nothing. Chunks consisting only of markdown headings are dropped —
+  length is not the criterion, missing content is.
 
 ## Cost model
 

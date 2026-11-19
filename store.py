@@ -6,11 +6,14 @@ Alle Operationen sind deterministisch; BM25 liefert die Rangfolge.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import sqlite3
 import threading
 import time
 from typing import Any, Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".hermes", "fts5_memory", "memory.db")
 
@@ -23,7 +26,11 @@ CREATE TABLE IF NOT EXISTS entries (
   scope      TEXT    NOT NULL DEFAULT '',
   skill      TEXT    NOT NULL DEFAULT '',
   content    TEXT    NOT NULL,
-  hash       TEXT    NOT NULL UNIQUE
+  hash       TEXT    NOT NULL,
+  -- Dedupe gilt pro Quelle, nicht global: derselbe Absatz kann in SKILL.md und in
+  -- references/ stehen. Global UNIQUE hiess, dass nur die Erstdatei ihn besitzt —
+  -- und beim Loeschen der Erstdatei der Inhalt komplett verschwand.
+  UNIQUE(hash, origin)
 );
 CREATE INDEX IF NOT EXISTS entries_created_idx ON entries(created_at);
 CREATE INDEX IF NOT EXISTS entries_scope_idx   ON entries(scope);
@@ -85,6 +92,22 @@ STOPWORDS = {
 MIN_TOKEN = 2
 AND_MAX_TERMS = 5  # ab 6 Termen ist der AND-Pool praktisch immer leer (gemessen 69 % der Fragen)
 SPLIT_CHARS = "-_./:"  # Komposita zerlegen: "SearXNG-JSON-API" -> searxng, json, api
+# Schema-Version des skill-Backfills. Bei Aenderung von skill_from_origin hochzaehlen,
+# damit bestehende Stores ihre skill-Spalte einmalig neu berechnen.
+SKILL_BACKFILL_VERSION = "2"
+
+# OperationalError-Meldungen, die auf einen kaputten MATCH-Ausdruck hindeuten. Sie sind
+# erwartbar (der Aufrufer probiert eine zweite Variante) und duerfen kein Alarm sein.
+# Alles andere — "database is locked", "disk I/O error", "malformed" — ist Infrastruktur.
+_QUERY_ERROR_HINTS = (
+    "fts5",
+    "syntax error",
+    "unterminated",
+    "unbalanced",
+    "unknown special query",
+    "no such column",
+    "malformed match",
+)
 
 
 def _norm_hash(content: str) -> str:
@@ -92,17 +115,30 @@ def _norm_hash(content: str) -> str:
 
 
 def skill_from_origin(origin: str) -> str:
-    """Skill-Name aus einem Import-Pfad: ``skills/<kategorie>/<skill>/...`` -> ``<skill>``.
+    """Skill-Name aus einem Import-Pfad ermitteln.
 
-    Der Importer setzt ``scope`` aus ``basename(dirname(path))``; bei
-    ``skills/foo/bar/references/x.md`` ist das ``references``, nicht ``bar``. ``scope``
-    bleibt aus Ranking-Gruenden unveraendert (siehe _migrate), darum traegt ``skill``
-    den echten Namen.
+    Der Pfad hat zwei Formen, und beide muessen denselben Namen ergeben:
+
+        skills/<kategorie>/<skill>/SKILL.md            -> <skill>
+        skills/<kategorie>/<skill>/references/x.md     -> <skill>
+        skills/<skill>/SKILL.md                        -> <skill>   (Skill ohne Kategorie)
+        skills/<skill>/references/x.md                 -> <skill>
+
+    Frueher wurde blind ``parts[2]`` genommen. Fuer Skills ohne Kategorieordner
+    liefert das "SKILL.md" bzw. "references" — beides keine Skill-Namen (real 110
+    Eintraege betroffen). Darum: Verzeichnisse ab ``skills/`` nehmen, das Segment
+    ``references`` und den Dateinamen entfernen, den Rest von hinten lesen.
     """
-    parts = (origin or "").replace("\\", "/").split("/")
-    if len(parts) >= 3 and parts[0] == "skills" and parts[2]:
-        return parts[2]
-    return ""
+    parts = [p for p in (origin or "").replace("\\", "/").split("/") if p]
+    if not parts or parts[0] != "skills":
+        return ""
+    # Dateiname (letztes Segment mit Punkt) und reine Struktur-Segmente entfernen.
+    segs = [p for p in parts[1:] if p != "references" and "." not in p]
+    if not segs:
+        return ""
+    # Hinterstes verbleibendes Segment ist der Skill-Name (bei Kategorie: parts[2],
+    # ohne Kategorie: parts[1]).
+    return segs[-1]
 
 
 def query_terms(query: str) -> list[str]:
@@ -113,7 +149,9 @@ def query_terms(query: str) -> list[str]:
     seen, ordered = set(), []
     for token in raw.split():
         token = token.strip()
-        if len(token) < MIN_TOKEN or token in STOPWORDS or token.isdigit() and len(token) < 2:
+        # MIN_TOKEN deckt einstellige Zahlen bereits ab; ein eigener isdigit()-Zweig waere
+        # unerreichbar (len < MIN_TOKEN greift vorher) und hat nur eine Absicht vorgetaeuscht.
+        if len(token) < MIN_TOKEN or token in STOPWORDS:
             continue
         if token not in seen:
             seen.add(token)
@@ -171,23 +209,42 @@ class Store:
 
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or DEFAULT_DB
+        # Letzter Infrastrukturfehler der Suche (None = alles gut). Ein kaputter Index
+        # sieht sonst fuer den Aufrufer genauso aus wie "keine Treffer".
+        self.last_error: Optional[str] = None
         if self.db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         self._local = threading.local()
+        # Registrierte Verbindungen aller Threads: ohne diese Liste koennte close() nur
+        # die eigene Verbindung schliessen und die uebrigen Handles blieben offen.
+        self._all_conns: list[sqlite3.Connection] = []
+        self._conn_lock = threading.Lock()
         self._migrated = False
         self._stats_cache: Optional[tuple[tuple, dict[str, Any]]] = None
-        self._init_schema()
+        try:
+            self._init_schema()
+        except Exception:
+            # Migration/Setup gescheitert: die bereits geoeffnete Verbindung darf nicht
+            # als Leck zurueckbleiben (ResourceWarning, offenes WAL-Handle).
+            self.close()
+            raise
 
     # ---------------------------------------------------------------- intern
     def _connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            # check_same_thread=False, damit close() beim Shutdown auch die Verbindungen
+            # der anderen Threads einsammeln kann. Benutzt wird jede Connection weiterhin
+            # ausschliesslich von dem Thread, der sie angelegt hat (thread-local) — das
+            # flag erlaubt nur das Schliessen, nicht paralleles Arbeiten.
+            conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             if self.db_path != ":memory:":
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = conn
+            with self._conn_lock:
+                self._all_conns.append(conn)
         return conn
 
     def _file_stamp(self) -> tuple[int, ...]:
@@ -213,6 +270,86 @@ class Store:
             self._migrated = True
         conn.commit()
 
+    @staticmethod
+    def _has_global_hash_unique(conn: sqlite3.Connection) -> bool:
+        """True, wenn entries noch den alten globalen UNIQUE(hash) traegt."""
+        for row in conn.execute("PRAGMA index_list(entries)"):
+            # (seq, name, unique, origin, partial); unique=1 und origin='u' = Tabellen-Constraint
+            if len(row) < 4 or not row[2]:
+                continue
+            cols = [r[0] for r in conn.execute(
+                "SELECT name FROM pragma_index_info(?)", (row[1],))]
+            if cols == ["hash"]:
+                return True
+        return False
+
+    def _migrate_hash_scope(self, conn: sqlite3.Connection) -> bool:
+        """Loest UNIQUE(hash) durch UNIQUE(hash, origin) ab.
+
+        SQLite kann einen Tabellen-Constraint nicht per ALTER aendern, darum Rebuild
+        nach dem offiziellen Muster: Trigger aus, neue Tabelle, Copy, DROP, RENAME,
+        Indizes und Trigger neu, FTS rebuild.
+
+        Der gesamte Umbau laeuft in EINER Transaktion. Bricht er in der Mitte ab, waere
+        die Tabelle sonst ohne Trigger und ohne FTS-Inhalt zurueckgeblieben — stiller
+        Totalausfall der Suche.
+
+        ``executescript`` ist hier verboten: es committet implizit und wuerde die
+        Transaktion vorzeitig schliessen. Darum nur einzelne ``execute``-Aufrufe.
+
+        Rueckgabe: True, wenn umgebaut wurde.
+        """
+        if not self._has_global_hash_unique(conn):
+            return False
+        started = not conn.in_transaction
+        if started:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            for trigger in ("entries_ai", "entries_ad", "entries_au"):
+                conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            conn.execute("""
+                CREATE TABLE entries_rebuild (
+                  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                  created_at TEXT    NOT NULL,
+                  source     TEXT    NOT NULL DEFAULT 'manual',
+                  origin     TEXT    NOT NULL DEFAULT '',
+                  scope      TEXT    NOT NULL DEFAULT '',
+                  skill      TEXT    NOT NULL DEFAULT '',
+                  content    TEXT    NOT NULL,
+                  hash       TEXT    NOT NULL,
+                  UNIQUE(hash, origin)
+                )""")
+            conn.execute(
+                "INSERT INTO entries_rebuild"
+                "(id, created_at, source, origin, scope, skill, content, hash) "
+                "SELECT id, created_at, source, origin, scope, skill, content, hash "
+                "FROM entries")
+            conn.execute("DROP TABLE entries")
+            conn.execute("ALTER TABLE entries_rebuild RENAME TO entries")
+            conn.execute("CREATE INDEX IF NOT EXISTS entries_created_idx ON entries(created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_idx   ON entries(scope)")
+            conn.execute("CREATE INDEX IF NOT EXISTS entries_skill_idx   ON entries(skill)")
+            conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_idx  ON entries(origin)")
+            # Trigger neu setzen (die alten sind mit der Tabelle verschwunden).
+            conn.execute(
+                "CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN "
+                "INSERT INTO entries_fts(rowid, content, scope) "
+                "VALUES (new.id, new.content, new.scope); END")
+            conn.execute(
+                "CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN "
+                "INSERT INTO entries_fts(entries_fts, rowid, content, scope) "
+                "VALUES('delete', old.id, old.content, old.scope); END")
+            conn.execute(UPDATE_TRIGGER.strip())
+            # FTS neu aufbauen, damit der external-content-Index garantiert zur Tabelle passt.
+            conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
+            if started:
+                conn.commit()
+        except Exception:
+            if started:
+                conn.rollback()
+            raise
+        return True
+
     def _migrate(self, conn: sqlite3.Connection) -> int:
         """Bringt bestehende Stores auf das skill-Schema. Rueckgabe: Anzahl Backfills.
 
@@ -222,10 +359,26 @@ class Store:
         """
         columns = {row[1] for row in conn.execute("PRAGMA table_info(entries)")}
         backfilled = 0
-        if "skill" not in columns:
+        # Reihenfolge ist bindend: erst die skill-Spalte ergaenzen (aeltere Stores haben
+        # sie nicht), dann der Tabellen-Rebuild. Umgekehrt kopiert der Rebuild eine
+        # Spalte, die es noch nicht gibt ("no such column: skill").
+        braucht_skill = "skill" not in columns
+        if braucht_skill:
             conn.execute("ALTER TABLE entries ADD COLUMN skill TEXT NOT NULL DEFAULT ''")
+        self._migrate_hash_scope(conn)
+        if braucht_skill:
             backfilled = self._backfill_skill(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS entries_skill_idx ON entries(skill)")
+        # Erstbackfill der Skill-Namen. Version 2 korrigiert Skills ohne Kategorieordner,
+        # denen die alte parts[2]-Logik "SKILL.md" bzw. "references" zugewiesen hat.
+        # Der Marker macht den Lauf idempotent: nur einmal pro Schema-Version.
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='skill_backfill_version'").fetchone()
+        if row is None or str(row[0]) != SKILL_BACKFILL_VERSION:
+            backfilled += self._backfill_skill(conn, force=True)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('skill_backfill_version', ?)",
+                (SKILL_BACKFILL_VERSION,))
         # origin-Index: der Importer fragt je Quelldatei die vorhandenen Hashes ab. Ohne
         # Index ist das ein Full Table Scan pro Datei (1.891 x 21.000 Zeilen = 15 s).
         conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_idx ON entries(origin)")
@@ -236,12 +389,23 @@ class Store:
         conn.executescript(UPDATE_TRIGGER)
         return backfilled
 
-    def _backfill_skill(self, conn: sqlite3.Connection) -> int:
+    def _backfill_skill(self, conn: sqlite3.Connection, force: bool = False) -> int:
+        """Setzt ``skill`` aus dem Origin. ``force`` rechnet auch vorhandene Werte neu.
+
+        Ohne ``force`` werden nur leere Skill-Spalten gefuellt (Erstmigration). Mit
+        ``force`` wird jede Zeile verglichen und nur Abweichungen geschrieben — so
+        korrigiert ein Versionsbump falsch zugewiesene Namen ohne Full-Rewrite.
+        """
+        query = ("SELECT id, origin, skill FROM entries" if force
+                 else "SELECT id, origin, skill FROM entries WHERE skill=''")
         updates = []
-        for entry_id, origin in conn.execute("SELECT id, origin FROM entries WHERE skill=''"):
+        for entry_id, origin, current in conn.execute(query):
             skill = skill_from_origin(origin)
-            if skill:
-                updates.append((skill, entry_id))
+            if not skill:
+                continue
+            if force and skill == (current or ""):
+                continue
+            updates.append((skill, entry_id))
         if updates:
             conn.executemany("UPDATE entries SET skill=? WHERE id=?", updates)
         return len(updates)
@@ -300,7 +464,11 @@ class Store:
         return conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - before
 
     # ---------------------------------------------------------- reconciliation
-    PROTECTED_ORIGINS = frozenset({"", "tool"})
+    # Origins, die der Reindex nie anfassen darf. "memory-tool" ist der Origin, den
+    # on_memory_write() setzt: diese Fakten stammen aus dem built-in memory-Tool und
+    # haben keine Quelldatei, stehen also nie in `keep` von purge_missing_origins().
+    # Ohne den Eintrag hier loescht der naechste Reindex jeden gespiegelten Fakt.
+    PROTECTED_ORIGINS = frozenset({"", "tool", "memory-tool"})
     IMPORT_SOURCES = frozenset({"memory", "user", "skill", "reference"})
 
     def replace_origins(self, mapping: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
@@ -322,7 +490,8 @@ class Store:
             for origin, items in mapping.items():
                 if not origin or origin in self.PROTECTED_ORIGINS:
                     continue
-                rows = self._rows_for(items, now)
+                rows = self._rows_for(
+                    [{**item, "origin": item.get("origin") or origin} for item in items], now)
                 have = {row[0] for row in conn.execute(
                     "SELECT hash FROM entries WHERE origin=? AND source IN "
                     "('memory','user','skill','reference')", (origin,))}
@@ -396,6 +565,30 @@ class Store:
         conn.commit()
         return cur.rowcount
 
+    def forget_content(self, content: str, origin: Optional[str] = None) -> int:
+        """Loescht Eintraege mit exakt diesem Inhalt (Vergleich ueber den Inhalts-Hash).
+
+        Wird von on_memory_write() fuer ``replace``/``remove`` gebraucht: das built-in
+        memory-Tool meldet den alten Eintrag in ``metadata["previous_content"]``, hier
+        wird er entfernt, bevor die neue Fassung eingefuegt wird. Ohne ``origin`` wuerde
+        ein Fakt, der auch in einer Quelldatei steht, aus dem Datei-Import geloescht —
+        deshalb setzt der Aufrufer den eigenen Origin.
+
+        Rueckgabe: Anzahl geloeschter Zeilen. Nach der Hash-Entkopplung (UNIQUE pro
+        origin) kann derselbe Inhalt mehrfach existieren, darum rowcount statt bool.
+        """
+        text = (content or "").strip()
+        if not text:
+            return 0
+        h = _norm_hash(text)
+        conn = self._connect()
+        if origin is None:
+            cur = conn.execute("DELETE FROM entries WHERE hash=?", (h,))
+        else:
+            cur = conn.execute("DELETE FROM entries WHERE hash=? AND origin=?", (h, origin))
+        conn.commit()
+        return cur.rowcount
+
     # ------------------------------------------------------------------ reads
     def search(self, query: str, limit: int = 6, scope: str = "",
                skill: str = "") -> list[dict[str, Any]]:
@@ -446,7 +639,19 @@ class Store:
         params.append(limit)
         try:
             return [dict(r) for r in self._connect().execute(sql, params).fetchall()]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            # Ein kaputter Query (FTS-Syntax) ist erwartbar: der Aufrufer hat schon eine
+            # zweite Variante in petto, leeres Ergebnis ist die richtige Antwort.
+            # Alles andere (Tabelle fehlt, "database is locked", "disk image malformed")
+            # ist ein Infrastrukturfehler und darf nicht als "keine Treffer" durchgehen —
+            # sonst raet der Agent wieder, ohne dass jemand merkt, dass der Index kaputt ist.
+            meldung = str(exc).lower()
+            if any(h in meldung for h in _QUERY_ERROR_HINTS):
+                logger.debug("fts5_memory: MATCH-Query verworfen (%s)", exc)
+                return []
+            logger.warning("fts5_memory: SUCHINDEX FEHLER — Suche liefert keine Treffer, "
+                           "obwohl der Index befragt wurde: %s", exc)
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return []
 
     def list_recent(self, limit: int = 20, scope: str = "", skill: str = "") -> list[dict[str, Any]]:
@@ -516,8 +721,22 @@ class Store:
         return row[0] if row else default
 
     def close(self) -> None:
-        """Schliesst die Verbindung des aktuellen Threads (andere Threads schliessen selbst)."""
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            conn.close()
+        """Schliesst ALLE Verbindungen dieses Stores, nicht nur die des Aufrufers.
+
+        Die Connections liegen thread-lokal. Hermes ruft prefetch() und Tool-Calls aus
+        verschiedenen Threads, deshalb reichte es nicht, nur ``self._local`` zu leeren:
+        die uebrigen Handles blieben auf der WAL-Datei offen. Alle Connections werden
+        darum beim Anlegen registriert und hier eingesammelt.
+
+        Der Aufruf ist fuer den Shutdown gedacht. Ein Thread, der danach weiterarbeitet,
+        holt sich in ``_connect()`` eine neue Verbindung.
+        """
+        with self._conn_lock:
+            conns, self._all_conns = self._all_conns, []
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:  # bereits geschlossen oder in fremdem Thread beendet
+                pass
+        if getattr(self._local, "conn", None) is not None:
             self._local.conn = None
