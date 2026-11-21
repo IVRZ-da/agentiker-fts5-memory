@@ -3,6 +3,50 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.11] — 2026-11-21
+
+Bug-Hunt-Runde 2: 7 Befunde (1× P1, 2× P2, 3× P3, 1× INFO). Belege im
+Repo unter `BUGHUNT-2026-11-21-runde2.md`; alle Befunde wurden vor dem Fix
+ausgeführt, nicht nur gelesen.
+
+### Behoben
+
+- **P1: `backup_paths()` liefert jetzt DB, `-wal` und `-shm`.** Vorher stand nur
+  die Hauptdatei in der Liste. Im WAL-Modus liegen committete Transaktionen aber
+  in `-wal`; eine Kopie nur der Hauptdatei enthielt bei einem frischen Store
+  nicht einmal die Tabelle `entries` (gemessen: 20 Einträge, 1.030.032 Bytes im
+  WAL, Kopie ohne Tabelle). Ein Backup wäre still leer gewesen.
+- **P2: `integrity_check()` committet keine fremde Transaktion mehr.** Ein
+  `commit()` persistierte die offene Arbeit des Aufrufers — im Migrationspfad
+  vorzeitig den `skill_backfill_version`-Marker, wodurch der Backfill nach einem
+  späteren Fehler nie wieder gelaufen wäre. Jetzt wird nur committed, wenn die
+  Funktion die Transaktion selbst geöffnet hat.
+- **P2: Importer erfasst verschachtelte `references/`.** Das Glob war
+  `**/references/*.md` und deckte keine Unterordner ab. Real betroffen: 140
+  Dateien (z. B. `ivory-green/references/deployment-workflow/*.md`), die für
+  `fts5_memory_search` unsichtbar waren.
+- **P3: Miss-Log zählt nach allen Kürzungen.** Das Log stand vor der
+  Token-Budget-Schleife und meldete Treffer, die nie im Kontext ankamen
+  (gemessen: Log 4, Block 2). Null-Treffer-Fälle werden weiterhin geloggt — der
+  Early-Return wurde dafür entfernt.
+- **P3: `stats().db_bytes` enthält das WAL.** Vorher 4096 Bytes gemeldet,
+  während 1 MB im `-wal` lag.
+- **P3: `optimize()` fängt VACUUM-Fehler ab.** `database is locked` bei
+  parallelem Zugriff ließ den Reindex als Fehler enden, obwohl der Import
+  bereits committet war.
+
+### Dokumentation
+
+- `log_query()`-Docstring beschrieb die alte Rollover-Logik („nur jede 100.
+  Zeile"), während der Code bei jedem Insert exakt aufräumt.
+
+### Tests
+
+- Neu: Backup-Roundtrip (Kopie aller Pfade ist lesbar und vollständig),
+  Transaktions-Isolation von `integrity_check`, verschachtelte References,
+  Miss-Log gegen sichtbare Blockzeilen, `db_bytes` inklusive WAL.
+- 230 Tests grün.
+
 ## [0.1.10] — 2026-11-21
 
 Bug-Hunt-Runde: 14 Befunde abgearbeitet (1× P1, 5× P2, 5× P3, 3× INFO). Belege im

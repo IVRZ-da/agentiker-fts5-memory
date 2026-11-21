@@ -148,6 +148,23 @@ class TestIterSources:
         out = capsys.readouterr().out
         assert "MEMORY.md" in out and "demo-skill" in out
 
+    def test_verschachtelte_references_werden_erfasst(self, fake_home):
+        """P2: Referenzen in Unterordnern fehlten im Glob.
+
+        Real betroffen waren 140 Dateien, u.a.
+        ivory-green/references/deployment-workflow/*.md.
+        """
+        unter = fake_home / "skills" / "demo-skill" / "references" / "deployment-workflow"
+        unter.mkdir(parents=True)
+        (unter / "prod-fix.md").write_text(
+            "# Prod-Fix\n\nDer Dienst heisst demo.service und laeuft auf Port 9100.",
+            encoding="utf-8")
+
+        items = list(iter_sources())
+
+        origins = [i["origin"] for i in items if i["source"] == "reference"]
+        assert "skills/demo-skill/references/deployment-workflow/prod-fix.md" in origins, origins
+
     def test_ohne_quellen_leere_liste(self, tmp_path, monkeypatch):
         monkeypatch.setattr(importer, "MEMORIES", [str(tmp_path / "nichts.md")])
         monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "kein-skills"))

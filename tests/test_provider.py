@@ -1,6 +1,8 @@
 """Tests fuer den Provider: ABC-Vertrag, Budget-Cap, Tool-Dispatch, on_memory_write."""
 import json
 import os
+import shutil
+import sqlite3
 
 import fts5_memory as plugin
 import pytest
@@ -598,7 +600,9 @@ class TestBackupPaths:
     """backup_paths() muss ohne initialize() funktionieren — Hermes ruft es beim Backup."""
 
     def test_zeigt_auf_die_konfigurierte_db(self, provider, tmp_path):
-        assert provider.backup_paths() == [os.path.abspath(os.path.join(tmp_path, "p.db"))]
+        """Erster Pfad ist immer die DB; -wal/-shm folgen nur, wenn sie existieren."""
+        pfade = provider.backup_paths()
+        assert pfade[0] == os.path.abspath(os.path.join(tmp_path, "p.db"))
 
     def test_funktioniert_ohne_initialize_und_ohne_datei(self, tmp_path):
         settings = dict(DEFAULTS)
@@ -609,6 +613,80 @@ class TestBackupPaths:
     def test_faellt_ohne_dbpath_auf_default_zurueck(self):
         prov = Fts5MemoryProvider({})
         assert prov.backup_paths() == [os.path.abspath(os.path.expanduser(DEFAULTS["dbPath"]))]
+
+
+class TestBackupWAL:
+    """P1 aus BUGHUNT-2026-11-21-runde2.md: ein Backup ohne -wal ist leer.
+
+    Der Store laeuft im WAL-Modus. Vorher lieferte backup_paths() nur die
+    Hauptdatei; eine Kopie enthielt bei einem frischen Store nicht einmal die
+    Tabelle entries.
+    """
+
+    def test_backup_enthaelt_die_wal_datei(self, tmp_path):
+        db = os.path.join(tmp_path, "w.db")
+        prov = Fts5MemoryProvider({"dbPath": db})
+        prov.initialize("test")
+        prov.handle_tool_call("fts5_memory_add", {"content": "Ein Fakt" * 20, "source": "manual"})
+        try:
+            pfade = prov.backup_paths()
+            assert os.path.abspath(db) in pfade
+            assert any(p.endswith("-wal") for p in pfade), f"WAL fehlt: {pfade}"
+        finally:
+            prov.shutdown()
+
+    def test_kopie_aller_pfade_ist_lesbar_und_vollstaendig(self, tmp_path):
+        """Ende-zu-Ende: was backup_paths() nennt, ergibt eine lesbare Kopie."""
+        db = os.path.join(tmp_path, "w2.db")
+        prov = Fts5MemoryProvider({"dbPath": db})
+        prov.initialize("test")
+        for i in range(5):
+            prov.handle_tool_call("fts5_memory_add",
+                                  {"content": f"Fakt Nummer {i} " + "y" * 80, "source": "manual"})
+        erwartet = prov._store_instance().stats()["entries"]
+
+        ziel = tmp_path / "kopie"
+        ziel.mkdir()
+        for pfad in prov.backup_paths():
+            shutil.copy2(pfad, ziel / os.path.basename(pfad))
+        prov.shutdown()
+
+        conn = sqlite3.connect(str(ziel / "w2.db"))
+        try:
+            anzahl = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+        finally:
+            conn.close()
+        assert anzahl == erwartet
+
+
+class TestMissLogNachBudget:
+    """P3 aus BUGHUNT-2026-11-21-runde2.md: das Log zaehlte vor dem Budget-Cut.
+
+    Gemessen vor dem Fix: Log 4 Treffer, im Block standen 2. Das Gold-Set wird
+    aus dieser Statistik gebaut, deshalb muss sie zeigen, was der Agent sah.
+    """
+
+    def test_log_zaehlt_nur_gezeigte_treffer(self, tmp_path):
+        db = os.path.join(tmp_path, "log.db")
+        prov = Fts5MemoryProvider({"dbPath": db, "prefetchTokens": 30,
+                                   "maxHits": 4, "snippetChars": 60})
+        prov.initialize("test")
+        for i in range(4):
+            prov.handle_tool_call("fts5_memory_add",
+                                  {"content": f"Port {8000 + i} gehoert zu Dienst {i}",
+                                   "source": "manual"})
+
+        block = prov.prefetch("Port")
+        im_block = len([z for z in block.splitlines() if z.startswith("- [")])
+        try:
+            roh = prov._store_instance()._connect().execute(
+                "SELECT hits FROM query_log ORDER BY id DESC LIMIT 1").fetchone()
+            geloggt = roh[0] if roh else None
+        finally:
+            prov.shutdown()
+
+        assert im_block > 0, "Testaufbau: mindestens ein Treffer muss sichtbar sein"
+        assert geloggt == im_block, f"Log sagt {geloggt}, sichtbar waren {im_block}"
 
 
 class TestHuntRegressionen:

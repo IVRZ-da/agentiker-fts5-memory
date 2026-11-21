@@ -1010,3 +1010,59 @@ class TestHuntRegressionen:
         s2.add("Fakt drei", source="manual", origin="tool")
         assert len(s2.search("Fakt")) == 1
         s2.close()
+
+
+class TestIntegrityCheckTransaktion:
+    """P2 aus BUGHUNT-2026-11-21-runde2.md.
+
+    integrity_check() committete die offene Transaktion des Aufrufers. Im
+    Migrationspfad wurde damit der skill-Backfill-Marker vorzeitig persistent.
+    """
+
+    def test_committet_keine_fremde_transaktion(self, store):
+        store.add("Basis", source="manual", origin="tx")
+        conn = store._connect()
+        conn.execute(
+            "INSERT INTO entries(created_at,source,origin,scope,skill,position,content,hash) "
+            "VALUES('2026-11-21T00:00:00','manual','tx-rollback','','',0,'ROLLBACK-TEST','h-tx')")
+        assert conn.in_transaction is True
+
+        store.integrity_check()
+
+        conn.rollback()
+        ueberlebt = conn.execute(
+            "SELECT COUNT(*) FROM entries WHERE content='ROLLBACK-TEST'").fetchone()[0]
+        assert ueberlebt == 0, "integrity_check hat die fremde Transaktion committet"
+
+    def test_committet_weiterhin_ohne_fremde_transaktion(self, store):
+        store.add("Basis", source="manual", origin="tx2")
+        assert store._connect().in_transaction is False
+
+        befund = store.integrity_check()
+
+        assert befund["ok"] is True
+        assert store._connect().in_transaction is False
+
+
+class TestStatsDbBytes:
+    """P3 aus BUGHUNT-2026-11-21-runde2.md: db_bytes ignorierte das WAL.
+
+    Gemessen vor dem Fix: 4096 Bytes gemeldet, 1 MB lag im -wal.
+    """
+
+    def test_db_bytes_enthaelt_die_wal_datei(self, store):
+        store.add("Fakt " + "x" * 200, source="manual", origin="stats")
+        wal = store.db_path + "-wal"
+        erwartet = os.path.getsize(store.db_path)
+        if os.path.exists(wal):
+            erwartet += os.path.getsize(wal)
+
+        assert store.stats()["db_bytes"] == erwartet
+
+    def test_db_bytes_waechst_mit_dem_wal(self, store):
+        store.add("Erster Fakt " + "x" * 400, source="manual", origin="stats2")
+        vorher = store.stats()["db_bytes"]
+        for i in range(30):
+            store.add(f"Fakt {i} " + "y" * 400, source="manual", origin=f"stats2-{i}")
+
+        assert store.stats()["db_bytes"] > vorher

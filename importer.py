@@ -172,7 +172,10 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None) -> Iterato
                    "scope": f"{scope}:{i}", "skill": ""}
 
     skill_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "SKILL.md"), recursive=True))
-    ref_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "references", "*.md"),
+    # Das "**" zwischen references und *.md ist Pflicht: Referenzen liegen auch in
+    # Unterordnern (real z.B. ivory-green/references/deployment-workflow/*.md) —
+    # 140 Dateien, die das flache Muster nie importiert hat.
+    ref_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "references", "**", "*.md"),
                                  recursive=True))
     for path in skill_files + ref_files:
         # scope bleibt der Ordnername (bei references also "references"): er steht im

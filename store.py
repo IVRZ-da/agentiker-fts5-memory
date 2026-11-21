@@ -633,8 +633,15 @@ class Store:
         free = conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
         vacuumed = False
         if pages and (free / pages) * 100 >= vacuum_freelist_pct:
-            conn.execute("VACUUM")
-            vacuumed = True
+            # VACUUM braucht exklusiven Zugriff und wirft bei parallelem Leser oder
+            # Schreiber "database is locked". Der Import ist an dieser Stelle bereits
+            # committet — ohne try endete der Cron-Lauf trotzdem als Fehler, obwohl
+            # nichts verloren ging.
+            try:
+                conn.execute("VACUUM")
+                vacuumed = True
+            except sqlite3.OperationalError as exc:
+                logger.warning("VACUUM uebersprungen (paralleler Zugriff): %s", exc)
         self._stats_cache = None
         return {"busy": busy, "log_frames": log_frames, "checkpointed": checkpointed,
                 "freelist_pages": free, "vacuumed": vacuumed}
@@ -647,12 +654,25 @@ class Store:
         Primaerinhalt, was teuer ist und deshalb nur auf Ansage laeuft.
         """
         conn = self._connect()
+        # Der Aufrufer kann eine offene Transaktion haben: _migrate() ruft uns
+        # mitten in einer Sequenz aus skill-Backfill-UPDATEs und dem Marker
+        # `INSERT OR REPLACE INTO meta(skill_backfill_version)`. Ein commit()
+        # hier wuerde diese fremde Arbeit vorzeitig persistieren — schlaegt der
+        # Rest der Migration danach fehl, gilt der Backfill trotzdem als
+        # erledigt und laeuft nie wieder. Deshalb committen wir nur, wenn wir
+        # die Transaktion selbst eroeffnet haben.
+        fremde_transaktion = conn.in_transaction
+
+        def _commit() -> None:
+            if not fremde_transaktion:
+                conn.commit()
+
         try:
             # rank=1 ist Pflicht: ohne das Flag prueft FTS5 nur die interne Struktur und
             # merkt nicht, wenn eine Zeile aus `entries` im Rueckindex fehlt (gemessen —
             # ein Test mit absichtlich fehlendem Eintrag lief ohne rank=1 als "ok" durch).
             conn.execute("INSERT INTO entries_fts(entries_fts, rank) VALUES('integrity-check', 1)")
-            conn.commit()
+            _commit()
             ok, detail = True, "ok"
         except sqlite3.DatabaseError as exc:
             ok, detail = False, f"{type(exc).__name__}: {exc}"
@@ -664,12 +684,12 @@ class Store:
         rebuilt = False
         if not ok and rebuild_on_failure:
             conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
-            conn.commit()
+            _commit()
             rebuilt = True
             self._stats_cache = None
             try:  # nach dem Rebuild ist die Aussage "kaputt" nicht mehr aktuell
                 conn.execute("INSERT INTO entries_fts(entries_fts, rank) VALUES('integrity-check', 1)")
-                conn.commit()
+                _commit()
                 ok, detail = True, "rebuilt-ok"
                 self.last_error = None  # der Ausfall ist behoben, kein Alarm mehr noetig
             except sqlite3.DatabaseError as exc:
@@ -686,8 +706,10 @@ class Store:
                   channel: str = "prefetch", session_id: str = "") -> None:
         """Eine Suchanfrage mitschreiben — Grundlage fuer datengetriebene Gold-Fragen.
 
-        Laeuft im Turn-Pfad, deshalb bewusst duenn: ein INSERT, und der Rollover wird nur
-        bei jeder 100. Zeile geprueft. Fehler duerfen die Suche nie brechen.
+        Laeuft im Turn-Pfad, deshalb bewusst duenn: ein INSERT plus ein COUNT auf
+        hoechstens QUERY_LOG_MAX_ROWS Zeilen (~0,05 ms). Der Rollover laeuft exakt bei
+        jedem Insert — eine Modulo-Pruefung liesse die Tabelle bis zu 100 Zeilen
+        darueber hinaus wachsen. Fehler duerfen die Suche nie brechen.
         """
         text = (query or "").strip()[:self.QUERY_LOG_MAX_CHARS]
         if not text:
@@ -920,7 +942,11 @@ class Store:
             "SELECT skill, COUNT(*) FROM entries WHERE skill<>'' GROUP BY skill "
             "ORDER BY 2 DESC LIMIT 15")}
         newest = conn.execute("SELECT MAX(created_at) FROM entries").fetchone()[0] or ""
-        size = stamp[1] if stamp else 0
+        # db_bytes = Hauptdatei + WAL. Im WAL-Modus liegt der aktuelle Bestand dort:
+        # die Hauptdatei kann 4 KB zeigen, waehrend 1 MB im -wal steht (gemessen).
+        # Wer daraus Speicherbedarf oder Backup-Volumen ableitet, lag sonst komplett
+        # daneben. stamp = (mtime_db, size_db, mtime_wal, size_wal).
+        size = (stamp[1] + stamp[3]) if stamp else 0
         result = {"entries": total, "by_source": by_source, "by_scope": by_scope,
                   "by_skill": by_skill, "db_path": self.db_path, "db_bytes": size,
                   "last_indexed": self.get_meta("last_index_run") or newest,

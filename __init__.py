@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.10"
+PLUGIN_VERSION = "0.1.11"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -427,14 +427,26 @@ class Fts5MemoryProvider:
             self._store = None
 
     def backup_paths(self) -> list[str]:
-        """DB ausserhalb von HERMES_HOME, damit `hermes backup` sie mitschreibt.
+        """Alle Dateien des Stores, damit `hermes backup` sie mitschreibt.
 
-        Bewusst ohne initialize(): Pfad kommt aus den Settings (dbPath), die Datei muss
-        nicht existieren. Ohne diesen Hook lag der komplette FTS5-Bestand ausserhalb
-        jedes Backups.
+        Bewusst ohne initialize(): Pfade kommen aus den Settings (dbPath), die
+        Dateien muessen nicht existieren. Ohne diesen Hook lag der komplette
+        FTS5-Bestand ausserhalb jedes Backups.
+
+        Im WAL-Modus (``PRAGMA journal_mode=WAL`` in ``Store._connect``) liegen
+        committete Transaktionen bis zum naechsten Checkpoint in ``-wal``. Ein
+        Backup nur der Hauptdatei enthaelt sie nicht — bei einem frisch
+        angelegten Store fehlt darin sogar die Tabelle ``entries``. ``-shm`` ist
+        nur der Shared-Memory-Index und wird von SQLite neu aufgebaut, gehoert
+        aber zur Dateifamilie.
         """
-        path = str(self._settings.get("dbPath") or DEFAULT_DB)
-        return [os.path.abspath(os.path.expanduser(path))]
+        path = os.path.abspath(os.path.expanduser(
+            str(self._settings.get("dbPath") or DEFAULT_DB)))
+        pfade = [path]
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(path + suffix):
+                pfade.append(path + suffix)
+        return pfade
 
     # ------------------------------------------------------------- Prompt-Teil
     def system_prompt_block(self) -> str:
@@ -489,19 +501,9 @@ class Fts5MemoryProvider:
         if include:
             allowed = {s.strip() for s in include.split(",") if s.strip()}
             hits = [h for h in hits if h["source"] in allowed]
-        # Miss-Log NACH den Filtern: geloggt wird, was der Agent wirklich zu sehen bekam.
-        # Vorher stand das Log davor — minScore/includeSources-Treffer landeten als
-        # "hat funktioniert" in der Statistik, obwohl der Block leer blieb.
-        if self._settings.get("queryLog", True):
-            try:
-                store.log_query(query, len(hits),
-                                hits[0]["score"] if hits else 0.0,
-                                channel="prefetch", session_id=self._session_id)
-            except Exception as exc:  # pragma: no cover
-                logger.debug("fts5_memory log_query: %s", exc)
-        if not hits:
-            self._last_hits = 0
-            return ""
+        # Kein Early-Return bei 0 Treffern: der Miss ist der wichtigste Eintrag im
+        # Log, aus ihm waechst das Gold-Set. Die Schleife unten laeuft dann leer,
+        # `gezeigt` bleibt 0 und wird trotzdem geloggt.
         budget_chars = budget_tokens * 4
         try:
             terms = query_terms(query)
@@ -518,11 +520,22 @@ class Fts5MemoryProvider:
                 break
             lines.append(line)
             used += len(line) + 1
-        if len(lines) == 1:
+        gezeigt = len(lines) - 1
+        # Miss-Log NACH allen Kuerzungen — auch dem Token-Budget. Vorher stand es
+        # davor und zaehlte Treffer, die nie im Kontext ankamen (gemessen: Log 4,
+        # Block 2). Aus dieser Statistik wird das Gold-Set gebaut.
+        if self._settings.get("queryLog", True):
+            try:
+                store.log_query(query, gezeigt,
+                                hits[0]["score"] if gezeigt else 0.0,
+                                channel="prefetch", session_id=self._session_id)
+            except Exception as exc:  # pragma: no cover
+                logger.debug("fts5_memory log_query: %s", exc)
+        if not gezeigt:
             self._last_hits = 0
             return ""
         lines.append("</fts5-memory>")
-        self._last_hits = len(lines) - 2
+        self._last_hits = gezeigt
         return "\n".join(lines)
 
     def recall_status(self):
