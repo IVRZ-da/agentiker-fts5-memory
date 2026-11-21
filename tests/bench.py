@@ -138,6 +138,9 @@ def main() -> int:
         provider = plugin.Fts5MemoryProvider({
             "enabled": True, "prefetchTokens": tokens, "maxHits": k,
             "snippetChars": snippet, "minScore": 0.0, "includeSources": "",
+            # Der Bench darf das Miss-Log nicht fluten: 88 Fragen x Varianten wuerden die
+            # Auswertung des echten Bedarfs unbrauchbar machen.
+            "queryLog": False,
         })
         provider._store = store  # gleiche DB, keine zweite Instanz
         return lambda q: provider.prefetch(q["question"])

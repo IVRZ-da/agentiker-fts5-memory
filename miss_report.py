@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Miss-Report: welche Anfragen findet das FTS5-Gedaechtnis nicht?
+
+Liest das Miss-Log (Tabelle ``query_log``) und zeigt, was am haeufigsten ohne Treffer
+blieb. Genau daraus entstehen neue Gold-Fragen — statt sie sich auszudenken.
+
+    python3 miss_report.py                     # 30 Tage, 30 Zeilen
+    python3 miss_report.py --days 7 --limit 50
+    python3 miss_report.py --json              # maschinenlesbar
+    python3 miss_report.py --db /pfad/memory.db
+
+Die Auswertung ist absichtlich dumm: sie liefert Anfrage, Haeufigkeit, Trefferzahl und
+bm25-Score (negativer = besser). Ob daraus eine Gold-Frage wird, entscheidet ein Mensch —
+automatisch erzeugte Erwartungen sind im Bench nachweislich unbrauchbar.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from store import DEFAULT_DB, Store  # noqa: E402
+
+
+def report(store: Store, days: int = 30, limit: int = 30) -> dict[str, Any]:
+    """Misses und Treffer der letzten ``days`` Tage als ein Dict."""
+    misses = store.query_log(limit=limit, days=days, misses_only=True)
+    treffer = store.query_log(limit=limit, days=days, misses_only=False)
+    return {"stats": store.query_log_stats(), "misses": misses, "hits": treffer}
+
+
+def _zeile(entry: dict[str, Any]) -> str:
+    score = entry.get("score_best")
+    score_txt = f"{score:7.2f}" if isinstance(score, (int, float)) else "   -   "
+    return (f"  {entry['n']:>4}x  {score_txt}  [{entry.get('channel', '')}] "
+            f"{entry['query']}")
+
+
+def render(data: dict[str, Any]) -> str:
+    stats = data["stats"]
+    zeilen = []
+    if not stats["queries"]:
+        return ("Miss-Log ist leer. Es fuellt sich, sobald der Provider Prefetch oder das\n"
+                "Suchtool benutzt (queryLog muss an sein).")
+    zeilen.append(f"Miss-Log: {stats['queries']} Anfragen, "
+                  f"{stats['without_hits']} ohne Treffer "
+                  f"({stats['share_without_hits']} %), "
+                  f"{stats['first']} .. {stats['last']} "
+                  f"(Rollover bei {stats['max_rows']})")
+    zeilen.append("")
+    zeilen.append("Ohne jeden Treffer — hier fehlt Wissen oder Wortlaut:")
+    if data["misses"]:
+        zeilen.extend(_zeile(e) for e in data["misses"])
+    else:
+        zeilen.append("  (keine)")
+    zeilen.append("")
+    zeilen.append("Mit Treffern — Kandidaten fuer schwache Fragen (Score: negativer = besser):")
+    if data["hits"]:
+        zeilen.extend(_zeile(e) for e in data["hits"])
+    else:
+        zeilen.append("  (keine)")
+    return "\n".join(zeilen)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Miss-Report des FTS5-Gedaechtnisses")
+    p.add_argument("--db", default=os.environ.get("FTS5_MEMORY_DB") or DEFAULT_DB)
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--json", action="store_true", help="Rohdaten als JSON")
+    args = p.parse_args(argv)
+
+    pfad = os.path.abspath(os.path.expanduser(args.db))
+    if not os.path.exists(pfad):
+        print(f"keine DB unter {pfad}", file=sys.stderr)
+        return 2
+    store = Store(pfad)
+    try:
+        daten = report(store, days=args.days, limit=args.limit)
+    finally:
+        store.close()
+    print(json.dumps(daten, ensure_ascii=False, indent=2) if args.json else render(daten))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

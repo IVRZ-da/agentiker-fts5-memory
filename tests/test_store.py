@@ -630,7 +630,6 @@ class TestReconciliation:
 
 class TestHashScope:
     """Dedupe pro (hash, origin): derselbe Text in zwei Dateien darf nicht kollidieren."""
-
     def test_gleicher_inhalt_in_zwei_dateien_bleibt_zweimal(self, store):
         geteilt = "Identischer Absatz in SKILL.md und in references/ derselben Skill."
         store.replace_origins({
@@ -820,3 +819,64 @@ class TestHashScope:
         assert roh == 50
         assert neu.search("Bestandszeile", limit=100)
         neu.close()
+
+
+class TestMissLog:
+    """query_log: eine Zeile pro Suche, Rollover, Auswertung."""
+
+    def _store(self, tmp_path):
+        import store as store_mod
+        return store_mod.Store(os.path.join(tmp_path, "q.db"))
+
+    def test_loggt_und_gruppiert(self, tmp_path):
+        s = self._store(tmp_path)
+        s.log_query("Port 3002", 3, -18.5, channel="tool", session_id="s1")
+        s.log_query("Port 3002", 1, -3.0, channel="tool", session_id="s1")
+        s.log_query("nix", 0, 0.0, channel="prefetch", session_id="s1")
+        zeilen = s.query_log(limit=10)
+        assert len(zeilen) == 2
+        port = next(z for z in zeilen if z["query"] == "Port 3002")
+        assert port["n"] == 2 and port["leer"] == 0
+        nix = next(z for z in zeilen if z["query"] == "nix")
+        assert nix["leer"] == 1
+        s.close()
+
+    def test_misses_only_filtert(self, tmp_path):
+        s = self._store(tmp_path)
+        s.log_query("treffer", 2, -5.0)
+        s.log_query("leer", 0, 0.0)
+        assert [z["query"] for z in s.query_log(misses_only=True)] == ["leer"]
+        s.close()
+
+    def test_leere_query_und_kuerzung(self, tmp_path):
+        s = self._store(tmp_path)
+        s.log_query("   ", 0)
+        assert s.query_log_stats()["queries"] == 0
+        s.log_query("x" * 500, 1)
+        zeile = s.query_log(limit=1)[0]
+        assert len(zeile["query"]) == s.QUERY_LOG_MAX_CHARS
+        s.close()
+
+    def test_stats(self, tmp_path):
+        s = self._store(tmp_path)
+        s.log_query("a", 1)
+        s.log_query("b", 0)
+        st = s.query_log_stats()
+        assert st["queries"] == 2 and st["without_hits"] == 1
+        assert st["share_without_hits"] == 50.0
+        s.close()
+
+    def test_rollover_haelt_die_tabelle_klein(self, tmp_path):
+        s = self._store(tmp_path)
+        s.query_log_max_rows = 50
+        for i in range(140):
+            s.log_query(f"q{i}", 0)
+        assert s.query_log_stats()["queries"] <= 50
+        s.close()
+
+    def test_leere_tabelle_liefert_null_werte(self, tmp_path):
+        s = self._store(tmp_path)
+        st = s.query_log_stats()
+        assert st["queries"] == 0 and st["share_without_hits"] == 0.0
+        assert s.query_log() == []
+        s.close()

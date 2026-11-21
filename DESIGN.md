@@ -130,6 +130,40 @@ auf 300 Zeichen gekürzt. Kein Treffer = kein Block = 0 Tokens.
 | `fts5_memory_stats` | Anzahl, Quellen, DB-Größe |
 | `fts5_memory_context` | Nachbar-Abschnitte eines Treffers (`span` 1–5) — wenn der Treffer den Fakt nur anreißt |
 
+## ABC-Hooks — vollständige Inventur
+
+`agent/memory_provider.py` definiert 25 Methoden. Keine davon bleibt unbeantwortet: was
+nicht implementiert ist, ist hier mit Grund vermerkt, damit die Lücke eine Entscheidung ist
+und kein Versehen.
+
+| ABC-Methode | Status | Grund / Wirkung |
+|---|---|---|
+| `name` | genutzt | `fts5_memory` |
+| `is_available` | genutzt | DB-Verzeichnis beschreibbar |
+| `unavailable_reason` | genutzt | Klartext, wenn die DB nicht öffnet |
+| `initialize` | genutzt | Store öffnen (WAL), Profil binden (nur mit `profileIsolation`) |
+| `system_prompt_block` | genutzt | max. 300 Zeichen, läuft in jedem Turn mit |
+| `prefetch` | genutzt | BM25 + Budget, Antworttyp-Regel, Miss-Log |
+| `queue_prefetch` | **nicht** | bekommt die Query des abgeschlossenen Turns, nicht die des nächsten; 5,9 ms brauchen keine Vorberechnung |
+| `recall_status` | genutzt | Trefferzahl der letzten Suche |
+| `sync_turn` | **leer** | Turn-Texte sind Rauschen; Fakten gehen über `on_pre_compress`/`on_session_end` |
+| `get_tool_schemas` | genutzt | 6 Tools |
+| `handle_tool_call` | genutzt | 6 Tools |
+| `shutdown` | genutzt | alle Verbindungen aller Threads |
+| `on_turn_start` | **nicht** | Gating ohne Messung würde Fakten riskieren; kein belegter Token-Gewinn |
+| `identity_signature` | genutzt | Provider, Version, Indikator |
+| `on_session_end` | genutzt | Bezeichner retten, wenn keine Kompression lief |
+| `on_session_switch` | genutzt | Session-ID rebinden, Zähler zurücksetzen |
+| `on_pre_compress` | genutzt | Bezeichner retten, Rückgabe `""` (kein Token-Kosten) |
+| `on_delegation` | genutzt | Subagent-Ergebnis in den Index |
+| `get_config_schema` | **nicht** | `config.yaml` deckt die Einstellungen ab |
+| `save_config` | **nicht** | dito |
+| `on_memory_write` | genutzt | MEMORY.md-Writes spiegeln (`add`/`replace`/`remove`) |
+| `backup_paths` | genutzt | Hermes-Backup nimmt die DB mit |
+| `on_profile_created` | genutzt | nur mit `profileIsolation` |
+| `on_profile_renamed` | genutzt | db + `-wal` + `-shm` gemeinsam |
+| `read_config_fields` / `write_config_fields` | **nicht** | dito (Dashboard-Panel) |
+
 ## Abgrenzung
 
 - Kein Ersatz für MEMORY.md: was in jedem Turn gebraucht wird, bleibt dort (2,5 KB).

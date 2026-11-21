@@ -326,6 +326,64 @@ class TestAnswerTypeBoost:
         prov.shutdown()
 
 
+class TestMissLogVerdrahtung:
+    """prefetch und Suchtool schreiben eine Zeile ins query_log."""
+
+    def _prov(self, tmp_path, **extra):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "ml.db")})
+        settings.update(extra)
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s-live")
+        prov._store_instance().add("Firecrawl laeuft auf Port 3002", scope="fc")
+        return prov
+
+    def test_prefetch_loggt(self, tmp_path):
+        prov = self._prov(tmp_path)
+        prov.prefetch("Port 3002")
+        zeilen = prov._store_instance().query_log(limit=5)
+        assert zeilen and zeilen[0]["channel"] == "prefetch"
+        assert zeilen[0]["query"] == "Port 3002" and zeilen[0]["max_hits"] >= 1
+        prov.shutdown()
+
+    def test_tool_loggt(self, tmp_path):
+        prov = self._prov(tmp_path)
+        prov.handle_tool_call("fts5_memory_search", {"query": "Port 3002"})
+        zeilen = prov._store_instance().query_log(limit=5)
+        assert any(z["channel"] == "tool" for z in zeilen)
+        prov.shutdown()
+
+    def test_abschaltbar(self, tmp_path):
+        prov = self._prov(tmp_path, queryLog=False)
+        prov.prefetch("Port 3002")
+        prov.handle_tool_call("fts5_memory_search", {"query": "Port 3002"})
+        assert prov._store_instance().query_log_stats()["queries"] == 0
+        prov.shutdown()
+
+    def test_miss_wird_als_leer_gezaehlt(self, tmp_path):
+        prov = self._prov(tmp_path)
+        prov.prefetch("voelliger unsinn qwertzuiop")
+        st = prov._store_instance().query_log_stats()
+        assert st["queries"] == 1 and st["without_hits"] == 1
+        prov.shutdown()
+
+
+class TestSessionEnd:
+    def test_retten_bezeichner_am_ende(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "se.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("ende-1")
+        prov.on_session_end([{"role": "user", "content": "nginx.service auf Port 8443"}])
+        treffer = prov._store_instance().search("nginx.service")
+        assert treffer and treffer[0]["origin"] == "session:ende-1"
+        assert "am Ende" in treffer[0]["content"]
+        # ohne Bezeichner kein Eintrag
+        prov.on_session_end([{"role": "user", "content": "nur gequatsche"}])
+        assert prov._store_instance().query_log_stats()["queries"] == 0
+        prov.shutdown()
+
+
 class TestProfileBinding:
     """Jedes Profil bekommt seine eigene Store-Datei, das Default-Profil bleibt unberuehrt."""
 

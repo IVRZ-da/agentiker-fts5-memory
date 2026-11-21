@@ -3,6 +3,31 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.9] — 2026-11-21
+
+Gold-Fragen aus echtem Bedarf statt aus dem Bauch: das Gedächtnis schreibt mit, was es
+nicht findet.
+
+### Added
+- **Miss-Log** (`query_log`-Tabelle, `queryLog`, Default an): jede Suche — Prefetch *und*
+  Tool — landet mit Kanal, Trefferzahl, bm25-Score und Session-ID im Store. Rollover auf
+  5.000 Zeilen, Query auf 300 Zeichen gekürzt. Kosten gemessen: 1,98 → 2,57 ms/Turn
+  (+0,59 ms, `synchronous=NORMAL`).
+- **`miss_report.py`**: Top-Misses und schwache Treffer als Text oder JSON
+  (`--days`, `--limit`, `--db`, `FTS5_MEMORY_DB`). Das ist die Liste, aus der neue
+  Gold-Fragen entstehen — bewusst ohne automatische Erwartungen, die sind im Bench
+  nachweislich unbrauchbar.
+- **`Store.query_log()` / `query_log_stats()`**: Gruppierung nach Query und Kanal,
+  Anteil Anfragen ohne Treffer.
+- **`on_session_end()`**: rettet Bezeichner am Session-Ende. `on_pre_compress` greift nur,
+  wenn verdichtet wird — kurze Sessions endeten bisher ohne Extraktion.
+- **Vollständige Hook-Inventur** in `DESIGN.md`: alle 25 ABC-Methoden mit Status und Grund.
+  Nicht implementiert sind nur noch `queue_prefetch`, `on_turn_start`, `get_config_schema`,
+  `save_config`, `read/write_config_fields` und das bewusst leere `sync_turn`.
+
+### Changed
+- `Store.query_log_max_rows` ist ein Instanzwert (Tests können eine kleinere Grenze setzen).
+
 ## [0.1.8] — 2026-11-21
 
 Korrektur an 0.1.7: Die Profil-Bindung war als Default gefährlich.

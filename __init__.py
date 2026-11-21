@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.8"
+PLUGIN_VERSION = "0.1.9"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -41,6 +41,9 @@ DEFAULTS = {
     # Eigene Store-Datei pro Profil. Default AUS: importer.py und fts5_reindex.py kennen
     # nur den Default-Pfad, eine isolierte DB bliebe leer bzw. wuerde nie nachgezogen.
     "profileIsolation": False,
+    # Miss-Log: eine Zeile pro Suche (prefetch/tool). Grundlage fuer Gold-Fragen aus
+    # echtem Bedarf. Abschaltbar, weil es einen INSERT pro Turn kostet.
+    "queryLog": True,
 }
 
 # Antworttyp-Erkennung: nur zwei enge Muster. Ein breites "Datei"-Muster kostet Recall
@@ -375,6 +378,23 @@ class Fts5MemoryProvider:
             logger.debug("fts5_memory on_pre_compress: %s", exc)
         return ""
 
+    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
+        """Bezeichner am Session-Ende retten.
+
+        ``on_pre_compress`` greift nur, wenn tatsaechlich verdichtet wird; kurze Sessions
+        enden ohne Kompression. Dieselbe Extraktion, eigener Text — Wiederholungen faengt
+        der Hash-Dedupe (UNIQUE(hash, origin)) ab.
+        """
+        try:
+            fakten = _extract_identifiers(_messages_text(messages))
+            if fakten:
+                self._store_instance().add(
+                    "Session-Bezeichner am Ende: " + ", ".join(fakten),
+                    source="manual", origin=f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}",
+                    scope="session", skill="")
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory on_session_end: %s", exc)
+
     def identity_signature(self) -> dict[str, Any]:
         return {"provider": "fts5_memory", "version": PLUGIN_VERSION, "indicator": INDICATOR}
 
@@ -420,9 +440,18 @@ class Fts5MemoryProvider:
             # mit Zahl bzw. `.service` im Block stehen. Kostet 0 Tokens, nur etwas SQLite-
             # Arbeit — gemessen +2 Fragen ohne Verlust (88er-Gold-Set).
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
-            hits = self._store_instance().search(query, limit=limit * 3 if kind else limit)
+            store = self._store_instance()
+            hits = store.search(query, limit=limit * 3 if kind else limit)
             if kind:
                 hits = prefer_answer_type(kind, hits)[:limit]
+            # Miss-Log: eine Zeile pro Suche. Fehler dabei duerfen den Turn nicht brechen.
+            if self._settings.get("queryLog", True):
+                try:
+                    store.log_query(query, len(hits),
+                                    hits[0]["score"] if hits else 0.0,
+                                    channel="prefetch", session_id=self._session_id)
+                except Exception as exc:  # pragma: no cover
+                    logger.debug("fts5_memory log_query: %s", exc)
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory prefetch: %s", exc)
             return ""
@@ -575,6 +604,12 @@ class Fts5MemoryProvider:
                                     limit=int(args.get("limit", self._settings.get("maxHits", 4))),
                                     scope=str(args.get("scope", "") or ""),
                                     skill=str(args.get("skill", "") or ""))
+                if self._settings.get("queryLog", True):
+                    try:
+                        store.log_query(query, len(hits), hits[0]["score"] if hits else 0.0,
+                                        channel="tool", session_id=self._session_id)
+                    except Exception as exc:  # pragma: no cover
+                        logger.debug("fts5_memory log_query: %s", exc)
                 if not hits:
                     return json.dumps({"results": [], "hint": "kein Treffer"}, ensure_ascii=False)
                 # Budget auch fuer das Tool: ein Volltext-Chunk kann bis 9.000 Zeichen haben,

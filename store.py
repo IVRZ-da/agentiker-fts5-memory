@@ -40,6 +40,19 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
+-- Miss-Log: eine Zeile pro Suche (prefetch und Tool). Hier waechst das Gold-Set aus
+-- echtem Bedarf statt aus erfundenen Fragen. Rollover auf QUERY_LOG_MAX_ROWS Zeilen.
+CREATE TABLE IF NOT EXISTS query_log (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT    NOT NULL,
+  channel    TEXT    NOT NULL DEFAULT 'prefetch',  -- prefetch | tool
+  query      TEXT    NOT NULL,
+  hits       INTEGER NOT NULL DEFAULT 0,
+  best_score REAL    NOT NULL DEFAULT 0,           -- bm25 des Top-Treffers, negativer = besser
+  session_id TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS query_log_created_idx ON query_log(created_at);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
   content,
   scope,
@@ -220,6 +233,9 @@ class Store:
         self._all_conns: list[sqlite3.Connection] = []
         self._conn_lock = threading.Lock()
         self._migrated = False
+        # Instanzwert statt Klassenkonstante: Tests und Sonderfaelle koennen eine kleinere
+        # Grenze setzen, ohne das Klassenattribut zu ueberschreiben.
+        self.query_log_max_rows = self.QUERY_LOG_MAX_ROWS
         self._stats_cache: Optional[tuple[tuple, dict[str, Any]]] = None
         try:
             self._init_schema()
@@ -582,6 +598,70 @@ class Store:
             except sqlite3.DatabaseError as exc:
                 detail = f"rebuild fehlgeschlagen: {type(exc).__name__}: {exc}"
         return {"ok": ok, "detail": detail, "rebuilt": rebuilt}
+
+    # ------------------------------------------------------------- Miss-Log
+    # Wie viele Suchanfragen behalten werden. 5.000 Zeilen sind bei einem Turn pro
+    # Anfrage etwa ein Vierteljahr; aeltere fallen beim naechsten Insert raus.
+    QUERY_LOG_MAX_ROWS = 5000
+    QUERY_LOG_MAX_CHARS = 300
+
+    def log_query(self, query: str, hits: int, best_score: float = 0.0,
+                  channel: str = "prefetch", session_id: str = "") -> None:
+        """Eine Suchanfrage mitschreiben — Grundlage fuer datengetriebene Gold-Fragen.
+
+        Laeuft im Turn-Pfad, deshalb bewusst duenn: ein INSERT, und der Rollover wird nur
+        bei jeder 100. Zeile geprueft. Fehler duerfen die Suche nie brechen.
+        """
+        text = (query or "").strip()[:self.QUERY_LOG_MAX_CHARS]
+        if not text:
+            return
+        conn = self._connect()
+        cur = conn.execute(
+            "INSERT INTO query_log(created_at, channel, query, hits, best_score, session_id) "
+            "VALUES(?,?,?,?,?,?)",
+            (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
+             float(best_score), session_id or ""))
+        conn.commit()
+        neue_id = cur.lastrowid or 0
+        # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet ~0,05 ms und
+        # haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung waechst sie um bis zu
+        # 100 Zeilen ueber die Grenze hinaus.
+        anzahl = conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0]
+        if anzahl > self.query_log_max_rows:
+            conn.execute("DELETE FROM query_log WHERE id <= ?",
+                         (neue_id - self.query_log_max_rows,))
+            conn.commit()
+
+    def query_log(self, limit: int = 20, days: int = 30,
+                  misses_only: bool = False) -> list[dict[str, Any]]:
+        """Haeufigste Anfragen der letzten ``days`` Tage, gruppiert nach Query und Kanal.
+
+        ``score_best``/``score_worst`` sind bm25-Werte des Top-Treffers (negativer =
+        besser). ``leer`` zaehlt die Anfragen ohne jeden Treffer — das ist der harte
+        Bedarf, den ein Gold-Set abdecken muss.
+        """
+        conn = self._connect()
+        grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
+                               time.localtime(time.time() - max(1, int(days)) * 86400))
+        sql = ("SELECT query, channel, COUNT(*) AS n, SUM(hits=0) AS leer, "
+               "MAX(hits) AS max_hits, MAX(best_score) AS score_best, "
+               "MIN(best_score) AS score_worst, MAX(created_at) AS zuletzt "
+               "FROM query_log WHERE created_at >= ? ")
+        if misses_only:
+            sql += "AND hits=0 "
+        sql += "GROUP BY query, channel ORDER BY leer DESC, n DESC LIMIT ?"
+        return [dict(r) for r in conn.execute(sql, (grenze, int(limit)))]
+
+    def query_log_stats(self) -> dict[str, Any]:
+        """Wie voll ist das Miss-Log: Zeilen, Zeitraum, Anteil Anfragen ohne Treffer."""
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT COUNT(*), SUM(hits=0), MIN(created_at), MAX(created_at) "
+            "FROM query_log").fetchone()
+        gesamt, leer, von, bis = (row[0] or 0), (row[1] or 0), row[2], row[3]
+        return {"queries": gesamt, "without_hits": leer,
+                "share_without_hits": round(100.0 * leer / gesamt, 1) if gesamt else 0.0,
+                "first": von, "last": bis, "max_rows": self.QUERY_LOG_MAX_ROWS}
 
     def neighbors(self, entry_id: int, span: int = 1) -> list[dict[str, Any]]:
         """Chunks direkt vor/nach ``entry_id`` in derselben Quelldatei.
