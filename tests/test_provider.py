@@ -610,9 +610,16 @@ class TestBackupPaths:
         prov = Fts5MemoryProvider(settings)
         assert prov.backup_paths() == [os.path.abspath(os.path.join(tmp_path, "gibtsnochnicht.db"))]
 
-    def test_faellt_ohne_dbpath_auf_default_zurueck(self):
+    def test_faellt_ohne_dbpath_auf_default_zurueck(self, monkeypatch):
+        """Default-Pfad zuerst; -wal/-shm haengen am Dateisystem (seit 0.1.11).
+
+        Hermetisch: os.path.exists wird gepatcht, sonst haengt das Ergebnis davon ab,
+        ob auf dieser Maschine gerade eine echte DB mit WAL liegt.
+        """
+        default = os.path.abspath(os.path.expanduser(DEFAULTS["dbPath"]))
+        monkeypatch.setattr(os.path, "exists", lambda p: p == default)
         prov = Fts5MemoryProvider({})
-        assert prov.backup_paths() == [os.path.abspath(os.path.expanduser(DEFAULTS["dbPath"]))]
+        assert prov.backup_paths() == [default]
 
 
 class TestBackupWAL:

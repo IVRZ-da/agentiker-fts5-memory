@@ -739,7 +739,9 @@ class TestHashScope:
               scope TEXT NOT NULL DEFAULT '', skill TEXT NOT NULL DEFAULT '',
               content TEXT NOT NULL, hash TEXT NOT NULL UNIQUE);
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE entries_rebuild (id INTEGER);
+            -- View statt Tabelle: DROP TABLE IF EXISTS laesst sie stehen, CREATE
+            -- TABLE scheitert -> der Rebuild bricht mitten in der Transaktion ab.
+            CREATE VIEW entries_rebuild AS SELECT 1 AS x;
         """)
         conn.execute(
             "INSERT INTO entries(id, created_at, source, origin, scope, skill, content, hash) "
@@ -1002,8 +1004,13 @@ class TestHuntRegressionen:
         s._connect().commit()
         assert s.integrity_check()["ok"] is False  # der Zustand ist real
         s.close()
+        # Crash-Aequivalent: ein abgebrochener Rebuild laesst keinen "sauber beendet"-
+        # Stempel zurueck. Ohne diese Bedingung wuerde der Store den Schaden fuer
+        # "unveraendert seit dem letzten Lauf" halten (bewusste Aenderung in 0.1.12:
+        # der taegliche Reindex prueft ohnehin mit rank=1 und rebuildet).
+        os.remove(db + ".fts-check")
 
-        s2 = Store(db)  # Oeffnen vergleicht Bestand und Index und rebuildet
+        s2 = Store(db)  # Oeffnen erkennt den fehlenden Stempel und rebuildet
         assert s2.integrity_check()["ok"] is True
         assert len(s2.search("Fakt")) == 2, "der Index muss wieder gefuellt sein"
         s2.forget_origin("tool")  # Writes gehen wieder (Trigger + Index konsistent)

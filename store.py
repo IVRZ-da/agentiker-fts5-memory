@@ -122,9 +122,11 @@ _QUERY_ERROR_HINTS = (
     "unterminated",
     "unbalanced",
     "unknown special query",
-    "no such column",
     "malformed match",
 )
+# "no such column" steht bewusst NICHT in der Liste: das ist kein kaputter
+# MATCH-Ausdruck, sondern ein Schemafehler (z. B. halb migrierter Store). Er muss
+# als Infrastrukturfehler in last_error landen, sonst sucht der Agent stumm ins Leere.
 
 
 def _norm_hash(content: str) -> str:
@@ -241,6 +243,9 @@ class Store:
         # Grenze setzen, ohne das Klassenattribut zu ueberschreiben.
         self.query_log_max_rows = self.QUERY_LOG_MAX_ROWS
         self._stats_cache: Optional[tuple[tuple, dict[str, Any]]] = None
+        # Fingerabdruck VOR dem Oeffnen: nach dem Connect existiert die WAL bereits und
+        # ihre Groesse waere nicht mehr mit "sauber beendet" vergleichbar.
+        self._open_stamp = self._stamp_token()
         try:
             self._init_schema()
         except Exception:
@@ -268,7 +273,12 @@ class Store:
             conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             if self.db_path != ":memory:":
-                conn.execute("PRAGMA journal_mode=WAL")
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    # read-only DB (Restore, Verify, Read-Replica): im vorhandenen
+                    # Journal-Modus weiterarbeiten, statt den Store zu verweigern.
+                    logger.debug("fts5_memory: journal_mode nicht aenderbar (read-only?)")
             conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = conn
             with self._conn_lock:
@@ -308,6 +318,45 @@ class Store:
                 stamp.extend((0, 0))
         return tuple(stamp)
 
+    def _stamp_token(self) -> str:
+        """Billiger Fingerabdruck der Dateien, ohne die DB zu oeffnen.
+
+        Bewusst OHNE mtime der WAL: die entsteht bei jedem Oeffnen neu, ihre mtime ist
+        damit immer "jetzt". Die Groesse ist die belastbare Aussage — eine WAL mit
+        Inhalt heisst, dass seit dem letzten Checkpoint geschrieben wurde oder ein
+        Prozess abgestuerzt ist. Nur dann ist die teure Pruefung faellig.
+        """
+        try:
+            info = os.stat(self.db_path)
+            teile = [f"{info.st_mtime_ns}:{info.st_size}"]
+        except OSError:
+            teile = ["0:0"]
+        # Von der WAL zaehlt nur die Groesse: die Datei wird bei jedem Oeffnen neu
+        # angelegt, ihre mtime ist damit immer "jetzt" und als Kriterium wertlos.
+        try:
+            teile.append(str(os.stat(self.db_path + "-wal").st_size))
+        except OSError:
+            teile.append("0")
+        return "|".join(teile)
+
+    def _stamp_matches(self) -> bool:
+        if self.db_path == ":memory:":
+            return False
+        try:
+            with open(self.db_path + ".fts-check", encoding="utf-8") as fh:
+                return fh.read().strip() == getattr(self, "_open_stamp", "")
+        except OSError:
+            return False
+
+    def _write_stamp(self) -> None:
+        if self.db_path == ":memory:":
+            return
+        try:
+            with open(self.db_path + ".fts-check", "w", encoding="utf-8") as fh:
+                fh.write(self._stamp_token())
+        except OSError:
+            pass
+
     def _init_schema(self) -> None:
         conn = self._connect()
         conn.executescript(SCHEMA)
@@ -315,6 +364,11 @@ class Store:
             self._migrate(conn)
             self._migrated = True
         conn.commit()
+        # Hier KEIN _write_stamp(): der Stempel beschreibt den Zustand NACH einem
+        # sauberen Schliessen (WAL gecheckpointet). Wuerde er hier nach dem Connect
+        # geschrieben, enthielte er die frisch angelegte WAL und der naechste Start
+        # waere nie ein Treffer.
+
 
     @staticmethod
     def _has_global_hash_unique(conn: sqlite3.Connection) -> bool:
@@ -353,6 +407,10 @@ class Store:
         try:
             for trigger in ("entries_ai", "entries_ad", "entries_au"):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            # Leiche eines frueheren, nicht sauber zurueckgerollten Laufs: ohne dieses
+            # DROP scheitert jedes weitere Oeffnen mit "table entries_rebuild already
+            # exists" — der Store waere dauerhaft tot.
+            conn.execute("DROP TABLE IF EXISTS entries_rebuild")
             conn.execute("""
                 CREATE TABLE entries_rebuild (
                   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -411,7 +469,7 @@ class Store:
         braucht_skill = "skill" not in columns
         if braucht_skill:
             conn.execute("ALTER TABLE entries ADD COLUMN skill TEXT NOT NULL DEFAULT ''")
-        self._migrate_hash_scope(conn)
+        rebuilt_scope = self._migrate_hash_scope(conn)
         if braucht_skill:
             backfilled = self._backfill_skill(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS entries_skill_idx ON entries(skill)")
@@ -445,12 +503,29 @@ class Store:
         # Vergleich taugt nicht: bei external content beantwortet FTS5 ihn aus der
         # Content-Tabelle, beide Zahlen sind dann immer gleich. integrity-check mit rank=1
         # kostet 0,08 s bei 21k Zeilen — einmal pro Store-Instanz, nicht pro Turn.
-        befund = self.integrity_check(rebuild_on_failure=True)
-        if befund["rebuilt"]:
-            logger.warning("fts5_memory: FTS-Index war inkonsistent (%s) — beim Oeffnen "
-                           "neu aufgebaut", befund["detail"])
-        conn.execute("DROP TRIGGER IF EXISTS entries_au")
-        conn.executescript(UPDATE_TRIGGER)
+        # Trigger nur anfassen, wenn er sich wirklich geaendert hat: DROP+CREATE bei
+        # jedem Start ist eine Schema-Mutation (WAL waechst, eine read-only DB laesst
+        # sich gar nicht mehr oeffnen). executescript waere hier ohnehin falsch — es
+        # committet die offene Migrations-Transaktion vorzeitig.
+        trigger = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='entries_au'"
+        ).fetchone()
+        if trigger is None or "OF content, scope" not in (trigger[0] or ""):
+            conn.execute("DROP TRIGGER IF EXISTS entries_au")
+            conn.execute(UPDATE_TRIGGER.strip())
+        # Die vollstaendige Pruefung (rank=1) kostet auf der realen DB 203 ms bei 23.923
+        # Zeilen und skaliert linear. Sie laeuft nur, wenn seit dem letzten sauberen Lauf
+        # etwas passiert ist (Stempel passt nicht) oder die Migration selbst umgebaut hat.
+        # Pruefung nur bei Anlass: Stempel passt nicht (Absturz oder Write seit dem
+        # letzten sauberen Lauf) oder die Migration hat selbst umgebaut. Gemessen ist
+        # auch der billige Struktur-Check (rank=0) mit 130 ms bei 23.923 Zeilen kein
+        # Millisekunden-Vorgang — er taugt nicht als Vorpruefung bei jedem Start.
+        # Der taegliche Reindex prueft ohnehin mit rank=1 und rebuildet bei Schaeden.
+        if braucht_skill or rebuilt_scope or not self._stamp_matches():
+            befund = self.integrity_check(rebuild_on_failure=True)
+            if befund["rebuilt"]:
+                logger.warning("fts5_memory: FTS-Index war inkonsistent (%s) — beim Oeffnen "
+                               "neu aufgebaut", befund["detail"])
         return backfilled
 
     def _backfill_skill(self, conn: sqlite3.Connection, force: bool = False) -> int:
@@ -536,7 +611,8 @@ class Store:
     PROTECTED_ORIGINS = frozenset({"", "tool", "memory-tool"})
     IMPORT_SOURCES = frozenset({"memory", "user", "skill", "reference"})
 
-    def replace_origins(self, mapping: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    def replace_origins(self, mapping: dict[str, list[dict[str, Any]]],
+                        seen: Optional[set[str]] = None) -> dict[str, int]:
         """Bringt je origin den Bestand auf den Stand der Quelle (Diff, nicht Blind-Replace).
 
         Verglichen werden die Inhalts-Hashes: nur verschwundene Chunks werden geloescht,
@@ -547,6 +623,10 @@ class Store:
         sonst wuerde ein Bug im Aufrufer alle manuell gespeicherten Fakten loeschen.
         Bricht irgendetwas ab, rollt die Transaktion ALLE origins zurueck (getestet in
         test_replace_origins_rollback_laesst_alte_eintraege_stehen).
+
+        ``seen`` sind alle Origins, die der Importer in diesem Lauf gesehen hat. Sie
+        werden auch dann geleert, wenn sie keine Chunks mehr liefern — sonst bleibt der
+        Inhalt einer geschrumpften oder geleerten Datei dauerhaft im Index.
         """
         conn = self._connect()
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -585,6 +665,19 @@ class Store:
                     conn.executemany(
                         "UPDATE entries SET position=? WHERE origin=? AND hash=? "
                         "AND position<>?", verschoben)
+            # Origins, die es noch gibt, aber die jetzt null Chunks liefern (Datei auf
+            # "nur Ueberschriften" geschrumpft, geleert, oder alle Chunks gefiltert):
+            # sie fehlen in `mapping` und wuerden von purge_missing_origins() als
+            # "existiert weiter" geschuetzt. Ohne diesen Zweig bleiben ihre alten
+            # Chunks fuer immer im Index und werden weiter als Fakten ausgeliefert.
+            if seen:
+                leer = [o for o in set(seen) - set(mapping)
+                        if o and o not in self.PROTECTED_ORIGINS]
+                for origin in leer:
+                    cur = conn.execute(
+                        "DELETE FROM entries WHERE origin=? AND source IN "
+                        "('memory','user','skill','reference')", (origin,))
+                    removed += cur.rowcount or 0
         return {"added": added, "removed": removed}
 
     def purge_missing_origins(self, keep: set[str]) -> int:
@@ -646,7 +739,8 @@ class Store:
         return {"busy": busy, "log_frames": log_frames, "checkpointed": checkpointed,
                 "freelist_pages": free, "vacuumed": vacuumed}
 
-    def integrity_check(self, rebuild_on_failure: bool = False) -> dict[str, Any]:
+    def integrity_check(self, rebuild_on_failure: bool = False,
+                        rank: bool = True) -> dict[str, Any]:
         """Rueckindex gegen die External-Content-Tabelle pruefen (0,08 s bei 21.000 Zeilen).
 
         'integrity-check' ist die einzige Aussage darueber, ob entries_fts noch zu entries
@@ -671,7 +765,11 @@ class Store:
             # rank=1 ist Pflicht: ohne das Flag prueft FTS5 nur die interne Struktur und
             # merkt nicht, wenn eine Zeile aus `entries` im Rueckindex fehlt (gemessen —
             # ein Test mit absichtlich fehlendem Eintrag lief ohne rank=1 als "ok" durch).
-            conn.execute("INSERT INTO entries_fts(entries_fts, rank) VALUES('integrity-check', 1)")
+            # rank=True prueft zusaetzlich die Docsize jeder Zeile (teuer, O(n)).
+            # rank=False prueft nur die interne Struktur und kostet Millisekunden —
+            # taugt als Vorpruefung bei jedem Start.
+            conn.execute("INSERT INTO entries_fts(entries_fts, rank) VALUES('integrity-check', ?)",
+                         (1 if rank else 0,))
             _commit()
             ok, detail = True, "ok"
         except sqlite3.DatabaseError as exc:
@@ -987,3 +1085,6 @@ class Store:
                 pass
         if getattr(self._local, "conn", None) is not None:
             self._local.conn = None
+        # Nach dem Schliessen ist die WAL gecheckpointet bzw. geloescht — erst jetzt
+        # stimmt der Fingerabdruck fuer "sauber beendet".
+        self._write_stamp()

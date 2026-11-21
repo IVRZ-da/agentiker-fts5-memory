@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.11"
+PLUGIN_VERSION = "0.1.12"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -528,7 +528,8 @@ class Fts5MemoryProvider:
             try:
                 store.log_query(query, gezeigt,
                                 hits[0]["score"] if gezeigt else 0.0,
-                                channel="prefetch", session_id=self._session_id)
+                                channel="prefetch",
+                                session_id=session_id or self._session_id)
             except Exception as exc:  # pragma: no cover
                 logger.debug("fts5_memory log_query: %s", exc)
         if not gezeigt:
@@ -639,13 +640,25 @@ class Fts5MemoryProvider:
                    "Zeigt Anzahl, Quellen, Scopes und Dateigroesse des FTS5-Memory.", {}),
         ]
 
+    @staticmethod
+    def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
+        """Optionale Integer-Parameter: fehlend UND explizit null heisst Default."""
+        wert = args.get(key)
+        if wert is None:
+            return default
+        # Absichtlich ohne try: ein kaputter Typ ("keine-zahl") ist ein Fehler und
+        # soll als solcher beim Aufrufer ankommen, kein stiller Default werden.
+        return int(wert)
+
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
                 query = str(args.get("query", ""))
                 hits = store.search(query,
-                                    limit=int(args.get("limit", self._settings.get("maxHits", 4))),
+                                    limit=self._int_arg(
+                                        args, "limit",
+                                        int(self._settings.get("maxHits", 4) or 4)),
                                     scope=str(args.get("scope", "") or ""),
                                     skill=str(args.get("skill", "") or ""))
                 if self._settings.get("queryLog", True):
@@ -660,8 +673,10 @@ class Fts5MemoryProvider:
                 # zehn Treffer waeren ~2.400 Tokens. Default: 400 Zeichen pro Treffer (Fenster
                 # an der term-dichtesten Stelle) und 6.000 Zeichen fuer die ganze Antwort.
                 terms = query_terms(query)
-                snippet_chars = int(args.get("snippet", self._settings.get("snippetChars", 400)))
-                budget = int(args.get("max_chars", self._settings.get("toolMaxChars", 6000)))
+                snippet_chars = self._int_arg(
+                    args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
+                budget = self._int_arg(
+                    args, "max_chars", int(self._settings.get("toolMaxChars", 6000) or 6000))
                 results: list[dict[str, Any]] = []
                 used = 0
                 for hit in hits:
@@ -690,11 +705,12 @@ class Fts5MemoryProvider:
                 return json.dumps(payload, ensure_ascii=False)
 
             if tool_name == "fts5_memory_context":
-                entry_id = int(args.get("id") or 0)
+                entry_id = self._int_arg(args, "id", 0)
                 if not entry_id:
                     return json.dumps({"error": "id fehlt"}, ensure_ascii=False)
-                span = max(1, min(int(args.get("span", 1) or 1), 5))
-                snippet_chars = int(args.get("snippet", self._settings.get("snippetChars", 400)))
+                span = max(1, min(self._int_arg(args, "span", 1), 5))
+                snippet_chars = self._int_arg(
+                    args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
                 selbst = store.get(entry_id)
 
                 def pack(row: dict[str, Any]) -> dict[str, Any]:
@@ -714,20 +730,27 @@ class Fts5MemoryProvider:
                                   ensure_ascii=False)
 
             if tool_name == "fts5_memory_add":
-                new_id = store.add(str(args.get("content", "")),
-                                   source=str(args.get("source", "manual")),
-                                   scope=str(args.get("scope", "") or ""), origin="tool",
-                                   skill=str(args.get("skill", "") or ""))
+                inhalt = args.get("content")
+                if not isinstance(inhalt, str):
+                    # str(None) == "None" und str([...]) == "['a']" landeten sonst als
+                    # "Fakt" im Gedaechtnis und kamen bei der Suche zurueck.
+                    return json.dumps({"added": False,
+                                       "error": "content muss ein String sein"},
+                                      ensure_ascii=False)
+                new_id = store.add(inhalt or "",
+                                   source=str(args.get("source") or "manual"),
+                                   scope=str(args.get("scope") or ""), origin="tool",
+                                   skill=str(args.get("skill") or ""))
                 return json.dumps({"added": new_id is not None, "id": new_id}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_list":
-                rows = store.list_recent(limit=int(args.get("limit", 20)),
+                rows = store.list_recent(limit=self._int_arg(args, "limit", 20),
                                          scope=str(args.get("scope", "") or ""),
                                          skill=str(args.get("skill", "") or ""))
                 return json.dumps({"entries": rows}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_forget":
-                ok = store.forget(int(args.get("id", 0)))
+                ok = store.forget(self._int_arg(args, "id", 0))
                 return json.dumps({"deleted": ok}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_stats":

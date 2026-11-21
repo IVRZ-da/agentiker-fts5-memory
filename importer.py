@@ -140,12 +140,19 @@ def _lies(path: str) -> str:
     Frueher stand hier ``open(path).read()`` ohne ``with``: das Handle blieb bis zum
     GC offen. Bei einem Reindex-Lauf ueber ~1900 Dateien sammelt das Deskriptoren.
     """
-    with open(path, encoding="utf-8", errors="replace") as handle:
+    # utf-8-sig entfernt ein BOM: sonst beginnt der erste Chunk mit U+FEFF und steht
+    # in jedem Snippet unsichtbar vor dem Text.
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
         return handle.read()
 
 
-def iter_sources(verbose: bool = False, seen: set[str] | None = None) -> Iterator[dict]:
+def iter_sources(verbose: bool = False, seen: set[str] | None = None,
+                 gelesen: set[str] | None = None) -> Iterator[dict]:
     """Alle importierbaren Eintraege.
+
+    ``gelesen`` sammelt nur die Origins, deren Datei erfolgreich gelesen wurde — auch
+    wenn dabei null Chunks herauskamen. Nur diese duerfen geleert werden; eine
+    unlesbare Datei steht in ``seen`` und behaelt ihren Index-Anteil.
 
     ``seen`` sammelt jeden gesehenen Origin, AUCH wenn die Datei unlesbar ist. import_all
     reicht das an purge_missing_origins() weiter: eine Datei, die existiert und nur
@@ -167,6 +174,8 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None) -> Iterato
             # Reindex abbrechen. Der Origin steht schon in `seen` und bleibt im Index.
             print(f"  WARNUNG: {path}: {exc}", file=sys.stderr)
             continue
+        if gelesen is not None:
+            gelesen.add(path)
         for i, block in enumerate(blocks, 1):
             yield {"content": block, "source": source, "origin": path,
                    "scope": f"{scope}:{i}", "skill": ""}
@@ -196,6 +205,8 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None) -> Iterato
         except OSError as exc:
             print(f"  WARNUNG: {path}: {exc}", file=sys.stderr)
             continue
+        if gelesen is not None:
+            gelesen.add(origin)
         for chunk in chunk_markdown(text):
             yield {"content": chunk, "source": source, "origin": origin,
                    "scope": scope, "skill": skill}
@@ -210,7 +221,8 @@ def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
     raus. ``reconcile=False`` ist der alte, rein additive Pfad (nur fuer Vergleiche).
     """
     seen: set[str] = set()
-    items = list(iter_sources(verbose=verbose, seen=seen))
+    gelesen: set[str] = set()
+    items = list(iter_sources(verbose=verbose, seen=seen, gelesen=gelesen))
     if dry_run:
         by_source: dict[str, int] = {}
         for item in items:
@@ -224,7 +236,10 @@ def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
         by_origin.setdefault(item["origin"], []).append(item)
 
     if reconcile:
-        result = store.replace_origins(by_origin)
+        # `gelesen` statt `seen`: nur Dateien, die wirklich gelesen wurden, duerfen
+        # auf null Chunks schrumpfen. Eine unlesbare Datei bleibt in `seen` und behaelt
+        # ihren Bestand (Test: test_unlesbare_datei_behaelt_ihren_anteil_weiter).
+        result = store.replace_origins(by_origin, gelesen)
         # purge gegen alle GESEHENEN Origins, nicht nur gegen die mit Inhalt: eine
         # unlesbare Datei steht nicht in by_origin, existiert aber weiter. Mit
         # set(by_origin) wuerde purge sie als geloescht werten und ihren kompletten

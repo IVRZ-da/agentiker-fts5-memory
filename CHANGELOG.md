@@ -3,6 +3,59 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.12] — 2026-11-21
+
+Bug-Hunt-Runde 3: 10 Befunde (1× P1, 4× P2, 4× P3, 1× INFO). Belege in
+`BUGHUNT-2026-11-21-runde3.md`; jeder Befund wurde vor dem Fix ausgeführt.
+
+### Behoben
+
+- **P1: Eine Quelldatei, die auf null Chunks schrumpft, verliert ihren alten
+  Index-Anteil.** `replace_origins()` bekam nur Origins mit mindestens einem neuen
+  Chunk; eine geleerte Datei (0 Byte, nur Überschriften) fehlte im Mapping und wurde
+  von `purge_missing_origins()` als „existiert weiter" geschützt. Die alten Chunks
+  blieben dauerhaft im Index. `iter_sources()` führt jetzt zusätzlich `gelesen` (nur
+  erfolgreich gelesene Dateien); `replace_origins(by_origin, gelesen)` leert deren
+  Bestand auch bei null Chunks. Unlesbare Dateien bleiben geschützt (Runde-1-Fix).
+- **P2: Kein DDL mehr bei jedem Öffnen.** `_migrate()` ersetzte den UPDATE-Trigger
+  unbedingt per DROP+CREATE — eine Schema-Mutation bei jedem Start (WAL wuchs,
+  `schema_version` änderte sich). Jetzt wird die gespeicherte Trigger-Definition
+  geprüft und nur bei Abweichung ersetzt; `executescript` (impliziter Commit) ist
+  dort durch `execute` ersetzt.
+- **P2: `entries_rebuild`-Leiche macht den Store nicht mehr unöffnenbar.** Ein
+  abgebrochener Rebuild hinterließ die Hilfstabelle; jedes weitere `Store()`
+  scheiterte dauerhaft mit „table entries_rebuild already exists". Die Migration
+  räumt sie jetzt vor dem Neuaufbau weg.
+- **P2: `fts5_memory_add` mit `content: null` speichert keinen Fakt „None" mehr.**
+  Nicht-Strings werden mit `{"added": false, "error": ...}` abgewiesen.
+- **P2: Test-Suite wieder grün.** Der `backup_paths`-Test aus 0.1.11 war nicht
+  mitgezogen und hing am realen Dateisystem; er ist jetzt hermetisch.
+- **P3: Integritätsprüfung nur noch bei Anlass.** `integrity_check(rank=1)` kostete
+  auf der realen DB 203 ms und 23.923 Einzel-SELECTs bei jedem Start. Ein Stempel
+  neben der DB entscheidet: sauberer Lauf → 1 ms, Crash oder Write seit dem letzten
+  Lauf → volle Prüfung (gemessen 196 ms → 1 ms).
+- **P3: `prefetch()` nutzt das übergebene `session_id`** im Miss-Log statt immer
+  `self._session_id`.
+- **P3: „no such column" gilt nicht mehr als erwartbarer Query-Fehler.** Schemafehler
+  landen jetzt in `last_error` und im WARN-Log.
+- **P3: Optionale Tool-Parameter mit `null` nehmen den Default** (limit, snippet,
+  max_chars, span, id); ein kaputter Typ bleibt ein Fehler.
+- **INFO: BOM wird beim Lesen entfernt** (`utf-8-sig`), damit der erste Chunk nicht
+  mit U+FEFF beginnt.
+
+### Bewusst nicht geändert
+
+- `errors="replace"` beim Lesen: eine latin-1-Datei wird mit U+FFFD indexiert, statt
+  den Import abzubrechen.
+- Ein Symlink auf eine bereits importierte Datei erzeugt weiterhin einen zweiten
+  Origin (Identität ist der Pfad).
+
+### Bekannte Grenze
+
+- Eine read-only vorliegende DB lässt sich weiterhin nicht öffnen: der Store schreibt
+  `query_log` und braucht WAL-Schreibzugriff. Das Öffnen selbst mutiert aber kein
+  Schema mehr.
+
 ## [0.1.11] — 2026-11-21
 
 Bug-Hunt-Runde 2: 7 Befunde (1× P1, 2× P2, 3× P3, 1× INFO). Belege im
