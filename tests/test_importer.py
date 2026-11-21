@@ -286,3 +286,68 @@ class TestReconcile:
         assert stats["last_indexed"], "last_indexed muss nach dem Lauf gesetzt sein"
         assert store.get_meta("last_index_added") == "1"
         store.close()
+
+
+class TestHuntRegressionen:
+    """Regressionen aus dem Bug-Hunt 2026-11-21 (Belege: BUGHUNT-2026-11-21.md)."""
+
+    def test_chunk_markdown_haelt_max_chars_auch_bei_einem_riesen_absatz(self):
+        """P3: ein einzelner Absatz ueber max_chars wurde nie geteilt (10k-Chunks im Bestand)."""
+        chunks = chunk_markdown("## Titel\n\n" + "x" * 5000, max_chars=800)
+        assert len(chunks) > 1
+        assert all(len(c) <= 800 for c in chunks), [len(c) for c in chunks]
+
+    def test_split_long_trennt_an_zeilen_und_woertern(self):
+        from importer import _split_long
+
+        assert _split_long("kurz", 10) == ["kurz"]
+        zeilen = _split_long("aaaa\nbbbb\ncccc", 6)
+        assert all(len(t) <= 6 for t in zeilen)
+        assert "".join(zeilen).replace(" ", "").replace("\n", "") == "aaaabbbbcccc"
+        # ein einziges langes Wort wird hart geschnitten, nicht verworfen
+        assert _split_long("y" * 25, 10) == ["y" * 10, "y" * 10, "y" * 5]
+
+    def test_unlesbare_datei_verliert_ihren_index_anteil_nicht(
+            self, tmp_path, monkeypatch):
+        """P2: eine existierende, nur unlesbare Datei darf purge nicht als geloescht werten."""
+        a, b = tmp_path / "A.md", tmp_path / "B.md"
+        a.write_text("Inhalt A\n", encoding="utf-8")
+        b.write_text("Inhalt B\n", encoding="utf-8")
+        monkeypatch.setattr(importer, "MEMORIES", [str(a), str(b)])
+        monkeypatch.setattr(importer, "SKILLS_ROOT", str(tmp_path / "keine-skills"))
+
+        store = Store(str(tmp_path / "unlesbar.db"))
+        import_all(store)
+        assert len(store.list_recent(limit=10)) == 2
+
+        echt = importer._lies
+
+        def kaputt(path):
+            if path == str(b):
+                raise PermissionError("kein Zugriff")
+            return echt(path)
+
+        monkeypatch.setattr(importer, "_lies", kaputt)
+        result = import_all(store)
+        assert result["stale"] == 0
+        assert {r["content"] for r in store.list_recent(limit=10)} == {"Inhalt A", "Inhalt B"}
+        store.close()
+
+    def test_main_schliesst_den_store_auch_bei_fehler(self, tmp_path, monkeypatch):
+        """INFO: ohne try/finally blieb die WAL-Verbindung bei einer Exception offen."""
+        geschlossen = []
+        echt_close = Store.close
+
+        def merke_close(self):
+            geschlossen.append(True)
+            return echt_close(self)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(Store, "close", merke_close)
+        monkeypatch.setattr(importer, "import_all", boom)
+        monkeypatch.setattr(sys, "argv", ["importer.py", "--db", str(tmp_path / "cli.db")])
+        with pytest.raises(RuntimeError):
+            main()
+        assert geschlossen, "close() muss auch im Fehlerfall laufen"

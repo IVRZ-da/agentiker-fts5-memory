@@ -880,3 +880,114 @@ class TestMissLog:
         assert st["queries"] == 0 and st["share_without_hits"] == 0.0
         assert s.query_log() == []
         s.close()
+
+
+class TestHuntRegressionen:
+    """Regressionen aus dem Bug-Hunt 2026-11-21 (Belege: BUGHUNT-2026-11-21.md)."""
+
+    def test_purge_ohne_keep_loescht_nichts(self, store, caplog):
+        """P1: ein Reindex ohne Quellen ist ein kaputter Import, kein Massenloeschen."""
+        store.add("Fakt aus Datei eins", source="reference", origin="skills/a.md")
+        store.add("Fakt aus Datei zwei", source="reference", origin="skills/b.md")
+        store.add("Manueller Fakt", source="manual", origin="tool")
+        vorher = store.stats()["entries"]
+        with caplog.at_level("WARNING"):
+            assert store.purge_missing_origins(set()) == 0
+        assert store.stats()["entries"] == vorher
+        assert any("ohne keep-Liste" in r.message for r in caplog.records)
+
+    def test_purge_mit_teilweiser_keep_liste_loescht_den_rest(self, store):
+        """Gegenprobe: der Leer-Guard darf das normale Aufraeumen nicht abschalten."""
+        store.add("Fakt aus Datei eins", source="reference", origin="skills/a.md")
+        store.add("Fakt aus Datei zwei", source="reference", origin="skills/b.md")
+        assert store.purge_missing_origins({"skills/a.md"}) == 1
+        assert [e["origin"] for e in store.list_recent(10)] == ["skills/a.md"]
+
+    def test_query_log_score_best_ist_der_kleinste_bm25(self, store):
+        """bm25 ist negativ (kleiner = besser): score_best muss das MINIMUM sein."""
+        store.log_query("port", 2, -0.5)
+        store.log_query("port", 1, -3.0)
+        zeile = store.query_log(limit=5)[0]
+        assert zeile["score_best"] == -3.0
+        assert zeile["score_worst"] == -0.5
+
+    def test_close_erlaubt_weiterarbeit_im_anderen_thread(self, tmp_path):
+        """P2: close() schliesst fremde Verbindungen; der Thread muss neu verbinden."""
+        import threading
+
+        from store import Store
+
+        s = Store(str(tmp_path / "reconnect.db"))
+        s.add("Fakt 8081 aus dem Store", source="manual", origin="tool")
+        bereit, weiter = threading.Event(), threading.Event()
+        ergebnis: dict[str, object] = {}
+
+        def worker():
+            s.search("Fakt")  # Verbindung in diesem Thread anlegen
+            bereit.set()
+            weiter.wait(5)
+            try:
+                ergebnis["hits"] = len(s.search("Fakt"))
+            except Exception as exc:  # noqa: BLE001 - der Test will den Typ sehen
+                ergebnis["fehler"] = f"{type(exc).__name__}: {exc}"
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert bereit.wait(5)
+        s.close()  # schliesst ALLE Verbindungen, auch die des Workers
+        weiter.set()
+        thread.join(5)
+        assert "fehler" not in ergebnis, ergebnis.get("fehler")
+        assert ergebnis["hits"] == 1
+        s.close()
+
+    def test_database_error_wird_gemeldet_und_geloggt(self, store, caplog, monkeypatch):
+        """P2: 'malformed' kommt als DatabaseError, nicht als OperationalError."""
+        import sqlite3
+
+        class Kaputt:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.DatabaseError("database disk image is malformed")
+
+        store.add("Port 3002 gehoert zu Firecrawl")
+        monkeypatch.setattr(store, "_connect", lambda: Kaputt())
+        with caplog.at_level("WARNING"):
+            assert store.search("Port 3002") == []
+        assert store.last_error and "malformed" in store.last_error
+        assert any("SUCHINDEX" in r.message for r in caplog.records)
+
+    def test_neighbors_folgen_der_dateireihenfolge(self, store):
+        """P3: nach einem Teil-Update liegen die Chunks verstreut im globalen ID-Raum."""
+        eintraege = [{"content": f"Kapitel {i} mit Fakt {i}", "source": "reference",
+                      "origin": "skills/z/doc.md", "scope": "z", "skill": "z"}
+                     for i in range(1, 6)]
+        store.replace_origins({"skills/z/doc.md": eintraege})
+        geaendert = [dict(e) for e in eintraege]
+        geaendert[1]["content"] = "Kapitel 2 GEAENDERT mit Fakt NEU"
+        store.replace_origins({"skills/z/doc.md": geaendert})
+        mitte = [e for e in store.list_recent(20) if "GEAENDERT" in e["content"]][0]
+        nachbarn = {n["content"] for n in store.neighbors(mitte["id"], 1)}
+        assert nachbarn == {"Kapitel 1 mit Fakt 1", "Kapitel 3 mit Fakt 3"}
+
+    def test_integrity_check_macht_den_ausfall_in_last_error_sichtbar(self, store):
+        """P3: ein inkonsistenter Index liefert stumm null Treffer — der Befund muss bleiben."""
+        store.add("Port 8081 gehoert zu SearXNG")
+        store._connect().execute("INSERT INTO entries_fts(entries_fts) VALUES('delete-all')")
+        store._connect().commit()
+        befund = store.integrity_check()
+        assert befund["ok"] is False
+        assert store.last_error and "SUCHINDEX" in store.last_error
+
+    def test_query_log_stats_nutzt_das_instanz_limit(self, store):
+        store.query_log_max_rows = 7
+        assert store.query_log_stats()["max_rows"] == 7
+
+    def test_conn_usable_haelt_verbindung_bei_fremdem_fehler(self):
+        """Ein busy-/korrupt-Fehler heisst nicht 'geschlossen' — sonst ginge die Verbindung verloren."""
+        import sqlite3
+
+        class Busy:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+        assert Store._conn_usable(Busy()) is True  # type: ignore[arg-type]

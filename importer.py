@@ -104,7 +104,34 @@ def chunk_markdown(text: str, max_chars: int = MAX_CHUNK) -> list[str]:
                 buf = candidate
         if buf:
             chunks.append(buf)
-    return [c for c in chunks if not _nur_ueberschriften(c)]
+    return [teil for chunk in chunks
+            for teil in _split_long(chunk, max_chars)
+            if not _nur_ueberschriften(teil)]
+
+
+def _split_long(text: str, max_chars: int) -> list[str]:
+    """Zerlegt einen einzelnen ueberlangen Absatz an Zeilen, sonst an Leerzeichen.
+
+    Ohne das blieb ein Absatz mit 10.000 Zeichen als EIN Chunk stehen, obwohl der
+    Docstring ``max_chars`` verspricht: das Budget-Reasoning im Provider (Snippet) und
+    die bm25-Termfrequenz gehen von ~800 Zeichen aus.
+    """
+    if len(text) <= max_chars:
+        return [text]
+    teile: list[str] = []
+    rest = text
+    while len(rest) > max_chars:
+        fenster = rest[:max_chars]
+        schnitt = fenster.rfind("\n")
+        if schnitt <= 0:
+            schnitt = fenster.rfind(" ")
+        if schnitt <= 0:  # ein einziges Wort ohne Trenner: hart schneiden
+            schnitt = max_chars
+        teile.append(rest[:schnitt].strip())
+        rest = rest[schnitt:].strip()
+    if rest:
+        teile.append(rest)
+    return [teil for teil in teile if teil]
 
 
 def _lies(path: str) -> str:
@@ -117,15 +144,30 @@ def _lies(path: str) -> str:
         return handle.read()
 
 
-def iter_sources(verbose: bool = False) -> Iterator[dict]:
+def iter_sources(verbose: bool = False, seen: set[str] | None = None) -> Iterator[dict]:
+    """Alle importierbaren Eintraege.
+
+    ``seen`` sammelt jeden gesehenen Origin, AUCH wenn die Datei unlesbar ist. import_all
+    reicht das an purge_missing_origins() weiter: eine Datei, die existiert und nur
+    gerade nicht lesbar ist, darf nicht wie eine geloeschte behandelt werden.
+    """
     for path in MEMORIES:
         if not os.path.exists(path):
             continue
+        if seen is not None:
+            seen.add(path)
         scope = os.path.basename(path).replace(".md", "").lower()
         source = "memory" if scope == "memory" else "user"
         if verbose:
             print(f"  {path} -> {scope}")
-        for i, block in enumerate(split_blocks(_lies(path)), 1):
+        try:
+            blocks = split_blocks(_lies(path))
+        except OSError as exc:
+            # Wie im Skill-Pfad: eine unlesbare Datei ueberspringen, nicht den ganzen
+            # Reindex abbrechen. Der Origin steht schon in `seen` und bleibt im Index.
+            print(f"  WARNUNG: {path}: {exc}", file=sys.stderr)
+            continue
+        for i, block in enumerate(blocks, 1):
             yield {"content": block, "source": source, "origin": path,
                    "scope": f"{scope}:{i}", "skill": ""}
 
@@ -144,9 +186,11 @@ def iter_sources(verbose: bool = False) -> Iterator[dict]:
         source = "skill" if path.endswith("SKILL.md") else "reference"
         if verbose:
             print(f"  {origin} -> {skill or '-'} (scope {scope})")
+        if seen is not None:
+            seen.add(origin)
         try:
             text = _lies(path)
-        except Exception as exc:  # pragma: no cover
+        except OSError as exc:
             print(f"  WARNUNG: {path}: {exc}", file=sys.stderr)
             continue
         for chunk in chunk_markdown(text):
@@ -162,7 +206,8 @@ def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
     die aktuellen eingefuegt, in einer Transaktion; Dateien, die es nicht mehr gibt, fallen
     raus. ``reconcile=False`` ist der alte, rein additive Pfad (nur fuer Vergleiche).
     """
-    items = list(iter_sources(verbose=verbose))
+    seen: set[str] = set()
+    items = list(iter_sources(verbose=verbose, seen=seen))
     if dry_run:
         by_source: dict[str, int] = {}
         for item in items:
@@ -177,7 +222,11 @@ def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
 
     if reconcile:
         result = store.replace_origins(by_origin)
-        stale = store.purge_missing_origins(set(by_origin))
+        # purge gegen alle GESEHENEN Origins, nicht nur gegen die mit Inhalt: eine
+        # unlesbare Datei steht nicht in by_origin, existiert aber weiter. Mit
+        # set(by_origin) wuerde purge sie als geloescht werten und ihren kompletten
+        # Index-Anteil entfernen (bis zum naechsten erfolgreichen Lauf).
+        stale = store.purge_missing_origins(seen | set(by_origin))
     else:  # pragma: no cover - nur fuer Altvergleiche
         result = {"added": store.add_many(items), "removed": 0}
         stale = 0
@@ -203,21 +252,25 @@ def main() -> int:
     args = ap.parse_args()
 
     store = Store(args.db)
-    result = import_all(store, dry_run=args.dry_run, verbose=args.verbose)
-    if args.dry_run:
-        print(f"DRY-RUN: {result['candidates']} Kandidaten, {result['unique']} eindeutig")
-        for k, v in sorted(result["by_source"].items()):
-            print(f"  {k:12s} {v}")
-    else:
-        stats = result["stats"]
-        print(f"importiert: {result['added']} neu, {result['removed']} ersetzt, "
-              f"{result['stale']} verwaist entfernt "
-              f"({result['candidates']} Kandidaten aus {result['origins']} Quellen)")
-        print(f"Bestand: {stats['entries']} Eintraege, {stats['db_bytes'] / 1024:.0f} KB, "
-              f"Stand {stats['last_indexed']}")
-        for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1]):
-            print(f"  {k:12s} {v}")
-    store.close()
+    try:
+        result = import_all(store, dry_run=args.dry_run, verbose=args.verbose)
+        if args.dry_run:
+            print(f"DRY-RUN: {result['candidates']} Kandidaten, {result['unique']} eindeutig")
+            for k, v in sorted(result["by_source"].items()):
+                print(f"  {k:12s} {v}")
+        else:
+            stats = result["stats"]
+            print(f"importiert: {result['added']} neu, {result['removed']} ersetzt, "
+                  f"{result['stale']} verwaist entfernt "
+                  f"({result['candidates']} Kandidaten aus {result['origins']} Quellen)")
+            print(f"Bestand: {stats['entries']} Eintraege, {stats['db_bytes'] / 1024:.0f} KB, "
+                  f"Stand {stats['last_indexed']}")
+            for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1]):
+                print(f"  {k:12s} {v}")
+    finally:
+        # Ohne finally blieb bei einem Fehler (disk full, database is locked) die
+        # WAL-Verbindung offen.
+        store.close()
     return 0
 
 

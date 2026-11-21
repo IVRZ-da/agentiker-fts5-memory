@@ -3,6 +3,59 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.10] — 2026-11-21
+
+Bug-Hunt-Runde: 14 Befunde abgearbeitet (1× P1, 5× P2, 5× P3, 3× INFO). Belege im
+Report `BUGHUNT-2026-11-21.md`. Jeder Fix hat einen Regressionstest, der vorher rot war.
+
+### Fixed
+- **P1 Datenverlust:** `purge_missing_origins()` löschte bei leerem `keep` den kompletten
+  importierten Bestand (~21k Zeilen). Ein Reindex ohne lesbare Quellen (falsches
+  `HERMES_HOME`, nicht gemountetes Home) war damit ein Massenlöscher. Jetzt bricht er ab
+  und warnt — dieselbe Schutzlogik wie in `replace_origins()`.
+- **P2 Datenverlust:** Eine unlesbare Quelldatei fehlte in `by_origin` und wurde von purge
+  als gelöscht gewertet; ihr Index-Anteil war weg. `iter_sources()` führt jetzt ein
+  `seen`-Set, das `import_all()` an purge gibt. Der MEMORIES-Pfad hatte gar kein
+  try/except — eine unlesbare `MEMORY.md` brach den ganzen Lauf ab.
+- **P2 Miss-Log:** `score_best`/`score_worst` waren vertauscht (MAX/MIN bei negativem
+  bm25) — der Report priorisierte die schlechtesten Queries.
+- **P2 Turn-Abbruch:** `prefetch()` warf `ValueError`, wenn `prefetchTokens`/`minScore`
+  falsch typisiert in `config.yaml` standen (Konvertierung lag außerhalb des try, und
+  `_load_settings()` reichte Config-Werte ungeprüft durch). Jetzt Typprüfung gegen den
+  Default-Typ plus Fallback in `prefetch()`.
+- **P2 Shutdown:** `Store.close()` ließ in fremden Threads geschlossene Verbindungen
+  stehen; die nächste Suche warf `ProgrammingError`. `_connect()` erkennt eine
+  geschlossene Verbindung und legt eine neue an.
+- **P2 Fehlerdiagnose:** `_run_match()` fing nur `OperationalError`. „database disk image
+  is malformed" kommt als `DatabaseError` und lief durch — `last_error` blieb leer, die
+  Warnung erschien nie. Jetzt `except sqlite3.DatabaseError`.
+- **P3 `neighbors()`:** Nachbarschaft lief über den globalen ID-Bereich. Nach einem
+  Teil-Update steht der geänderte Chunk am Ende — `fts5_memory_context` lieferte fremde
+  Nachbarn. Neue Spalte `position` (Dokumentreihenfolge) mit Migration und Abgleich für
+  Bestandszeilen.
+- **P3 `chunk_markdown()`:** Ein einzelner Absatz über `max_chars` wurde nie geteilt
+  (Chunks bis 10.248 Zeichen bei deklarierten 800). `_split_long()` schneidet an Zeilen,
+  sonst an Wörtern.
+- **P3 Miss-Log-Reihenfolge:** Geloggt wurde vor `minScore`/`includeSources`, also
+  Treffer, die nie im Block standen. Jetzt nach den Filtern.
+- **P3 Tool-Budget:** Der erste Treffer wurde immer eingefügt und sprengte `max_chars`
+  unbegrenzt (100 → 9.127 Zeichen). Jetzt wird er auf das Budget gekürzt.
+- **P3 Stiller Suchausfall:** Ein inkonsistenter FTS-Index liefert stumm null Treffer;
+  `integrity_check()` setzt den Befund jetzt in `last_error`, damit er nicht nur im
+  Cron-Log steht.
+- INFO: `_snippet(text, 0)` liefert den Volltext statt „…"; `query_log_stats()` meldet das
+  Instanz-Limit; `importer.main()` schließt den Store per `try/finally`.
+
+### Changed
+- **Verhaltensänderung:** `fts5_memory_search` hält `max_chars` jetzt hart ein — der
+  erste Treffer wird gekürzt (mit „…") statt durchgereicht. Der Test, der die alte
+  Invariante „erster Treffer darf das Budget sprengen" festhielt, prüft jetzt das
+  Gegenteil.
+- **Schema:** `entries.position` (`INTEGER NOT NULL DEFAULT 0`) plus Index
+  `entries_origin_pos_idx`. Die Migration läuft automatisch beim nächsten Öffnen; der
+  erste Reindex danach gleicht die Positionen der Bestandszeilen ab (einmalige
+  Schreiblast, danach wieder schreibfrei).
+
 ## [0.1.9] — 2026-11-21
 
 Gold-Fragen aus echtem Bedarf statt aus dem Bauch: das Gedächtnis schreibt mit, was es

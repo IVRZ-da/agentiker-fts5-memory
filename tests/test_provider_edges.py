@@ -205,3 +205,27 @@ class TestProviderRandfaelle:
         assert isinstance(p, Fts5MemoryProvider)
         assert p.name == "fts5_memory"
         p.shutdown()
+
+
+class TestHuntRegressionen:
+    """Regressionen aus dem Bug-Hunt 2026-11-21 (Belege: BUGHUNT-2026-11-21.md)."""
+
+    def test_falscher_config_typ_faellt_auf_default(self, monkeypatch):
+        """P2: Config-Werte wurden ungeprueft uebernommen (prefetchTokens: 'viel')."""
+        pkg = types.ModuleType("hermes_cli")
+        pkg.__path__ = []  # type: ignore[attr-defined]
+        cfg_mod = types.ModuleType("hermes_cli.config")
+        cfg_mod.load_config_readonly = lambda: {"memory": {"fts5Memory": {  # type: ignore[attr-defined]
+            "prefetchTokens": "400 Tokens", "minScore": "hoch", "maxHits": "vier",
+            "snippetChars": 200.0, "enabled": "false", "dbPath": 42}}}
+        monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+        monkeypatch.setitem(sys.modules, "hermes_cli.config", cfg_mod)
+        for env in ("FTS5_MEMORY_DB", "FTS5_MEMORY_TOKENS", "FTS5_MEMORY_MAX_HITS"):
+            monkeypatch.delenv(env, raising=False)
+        cfg = _load_settings()
+        assert cfg["prefetchTokens"] == DEFAULTS["prefetchTokens"]
+        assert cfg["minScore"] == DEFAULTS["minScore"]
+        assert cfg["maxHits"] == DEFAULTS["maxHits"]
+        assert cfg["snippetChars"] == 200, "ein float mit ganzem Wert ist konvertierbar"
+        assert cfg["enabled"] is False, "der String 'false' ist als False gemeint"
+        assert cfg["dbPath"] == "42"

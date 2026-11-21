@@ -273,8 +273,8 @@ class TestSearchToolBudget:
         out = provider.handle_tool_call("fts5_memory_search",
                                         {"query": "Port 3002", "limit": 10, "max_chars": 1000})
         data = json.loads(out)
-        # Invariante: das Budget wird eingehalten, ausser der erste Treffer sprengt es allein
-        assert data["chars"] <= 1000 or len(data["results"]) == 1
+        # Budget ist hart: auch der erste Treffer wird gekuerzt statt durchgereicht.
+        assert data["chars"] <= 1000
         assert len(out) < 2600
         assert all(len(r["content"]) <= 401 for r in data["results"])
 
@@ -609,3 +609,50 @@ class TestBackupPaths:
     def test_faellt_ohne_dbpath_auf_default_zurueck(self):
         prov = Fts5MemoryProvider({})
         assert prov.backup_paths() == [os.path.abspath(os.path.expanduser(DEFAULTS["dbPath"]))]
+
+
+class TestHuntRegressionen:
+    """Regressionen aus dem Bug-Hunt 2026-11-21 (Belege: BUGHUNT-2026-11-21.md)."""
+
+    def test_prefetch_bricht_bei_kaputten_settings_nicht(self, tmp_path):
+        """P2: prefetchTokens: 'viel' warf ValueError in jedem Turn."""
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "kaputt.db"),
+                         "prefetchTokens": "viel", "minScore": "hoch"})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s")
+        prov.handle_tool_call("fts5_memory_add", {"content": "Port 3002 gehoert zu Firecrawl"})
+        treffer = prov.prefetch("Port 3002")  # darf nicht werfen
+        assert "3002" in treffer, "Default-Budget muss trotz kaputter Settings greifen"
+        prov.shutdown()
+
+    def test_snippet_null_liefert_den_vollen_text(self):
+        """INFO: _snippet(text, 0) lieferte '…' statt des Inhalts."""
+        assert plugin._snippet("Ein Fakt mit Port 3002", 0) == "Ein Fakt mit Port 3002"
+
+    def test_miss_log_zaehlt_nur_was_im_block_steht(self, tmp_path):
+        """P3: minScore filterte alles weg, das Log meldete trotzdem Treffer."""
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "log.db"), "minScore": 99.0})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s")
+        prov.handle_tool_call("fts5_memory_add", {"content": "Port 3002 gehoert zu Firecrawl"})
+        assert prov.prefetch("Port 3002") == ""
+        zeilen = prov._store_instance().query_log(limit=5)
+        assert zeilen and zeilen[0]["max_hits"] == 0, \
+            "das Log darf keine unsichtbaren Treffer zaehlen"
+        prov.shutdown()
+
+    def test_erster_treffer_wird_aufs_budget_gekuerzt(self, tmp_path):
+        """P3: der erste Treffer sprengte max_chars unbegrenzt (100 -> 9127 Zeichen)."""
+        settings = dict(DEFAULTS)
+        settings["dbPath"] = os.path.join(tmp_path, "budget.db")
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s")
+        prov.handle_tool_call("fts5_memory_add", {"content": "RIESEN " + "y" * 9000})
+        daten = json.loads(prov.handle_tool_call(
+            "fts5_memory_search", {"query": "RIESEN", "max_chars": 500, "snippet": 0}))
+        assert daten["chars"] <= 500
+        assert len(daten["results"]) == 1
+        assert daten["results"][0]["content"].endswith("…")
+        prov.shutdown()

@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS entries (
   origin     TEXT    NOT NULL DEFAULT '',
   scope      TEXT    NOT NULL DEFAULT '',
   skill      TEXT    NOT NULL DEFAULT '',
+  -- Position im Quelldokument. Noetig, weil die id die Einfuege-Reihenfolge abbildet:
+  -- nach einem Teil-Update steht der geaenderte Chunk am Ende und nicht mehr an seiner
+  -- Stelle im Dokument. neighbors() sortiert darueber.
+  position   INTEGER NOT NULL DEFAULT 0,
   content    TEXT    NOT NULL,
   hash       TEXT    NOT NULL,
   -- Dedupe gilt pro Quelle, nicht global: derselbe Absatz kann in SKILL.md und in
@@ -248,6 +252,14 @@ class Store:
     # ---------------------------------------------------------------- intern
     def _connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
+        if conn is not None and not self._conn_usable(conn):
+            # close() hat diese Verbindung geschlossen, konnte aber nur das thread-local
+            # des Aufrufers leeren. Ohne diese Pruefung gaebe dieser Thread die
+            # geschlossene Verbindung zurueck und jede Suche wuerde ProgrammingError
+            # werfen — der Docstring von close() verspricht das Gegenteil.
+            logger.debug("fts5_memory: geschlossene Verbindung ersetzt (Thread-Wiederverwendung)")
+            conn = None
+            self._local.conn = None
         if conn is None:
             # check_same_thread=False, damit close() beim Shutdown auch die Verbindungen
             # der anderen Threads einsammeln kann. Benutzt wird jede Connection weiterhin
@@ -262,6 +274,24 @@ class Store:
             with self._conn_lock:
                 self._all_conns.append(conn)
         return conn
+
+    @staticmethod
+    def _conn_usable(conn: sqlite3.Connection) -> bool:
+        """True, solange die Verbindung benutzbar ist.
+
+        Python hat kein ``is_closed``-Flag; ein Ein-Zeilen-SELECT ist die billigste
+        verlaessliche Probe (Mikrosekunden) und die einzige, die auch eine von einem
+        fremden Thread geschlossene Verbindung erkennt.
+        """
+        try:
+            conn.execute("SELECT 1")
+            return True
+        except sqlite3.ProgrammingError:
+            return False
+        except sqlite3.Error:
+            # Andere Fehler (busy, korrupt) sind keine "geschlossen"-Aussage — die
+            # Verbindung bleibt, der eigentliche Fehler kommt an der Operation.
+            return True
 
     def _file_stamp(self) -> tuple[int, ...]:
         """(mtime_ns, size) von DB und WAL-Datei als Cache-Schluessel.
@@ -398,6 +428,13 @@ class Store:
         # origin-Index: der Importer fragt je Quelldatei die vorhandenen Hashes ab. Ohne
         # Index ist das ein Full Table Scan pro Datei (1.891 x 21.000 Zeilen = 15 s).
         conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_idx ON entries(origin)")
+        # position: Dokumentreihenfolge fuer neighbors(). Muss NACH _migrate_hash_scope
+        # laufen — der Rebuild legt die Tabelle ohne diese Spalte neu an, und die
+        # Spaltenliste oben ist dann veraltet.
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(entries)")]
+        if "position" not in columns:
+            conn.execute("ALTER TABLE entries ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_pos_idx ON entries(origin, position)")
         # UPDATE-Trigger auf die indexierten Spalten verengen: alte Trigger aus frueheren
         # Versionen kennen das "OF content, scope" nicht und wuerden bei jedem skill-Update
         # den kompletten FTS-Index neu schreiben.
@@ -429,14 +466,15 @@ class Store:
     # ----------------------------------------------------------------- writes
     def _rows_for(self, items: Iterable[dict[str, Any]], now: str) -> list[tuple]:
         rows = []
-        for item in items:
+        # enumerate: die Reihenfolge der Liste IST die Reihenfolge im Quelldokument.
+        for position, item in enumerate(items):
             text = (item.get("content") or "").strip()
             if not text:
                 continue
             origin = item.get("origin", "") or ""
             rows.append((now, item.get("source", "manual") or "manual", origin,
                          item.get("scope", "") or "", item.get("skill", "") or
-                         skill_from_origin(origin), text, _norm_hash(text)))
+                         skill_from_origin(origin), position, text, _norm_hash(text)))
         return rows
 
     def _insert_rows(self, conn: sqlite3.Connection, rows: list[tuple]) -> None:
@@ -444,7 +482,7 @@ class Store:
         if rows:
             conn.executemany(
                 "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
-                "content, hash) VALUES(?,?,?,?,?,?,?)", rows)
+                "position, content, hash) VALUES(?,?,?,?,?,?,?,?)", rows)
 
     def add(self, content: str, source: str = "manual", origin: str = "",
             scope: str = "", skill: str = "") -> Optional[int]:
@@ -511,18 +549,31 @@ class Store:
                 have = {row[0] for row in conn.execute(
                     "SELECT hash FROM entries WHERE origin=? AND source IN "
                     "('memory','user','skill','reference')", (origin,))}
-                want = {row[6] for row in rows}
+                # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
+                # _rows_for(); eine zusaetzliche Spalte (position) hat den festen Index
+                # 6 sonst still auf `content` verschoben.
+                want = {row[-1] for row in rows}
                 weg = have - want
                 if weg:
                     conn.executemany(
                         "DELETE FROM entries WHERE origin=? AND hash=?",
                         [(origin, h) for h in weg])
                     removed += len(weg)
-                neu = [row for row in rows if row[6] not in have]
+                neu = [row for row in rows if row[-1] not in have]
                 if neu:
                     before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
                     self._insert_rows(conn, neu)
                     added += conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - before
+                # Positionen der unveraenderten Chunks angleichen: sie werden nicht neu
+                # eingefuegt, behalten also ihre alte position (0 aus der Migration), und
+                # neighbors() bliebe fuer Bestandsdaten dauerhaft unscharf. Der
+                # position<>-Filter macht den Lauf danach wieder schreibfrei.
+                verschoben = [(row[5], origin, row[-1], row[5])
+                              for row in rows if row[-1] in have and row[5] is not None]
+                if verschoben:
+                    conn.executemany(
+                        "UPDATE entries SET position=? WHERE origin=? AND hash=? "
+                        "AND position<>?", verschoben)
         return {"added": added, "removed": removed}
 
     def purge_missing_origins(self, keep: set[str]) -> int:
@@ -532,6 +583,15 @@ class Store:
         aus dem Tool (``origin="tool"``, ``source="manual"``) bleiben unberuehrt.
         """
         conn = self._connect()
+        if not keep:
+            # Ein Lauf ohne Quellen ist kein "alles geloescht", sondern ein kaputter
+            # Import: falsches HERMES_HOME, nicht gemountetes Home, leerer Skill-Baum.
+            # Wuerde purge hier durchlaufen, waere der komplette importierte Bestand
+            # weg (~21k Zeilen) — dieselbe Schutzlogik wie in replace_origins().
+            logger.warning(
+                "fts5_memory: purge_missing_origins ohne keep-Liste uebersprungen "
+                "(Quellen nicht lesbar?)")
+            return 0
         known = [row[0] for row in conn.execute(
             "SELECT DISTINCT origin FROM entries WHERE source IN "
             "('memory','user','skill','reference')")]
@@ -585,6 +645,11 @@ class Store:
             ok, detail = True, "ok"
         except sqlite3.DatabaseError as exc:
             ok, detail = False, f"{type(exc).__name__}: {exc}"
+            # Auch fuer search() sichtbar machen: ein inkonsistenter Index liefert dort
+            # stillschweigend null Treffer (SQLite wirft bei external content nicht), der
+            # einzige Hinweis ist dieser Befund. Ohne die Zuweisung bleibt last_error None
+            # und der Ausfall ist unsichtbar, bis jemand den Cron-Log liest.
+            self.last_error = f"SUCHINDEX: {detail}"
         rebuilt = False
         if not ok and rebuild_on_failure:
             conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
@@ -644,8 +709,8 @@ class Store:
         grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
                                time.localtime(time.time() - max(1, int(days)) * 86400))
         sql = ("SELECT query, channel, COUNT(*) AS n, SUM(hits=0) AS leer, "
-               "MAX(hits) AS max_hits, MAX(best_score) AS score_best, "
-               "MIN(best_score) AS score_worst, MAX(created_at) AS zuletzt "
+               "MAX(hits) AS max_hits, MIN(best_score) AS score_best, "
+               "MAX(best_score) AS score_worst, MAX(created_at) AS zuletzt "
                "FROM query_log WHERE created_at >= ? ")
         if misses_only:
             sql += "AND hits=0 "
@@ -661,7 +726,7 @@ class Store:
         gesamt, leer, von, bis = (row[0] or 0), (row[1] or 0), row[2], row[3]
         return {"queries": gesamt, "without_hits": leer,
                 "share_without_hits": round(100.0 * leer / gesamt, 1) if gesamt else 0.0,
-                "first": von, "last": bis, "max_rows": self.QUERY_LOG_MAX_ROWS}
+                "first": von, "last": bis, "max_rows": self.query_log_max_rows}
 
     def neighbors(self, entry_id: int, span: int = 1) -> list[dict[str, Any]]:
         """Chunks direkt vor/nach ``entry_id`` in derselben Quelldatei.
@@ -677,11 +742,17 @@ class Store:
             return []
         origin = row[0]
         span = max(1, min(int(span), 5))
+        # Position INNERHALB des Dokuments, nicht im globalen ID-Raum: replace_origins()
+        # loescht bei einer Aenderung nur die betroffenen Chunks und fuegt sie mit neuen,
+        # hoeheren IDs wieder ein — `id BETWEEN` traefe danach fremde Chunks oder keinen.
         rows = conn.execute(
             "SELECT id, content, origin, source, scope, skill, created_at FROM entries "
-            "WHERE origin=? AND id BETWEEN ? AND ? AND id<>? ORDER BY id",
-            (origin, int(entry_id) - span, int(entry_id) + span, int(entry_id))).fetchall()
-        return [dict(r) for r in rows]
+            "WHERE origin=? ORDER BY position, id", (origin,)).fetchall()
+        index = next((i for i, r in enumerate(rows) if r["id"] == int(entry_id)), None)
+        if index is None:  # pragma: no cover - nur bei parallelem Loeschen zwischen den Queries
+            return []
+        umfeld = rows[max(0, index - span):index] + rows[index + 1:index + 1 + span]
+        return [dict(r) for r in umfeld]
 
     def forget(self, entry_id: int) -> bool:
         conn = self._connect()
@@ -774,7 +845,10 @@ class Store:
         params.append(limit)
         try:
             return [dict(r) for r in self._connect().execute(sql, params).fetchall()]
-        except sqlite3.OperationalError as exc:
+        except sqlite3.DatabaseError as exc:
+            # DatabaseError ist die gemeinsame Oberklasse — nur so kommt auch
+            # "database disk image is malformed" (SQLITE_CORRUPT) hier an; als
+            # OperationalError waere der Fall ungefangen durchgelaufen.
             # Ein kaputter Query (FTS-Syntax) ist erwartbar: der Aufrufer hat schon eine
             # zweite Variante in petto, leeres Ergebnis ist die richtige Antwort.
             # Alles andere (Tabelle fehlt, "database is locked", "disk image malformed")

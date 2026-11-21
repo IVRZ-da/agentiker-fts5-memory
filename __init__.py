@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.9"
+PLUGIN_VERSION = "0.1.10"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -166,8 +166,26 @@ def _load_settings() -> dict[str, Any]:
         section = (raw.get("memory") or {}).get("fts5Memory") or {}
         if isinstance(section, dict):
             for key, value in section.items():
-                if key in cfg and value is not None:
-                    cfg[key] = value
+                if key not in cfg or value is None:
+                    continue
+                ziel = type(DEFAULTS[key])
+                try:
+                    if ziel is bool:
+                        # YAML liefert echte Bools; ein handgeschriebener String ist
+                        # trotzdem als solcher gemeint.
+                        if isinstance(value, bool):
+                            cfg[key] = value
+                        elif str(value).strip().lower() in ("1", "true", "yes", "on"):
+                            cfg[key] = True
+                        elif str(value).strip().lower() in ("0", "false", "no", "off"):
+                            cfg[key] = False
+                    else:
+                        cfg[key] = ziel(value)
+                except (TypeError, ValueError):
+                    # Ungeprueft uebernommen hiess: prefetchTokens: "400 Tokens" liess
+                    # prefetch() in JEDEM Turn mit ValueError abbrechen (die Konvertierung
+                    # stand dort ausserhalb des try). Erwartet wird der Typ des Defaults.
+                    logger.warning("fts5_memory: %s=%r ignoriert (falscher Typ)", key, value)
     except Exception:  # Konfiguration ist optional
         pass
     # Umgebung ueberschreibt Config (praktisch fuer Tests)
@@ -205,6 +223,11 @@ def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
     Stelle, damit das Verhalten deterministisch bleibt.
     """
     flat = " ".join((text or "").split())
+    if limit <= 0:
+        # Vorher lief limit=0 in den Fenster-Zweig und lieferte "…" statt des Textes:
+        # snippetChars: 0 ist laut Tool-Schema "voller Chunk" und muss auch im Prefetch
+        # den Inhalt bedeuten, nicht einen Platzhalter.
+        return flat
     if len(flat) <= limit:
         return flat
     terms = [t for t in (terms or []) if t]
@@ -430,11 +453,20 @@ class Fts5MemoryProvider:
         """BM25-Suche mit hartem Budget. Leerer String = kein Kontext, keine Tokens."""
         if not self._settings.get("enabled", True):
             return ""
-        budget_tokens = int(self._settings.get("prefetchTokens", 400))
+        # Alle Settings-Konvertierungen in EINEM try: vorher standen prefetchTokens und
+        # minScore ausserhalb, ein YAML-Wert wie "400 Tokens" warf damit ValueError in
+        # jedem Turn — entgegen dem Vertrag "Hooks duerfen den Turn nie brechen".
+        try:
+            budget_tokens = int(self._settings.get("prefetchTokens", 400))
+            limit = int(self._settings.get("maxHits", 4))
+            min_score = float(self._settings.get("minScore", 0.0) or 0.0)
+            snippet = int(self._settings.get("snippetChars", 400))
+        except (TypeError, ValueError) as exc:
+            logger.warning("fts5_memory: prefetch-Settings unbrauchbar (%s) — Defaults", exc)
+            budget_tokens, limit, min_score, snippet = 400, 4, 0.0, 400
         if budget_tokens <= 0:
             return ""
         try:
-            limit = int(self._settings.get("maxHits", 4))
             # Antworttyp-Regel (0.1.6): die Frage nach einem Port oder einer systemd-Unit
             # wird mit einem groesseren Pool beantwortet und dann umsortiert, damit Chunks
             # mit Zahl bzw. `.service` im Block stehen. Kostet 0 Tokens, nur etwas SQLite-
@@ -444,14 +476,6 @@ class Fts5MemoryProvider:
             hits = store.search(query, limit=limit * 3 if kind else limit)
             if kind:
                 hits = prefer_answer_type(kind, hits)[:limit]
-            # Miss-Log: eine Zeile pro Suche. Fehler dabei duerfen den Turn nicht brechen.
-            if self._settings.get("queryLog", True):
-                try:
-                    store.log_query(query, len(hits),
-                                    hits[0]["score"] if hits else 0.0,
-                                    channel="prefetch", session_id=self._session_id)
-                except Exception as exc:  # pragma: no cover
-                    logger.debug("fts5_memory log_query: %s", exc)
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory prefetch: %s", exc)
             return ""
@@ -459,18 +483,25 @@ class Fts5MemoryProvider:
         # 0 laesst alles durch, 1.0 nur Treffer mit -bm25 >= 1. Vorher stand hier
         # "score <= minScore" — ein positiver minScore warf damit genau die besten Treffer weg
         # und behielt die schlechten.
-        min_score = float(self._settings.get("minScore", 0.0) or 0.0)
         if min_score > 0:
             hits = [h for h in hits if -h["score"] >= min_score]
-        include = (self._settings.get("includeSources") or "").strip()
+        include = str(self._settings.get("includeSources") or "").strip()
         if include:
             allowed = {s.strip() for s in include.split(",") if s.strip()}
             hits = [h for h in hits if h["source"] in allowed]
+        # Miss-Log NACH den Filtern: geloggt wird, was der Agent wirklich zu sehen bekam.
+        # Vorher stand das Log davor — minScore/includeSources-Treffer landeten als
+        # "hat funktioniert" in der Statistik, obwohl der Block leer blieb.
+        if self._settings.get("queryLog", True):
+            try:
+                store.log_query(query, len(hits),
+                                hits[0]["score"] if hits else 0.0,
+                                channel="prefetch", session_id=self._session_id)
+            except Exception as exc:  # pragma: no cover
+                logger.debug("fts5_memory log_query: %s", exc)
         if not hits:
             self._last_hits = 0
             return ""
-
-        snippet = int(self._settings.get("snippetChars", 400))
         budget_chars = budget_tokens * 4
         try:
             terms = query_terms(query)
@@ -626,6 +657,16 @@ class Fts5MemoryProvider:
                     size = len(text) + 120  # JSON-Rahmen je Treffer
                     if results and used + size > budget:
                         break
+                    if not results and size > budget:
+                        # Auch der erste Treffer muss ins Budget: ein 9-kB-Chunk bei
+                        # max_chars=100 war der einzige Weg, das Versprechen "hart
+                        # gedeckelt" zu brechen. Kuerzen statt verwerfen — ein gekuerzter
+                        # Treffer ist besser als keiner, ein Budgetbruch ist es nicht.
+                        platz = budget - 120
+                        if platz <= 0:
+                            break
+                        text = text[:platz - 1] + "…"
+                        size = len(text) + 120
                     results.append({"id": hit["id"], "score": round(hit["score"], 3),
                                     "scope": hit["scope"], "skill": hit.get("skill", ""),
                                     "source": hit["source"], "content": text})
