@@ -342,9 +342,21 @@ class TestProfileBinding:
     def test_initialize_bindet_das_profil(self, tmp_path):
         home = str(tmp_path / "profiles" / "benchmark")
         settings = dict(DEFAULTS)
+        settings["profileIsolation"] = True
         prov = Fts5MemoryProvider(settings)
         prov.initialize("s1", hermes_home=home)
         assert prov._settings["dbPath"] == os.path.join(home, "fts5_memory", "memory.db")
+        prov.shutdown()
+
+    def test_ohne_isolation_bleibt_die_gemeinsame_db(self, tmp_path):
+        # Default: importer/fts5_reindex.py kennen nur den Default-Pfad — eine isolierte DB
+        # bliebe leer, deshalb bleibt es ohne Opt-in bei der geteilten Datei.
+        settings = dict(DEFAULTS)
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s1", hermes_home=str(tmp_path / "profiles" / "benchmark"))
+        assert prov._settings["dbPath"] == plugin.DEFAULT_DB
+        prov.on_profile_created("benchmark", str(tmp_path / "profiles" / "neu"))
+        assert not (tmp_path / "profiles" / "neu" / "fts5_memory").exists()
         prov.shutdown()
 
     def test_expliziter_dbpath_gewinnt(self, tmp_path):
@@ -357,6 +369,7 @@ class TestProfileBinding:
 
     def test_profil_anlegen_und_umbenennen(self, tmp_path):
         settings = dict(DEFAULTS)
+        settings["profileIsolation"] = True
         prov = Fts5MemoryProvider(settings)
         alt_home = str(tmp_path / "profiles" / "alt")
         prov.on_profile_created("alt", alt_home)

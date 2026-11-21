@@ -3,6 +3,26 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.8] — 2026-11-21
+
+Korrektur an 0.1.7: Die Profil-Bindung war als Default gefährlich.
+
+### Fixed
+- **Profil-Isolation ist opt-in** (`profileIsolation`, Default `false`). 0.1.7 hätte jedem
+  Profil beim ersten Start eine eigene, leere `memory.db` gegeben — und `importer.py`
+  (`SKILLS_ROOT`, `MEMORIES`) sowie `fts5_reindex.py` kennen ausschließlich den
+  Default-Pfad, hätten sie also nie befüllt. Auf diesem Rechner sind sieben Profile
+  angelegt (`benchmark`, `e2e-tester`, `plan-reviewer`, `plan-worker`, `plugin-dev`,
+  `plugin-tester`, `unfiltered`); alle hätten ab der nächsten Session ihr Gedächtnis
+  verloren. Ohne Opt-in bleibt es bei der gemeinsamen Datei.
+- `on_profile_created()` legt nur bei aktivierter Isolation ein Verzeichnis an.
+
+### Note
+Echte Trennung braucht zwei weitere Schritte, die bewusst nicht in diesem Release
+stecken: `importer.iter_sources(skills_root=…, memories=…)` parametrisieren und
+`fts5_reindex.py` über alle Profil-DBs iterieren lassen. Erst dann `profileIsolation`
+einschalten.
+
 ## [0.1.7] — 2026-11-21
 
 Die ungenutzten ABC-Hooks, die echten Nutzen haben — jeweils gegen den Vertrag in

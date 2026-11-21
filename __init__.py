@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.7"
+PLUGIN_VERSION = "0.1.8"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -38,6 +38,9 @@ DEFAULTS = {
     "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
     "answerTypeBoost": True,  # Frage nach Port/Unit -> Treffer mit Zahl/.service bevorzugen
+    # Eigene Store-Datei pro Profil. Default AUS: importer.py und fts5_reindex.py kennen
+    # nur den Default-Pfad, eine isolierte DB bliebe leer bzw. wuerde nie nachgezogen.
+    "profileIsolation": False,
 }
 
 # Antworttyp-Erkennung: nur zwei enge Muster. Ein breites "Datei"-Muster kostet Recall
@@ -269,8 +272,16 @@ class Fts5MemoryProvider:
             logger.debug("fts5_memory initialize: %s", exc)
 
     def _bind_profile(self, hermes_home: Any) -> None:
-        """Store an das Profil binden. Explizit gesetzter ``dbPath`` gewinnt immer."""
+        """Store an das Profil binden — nur bei ``profileIsolation: true``.
+
+        Standard ist die gemeinsame DB: ``importer.py`` (SKILLS_ROOT/MEMORIES) und
+        ``fts5_reindex.py`` kennen ausschliesslich den Default-Pfad. Eine isolierte DB
+        wuerde deshalb nie befuellt. Wer die Trennung will, schaltet sie ein **und**
+        laesst den Reindex ueber die Profil-Pfade laufen.
+        """
         try:
+            if not self._settings.get("profileIsolation"):
+                return
             ziel = _profile_db_path(str(hermes_home or ""))
             if not ziel:
                 return
@@ -285,8 +296,10 @@ class Fts5MemoryProvider:
             logger.debug("fts5_memory _bind_profile: %s", exc)
 
     def on_profile_created(self, profile_name: str, hermes_home: str) -> None:
-        """Verzeichnis fuer die Store-Datei des neuen Profils anlegen (schnell, lokal)."""
+        """Verzeichnis fuer die Store-Datei des neuen Profils anlegen (nur mit Isolation)."""
         try:
+            if not self._settings.get("profileIsolation"):
+                return
             ziel = _profile_db_path(hermes_home)
             if ziel:
                 os.makedirs(os.path.dirname(ziel), exist_ok=True)

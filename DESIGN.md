@@ -106,9 +106,12 @@ auf 300 Zeichen gekürzt. Kein Treffer = kein Block = 0 Tokens.
   `recall_status()` nicht die Treffer der Vorgängersession meldet.
 - `on_profile_created()` / `on_profile_renamed()` — Profil-Store anlegen bzw. db + `-wal`
   + `-shm` gemeinsam mitnehmen (ein vorhandenes Ziel wird nie überschrieben).
-  `initialize()` bindet den Store an `hermes_home`: Default-Profil bleibt
-  `~/.hermes/fts5_memory/memory.db`, jedes andere Profil bekommt
-  `profiles/<name>/fts5_memory/memory.db`. Ein explizit konfigurierter `dbPath` gewinnt immer.
+  Die Trennung ist **opt-in** (`profileIsolation`, Default `false`): `initialize()` bindet den
+  Store an `hermes_home`, dann bekommt jedes Profil `profiles/<name>/fts5_memory/memory.db`,
+  das Default-Profil bleibt `~/.hermes/fts5_memory/memory.db`, ein expliziter `dbPath` gewinnt
+  immer. Ohne Opt-in bleibt es bei der gemeinsamen Datei, weil `importer.py` (feste
+  `SKILLS_ROOT`/`MEMORIES`) und `fts5_reindex.py` nur den Default-Pfad kennen — eine isolierte
+  DB bliebe leer. Für echtes Einschalten müssen beide erst profilfähig werden.
 - **Bewusst nicht implementiert: `queue_prefetch()`.** Der Hook liefert die Query des
   abgeschlossenen Turns, nicht die des nächsten — bei 5,9 ms Suchlatenz gibt es nichts zu
   verstecken, und ein Thread nur für eine Vermutung wäre Komplexität ohne Nutzen.
