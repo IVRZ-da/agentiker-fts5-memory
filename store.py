@@ -438,6 +438,17 @@ class Store:
         # UPDATE-Trigger auf die indexierten Spalten verengen: alte Trigger aus frueheren
         # Versionen kennen das "OF content, scope" nicht und wuerden bei jedem skill-Update
         # den kompletten FTS-Index neu schreiben.
+        # Selbstheilung: ein inkonsistenter FTS-Index (Index leer, Tabelle voll - nach einem
+        # abgebrochenen Rebuild) laesst JEDEN Write ueber die Trigger mit "database disk
+        # image is malformed" scheitern, auch den Reindex selbst. Der Cron repariert erst
+        # NACH dem Import (fts5_reindex.py:113) und kommt damit zu spaet. Ein COUNT(*)-
+        # Vergleich taugt nicht: bei external content beantwortet FTS5 ihn aus der
+        # Content-Tabelle, beide Zahlen sind dann immer gleich. integrity-check mit rank=1
+        # kostet 0,08 s bei 21k Zeilen — einmal pro Store-Instanz, nicht pro Turn.
+        befund = self.integrity_check(rebuild_on_failure=True)
+        if befund["rebuilt"]:
+            logger.warning("fts5_memory: FTS-Index war inkonsistent (%s) — beim Oeffnen "
+                           "neu aufgebaut", befund["detail"])
         conn.execute("DROP TRIGGER IF EXISTS entries_au")
         conn.executescript(UPDATE_TRIGGER)
         return backfilled
@@ -660,6 +671,7 @@ class Store:
                 conn.execute("INSERT INTO entries_fts(entries_fts, rank) VALUES('integrity-check', 1)")
                 conn.commit()
                 ok, detail = True, "rebuilt-ok"
+                self.last_error = None  # der Ausfall ist behoben, kein Alarm mehr noetig
             except sqlite3.DatabaseError as exc:
                 detail = f"rebuild fehlgeschlagen: {type(exc).__name__}: {exc}"
         return {"ok": ok, "detail": detail, "rebuilt": rebuilt}

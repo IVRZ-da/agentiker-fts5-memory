@@ -42,7 +42,10 @@ Report `BUGHUNT-2026-11-21.md`. Jeder Fix hat einen Regressionstest, der vorher 
   unbegrenzt (100 → 9.127 Zeichen). Jetzt wird er auf das Budget gekürzt.
 - **P3 Stiller Suchausfall:** Ein inkonsistenter FTS-Index liefert stumm null Treffer;
   `integrity_check()` setzt den Befund jetzt in `last_error`, damit er nicht nur im
-  Cron-Log steht.
+  Cron-Log steht. Zusätzlich heilt sich der Store beim Öffnen selbst (`integrity-check`
+  mit `rank=1` + Rebuild): ein Index, der nicht zur Tabelle passt, ließ vorher jeden
+  Write über die Trigger mit „database disk image is malformed" scheitern — auch den
+  Reindex, dessen Cron-Reparatur erst nach dem Import läuft.
 - INFO: `_snippet(text, 0)` liefert den Volltext statt „…"; `query_log_stats()` meldet das
   Instanz-Limit; `importer.main()` schließt den Store per `try/finally`.
 

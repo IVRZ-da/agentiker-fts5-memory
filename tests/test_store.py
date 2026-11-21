@@ -991,3 +991,22 @@ class TestHuntRegressionen:
                 raise sqlite3.OperationalError("database is locked")
 
         assert Store._conn_usable(Busy()) is True  # type: ignore[arg-type]
+
+    def test_inkonsistenter_index_wird_beim_oeffnen_repariert(self, tmp_path):
+        """P3-Haertung: ein leerer Index laesst jeden Write scheitern — der Store heilt sich."""
+        db = str(tmp_path / "heilen.db")
+        s = Store(db)
+        s.add("Fakt eins", source="manual", origin="tool")
+        s.add("Fakt zwei", source="manual", origin="tool")
+        s._connect().execute("INSERT INTO entries_fts(entries_fts) VALUES('delete-all')")
+        s._connect().commit()
+        assert s.integrity_check()["ok"] is False  # der Zustand ist real
+        s.close()
+
+        s2 = Store(db)  # Oeffnen vergleicht Bestand und Index und rebuildet
+        assert s2.integrity_check()["ok"] is True
+        assert len(s2.search("Fakt")) == 2, "der Index muss wieder gefuellt sein"
+        s2.forget_origin("tool")  # Writes gehen wieder (Trigger + Index konsistent)
+        s2.add("Fakt drei", source="manual", origin="tool")
+        assert len(s2.search("Fakt")) == 1
+        s2.close()
