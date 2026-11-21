@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any, Optional
 
 try:  # als Paket geladen (Hermes)
@@ -20,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.5"
+PLUGIN_VERSION = "0.1.6"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -36,7 +37,43 @@ DEFAULTS = {
     "snippetChars": 400,
     "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
+    "answerTypeBoost": True,  # Frage nach Port/Unit -> Treffer mit Zahl/.service bevorzugen
 }
+
+# Antworttyp-Erkennung: nur zwei enge Muster. Ein breites "Datei"-Muster kostet Recall
+# (gemessen: 2 Fragen verloren), Port und Unit kosten nichts.
+_PORT_Q = re.compile(r"\bport(s|nummer)?\b|\bauf welchem port\b", re.I)
+_UNIT_Q = re.compile(r"systemd[- ]unit|\bunit\b|\.service\b", re.I)
+_NUMBER = re.compile(r"\b\d{2,5}\b")
+_UNIT_NAME = re.compile(r"\b[a-z0-9][a-z0-9._-]*\.service\b", re.I)
+
+
+def answer_type(query: str) -> str:
+    """'port' | 'unit' | '' — was fuer eine Antwort verlangt die Frage?"""
+    q = query or ""
+    if _UNIT_Q.search(q):
+        return "unit"
+    if _PORT_Q.search(q):
+        return "port"
+    return ""
+
+
+def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Treffer mit passender Antwortform nach vorn, Rest hinten anhaengen.
+
+    Die Reihenfolge innerhalb der beiden Gruppen bleibt die bm25-Reihenfolge. Wuerde der
+    Filter alles wegnehmen (kein Treffer enthaelt die Antwortform), bleibt die Liste
+    unveraendert — der Filter darf nie einen Treffer kosten, nur umsortieren.
+    """
+    if not hits or kind not in ("port", "unit"):
+        return hits
+    passt, rest = [], []
+    for h in hits:
+        text = h.get("content") or ""
+        ok = bool(_NUMBER.search(text)) if kind == "port" else bool(_UNIT_NAME.search(text))
+        (passt if ok else rest).append(h)
+    return passt + rest if passt else hits
+
 
 
 def _load_settings() -> dict[str, Any]:
@@ -195,8 +232,15 @@ class Fts5MemoryProvider:
         if budget_tokens <= 0:
             return ""
         try:
-            hits = self._store_instance().search(
-                query, limit=int(self._settings.get("maxHits", 4)))
+            limit = int(self._settings.get("maxHits", 4))
+            # Antworttyp-Regel (0.1.6): die Frage nach einem Port oder einer systemd-Unit
+            # wird mit einem groesseren Pool beantwortet und dann umsortiert, damit Chunks
+            # mit Zahl bzw. `.service` im Block stehen. Kostet 0 Tokens, nur etwas SQLite-
+            # Arbeit — gemessen +2 Fragen ohne Verlust (88er-Gold-Set).
+            kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
+            hits = self._store_instance().search(query, limit=limit * 3 if kind else limit)
+            if kind:
+                hits = prefer_answer_type(kind, hits)[:limit]
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory prefetch: %s", exc)
             return ""

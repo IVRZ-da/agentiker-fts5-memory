@@ -278,6 +278,53 @@ class TestSearchToolBudget:
         assert all(len(r["content"]) <= 401 for r in data["results"])
 
 
+class TestAnswerTypeBoost:
+    """Antworttyp-Regel: Port-Frage -> Zahl im Chunk, Unit-Frage -> .service im Chunk."""
+
+    def test_erkennt_port_und_unit_fragen(self):
+        assert plugin.answer_type("Auf welchem Port laeuft die Honcho-API?") == "port"
+        assert plugin.answer_type("Wie heisst die systemd-Unit fuer Dovecot?") == "unit"
+        assert plugin.answer_type("Welche .service betreibt IMAP?") == "unit"
+
+    def test_datei_fragen_bekommen_keinen_filter(self):
+        # Die Datei-Regel hat im Bench 2 Fragen gekostet — bewusst nicht implementiert.
+        assert plugin.answer_type("Wo liegt die Honcho-Config?") == ""
+        assert plugin.answer_type("") == ""
+
+    def test_unit_treffer_werden_nach_vorn_sortiert(self):
+        hits = [{"id": 1, "content": "Dovecot laeuft als Dienst"}, {"id": 2, "content": "dovecot.service"}]
+        sortiert = plugin.prefer_answer_type("unit", hits)
+        assert [h["id"] for h in sortiert] == [2, 1]
+
+    def test_port_treffer_werden_nach_vorn_sortiert(self):
+        hits = [{"id": 1, "content": "irgendwas ohne Ziffern"}, {"id": 2, "content": "lauscht auf 8891"}]
+        assert [h["id"] for h in plugin.prefer_answer_type("port", hits)] == [2, 1]
+
+    def test_ohne_passenden_treffer_bleibt_die_liste_unveraendert(self):
+        hits = [{"id": 1, "content": "kein Dienst"}, {"id": 2, "content": "auch keiner"}]
+        assert [h["id"] for h in plugin.prefer_answer_type("unit", hits)] == [1, 2]
+        assert plugin.prefer_answer_type("", hits) == hits
+        assert plugin.prefer_answer_type("port", []) == []
+
+    def test_prefetch_bevorzugt_die_unit_und_laesst_sich_abschalten(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "q.db"), "prefetchTokens": 400,
+                         "maxHits": 1, "snippetChars": 200})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("test")
+        store = prov._store_instance()
+        # Der bm25-beste Chunk nennt die Unit NICHT beim Namen, der zweite schon.
+        store.add("Die systemd-Unit fuer Honcho laeuft stabil", scope="a")
+        store.add("honcho-api.service ist aktiv", scope="b")
+        boost = prov.prefetch("Wie heisst die systemd-Unit fuer Honcho?")
+        assert "honcho-api.service" in boost
+        prov._settings["answerTypeBoost"] = False
+        ohne = prov.prefetch("Wie heisst die systemd-Unit fuer Honcho?")
+        assert "honcho-api.service" not in ohne
+        assert "systemd-Unit fuer Honcho" in ohne
+        prov.shutdown()
+
+
 class TestBackupPaths:
     """backup_paths() muss ohne initialize() funktionieren — Hermes ruft es beim Backup."""
 

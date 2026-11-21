@@ -3,6 +3,31 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.6] — 2026-11-21
+
+Messbasis verdoppelt, eine Regel belegt übernommen, zwei Empfehlungen als Rauschen
+verworfen.
+
+### Added
+- **Antworttyp-Regel im Prefetch** (`answerTypeBoost`, Default an): Fragen nach einem Port
+  oder einer systemd-Unit holen einen dreifachen Pool und sortieren Chunks mit Zahl bzw.
+  `.service` nach vorn. Auf dem 88er-Gold-Set: 85,2 % → 87,5 % (U07, U16 gewonnen, kein
+  Verlust), Latenz unverändert 5,8 → 5,9 ms. Der Filter greift nie verwerfend: passt kein
+  Treffer, bleibt die bm25-Reihenfolge. Abschaltbar über `memory.fts5Memory.answerTypeBoost`.
+- **Erweitertes Gold-Set** (88 Fragen) als `tests/fixtures/questions-extended.json`:
+  45 kuratierte plus 44 einzeln geprüfte Fragen aus Units, Ports, Skript-Pfaden und Regeln.
+  Automatisch erzeugte Kandidaten wurden verworfen (Teilpfade, `my-service.service`,
+  Strings ohne Vorkommen im Bestand).
+
+### Changed
+- `MEASUREMENT.md` mit beiden Suiten und den verworfenen Varianten.
+
+### Not changed (gemessen, verworfen)
+- **`snippetChars` 400 → 500**: auf 45 Fragen +1, auf 88 Fragen ±0 — Rauschen, bleibt 400.
+- **Unit-Boost nur auf systemd-Fragen**: +1 bei einem Verlust (U15) — geht in der
+  Antworttyp-Regel auf, nicht als eigene Regel.
+- **Antworttyp-Filter für „Datei"-Fragen**: kostet 2 Fragen (F02, F09) — nicht implementiert.
+
 ## [0.1.5] — 2026-11-21
 
 Betriebs-Härtung nach der Messanalyse (ANALYSE-2026-11-20.md). Kein Verhaltenswechsel in

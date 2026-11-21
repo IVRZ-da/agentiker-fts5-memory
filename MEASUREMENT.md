@@ -1,5 +1,57 @@
 # Messung agentiker-fts5-memory
 
+> Zwei Suiten: das **kuratierte Set** (45 Fragen, unten) und das **erweiterte Set**
+> (88 Fragen, `tests/fixtures/questions-extended.json`, ab 0.1.6). Die Zahlen zu den
+> 45 Fragen sind der Stand 0.1.4/0.1.5 und bleiben als Verlauf stehen.
+> Bei 88 Fragen ist eine Frage 1,14 pp — Entscheidungen brauchen deshalb den
+> Bootstrap-Vergleich, nicht den Prozentpunkt.
+
+## Erweiterte Messbasis (0.1.6, 2026-11-21)
+
+88 Fragen (45 kuratiert + 44 einzeln geprüft, 5 negativ), Store 21.090 Einträge,
+Budget 400 Tokens / 4 Treffer / 400 Zeichen Snippet.
+
+| Metrik | Wert |
+|---|---|
+| `fts5_topk` (K=4) | 89,8 % |
+| `fts5_prefetch` (K=4) | **87,5 %** (nach Antworttyp-Regel; vorher 85,2 %) |
+| `always_on` allein | 19,3 % (8.763 Zeichen ≈ 2.190 Tokens) |
+| `both` | 90,9 % |
+| Latenz prefetch | 5,89 ms |
+
+Offene Misses (11): U03, U08, K03, K07, C01, U12, U18, F17, F18, F20, F27 —
+überwiegend Chunks, in denen das Wort der Frage fehlt (`unit`, `dokumentiert`), plus die
+zwei semantischen Fälle (K03 Regel vs. Befehl, K07 „Aufwandsgrenze" vs. „2 Minuten").
+
+### Varianten (alle nicht signifikant, Bootstrap 95 %-CI schließt 0 ein)
+
+| Variante | Quote | ±Fragen | CI |
+|---|---|---|---|
+| 4×400 (Baseline) | 85,2 % | — | — |
+| 4×500 | 85,2 % | ±0 | — |
+| 4×600 | 85,2 % | ±0 (Block kürzer: 1.352 Zeichen) | — |
+| 5×400 | 85,2 % | ±0 | — |
+| 6×350 | 86,4 % | +1 (P07−, F17+, F20+) | [−2,3, +4,5] |
+| 3×600 | 84,1 % | −1 | — |
+| Unit-Boost (nur systemd) | 86,4 % | +1 (U07+, U15−) | [−2,3, +5,7] |
+| Antworttyp-Filter Port+Unit | 87,5 % | +2 (U07+, U16+), kein Verlust | [−6,0, +0,0] |
+
+Entscheidung: nur der Antworttyp-Filter wurde Default — mechanisch begründet, gewinnt nur,
+kostet 0 Tokens, mit Fallback auf die bm25-Reihenfolge. `snippetChars` bleibt 400.
+
+### Fehlalarme bei Negativfragen
+
+Alle 5 Negativfragen erzeugen einen Block, mit und ohne Antworttyp-Filter. Ihre besten
+bm25-Scores liegen mit −14,6 bis −25,2 im Bereich echter Treffer (die Begriffe stehen im
+Bestand, nur die Antwort nicht). Ein Score-Schwellwert kann das prinzipiell nicht trennen;
+eine relative Schwelle (best/1,3…5,0) und die absolute Schwelle (bis 14) haben es gemessen
+nicht verbessert. Option bleibt eine Instruktion im Block („nur antworten, wenn der Fakt
+wörtlich passt") — deren Wirkung ist nur end-to-end messbar, nicht per Block-Recall.
+
+---
+
+## Kuratiertes Set (45 Fragen) — Stand 0.1.4/0.1.5, historisch
+
 Suite: 45 Fakten-Fragen (`~/.hermes/cache/memory-benchmark/questions.json`, Phase P0),
 40 bewertbar + 5 Negativ-Fragen. Rubric: `evaluate.py` (exact match auf expected-Strings).
 

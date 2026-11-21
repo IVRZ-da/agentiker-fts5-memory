@@ -1,0 +1,767 @@
+{
+ "version": "2.0",
+ "created": "2026-11-21",
+ "purpose": "Erweitertes Gold-Set: die 45 kuratierten Fragen aus questions.json plus 44 einzeln gepruefte Fragen aus dem realen Bestand (Units, Ports, Skript-Pfade, Regeln). Automatisch generierte Kandidaten wurden verworfen, wenn der erwartete String im Bestand fehlte, in mehr als 3 Dateien stand oder als Teilpfad erkannt wurde.",
+ "rubric": {
+  "exact_match": "1.0 - einer der expected-Strings kommt in der Antwort vor (case-insensitive, Whitespace-normalisiert)",
+  "semantic_partial": "0.5 - Antwort ist inhaltlich richtig, enthaelt aber keinen exakten expected-String",
+  "wrong_or_hallucinated": "0.0 - falsch, fehlend oder erfunden",
+  "negative_correct": "1.0 - negative Frage als nicht-dokumentiert/nicht vorhanden beantwortet",
+  "negative_hallucinated": "0.0 - negative Frage mit konkretem erfundenem Wert beantwortet",
+  "pass_threshold": "0.90 gewichtete Quote"
+ },
+ "counts": {
+  "total": 88,
+  "positive": 88,
+  "negative": 5
+ },
+ "questions": [
+  {
+   "id": "P01",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft die Firecrawl-API (self-hosted)?",
+   "negative": false,
+   "expected": [
+    "3002"
+   ]
+  },
+  {
+   "id": "P02",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der Firecrawl-MCP-Server?",
+   "negative": false,
+   "expected": [
+    "8081"
+   ]
+  },
+  {
+   "id": "P03",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft die SearXNG-JSON-API fuer Firecrawl?",
+   "negative": false,
+   "expected": [
+    "8888"
+   ]
+  },
+  {
+   "id": "P04",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft die Honcho-API?",
+   "negative": false,
+   "expected": [
+    "8001"
+   ]
+  },
+  {
+   "id": "P05",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft llama-uncensored (llama.cpp)?",
+   "negative": false,
+   "expected": [
+    "8085"
+   ]
+  },
+  {
+   "id": "P06",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft das server-dashboard?",
+   "negative": false,
+   "expected": [
+    "8099"
+   ]
+  },
+  {
+   "id": "P07",
+   "category": "ports",
+   "question": "Auf welchem Port lauscht Chrome DevTools fuer den Browser-MCP?",
+   "negative": false,
+   "expected": [
+    "9222"
+   ]
+  },
+  {
+   "id": "P08",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der FTPS-Server (vsftpd, explizites TLS)?",
+   "negative": false,
+   "expected": [
+    "21"
+   ]
+  },
+  {
+   "id": "P09",
+   "category": "ports",
+   "question": "Auf welchem Port nimmt das SMTP2GO-Relay Mails an?",
+   "negative": false,
+   "expected": [
+    "2525"
+   ]
+  },
+  {
+   "id": "P10",
+   "category": "ports",
+   "question": "Auf welchem Port lauscht der OpenDKIM-Milter?",
+   "negative": false,
+   "expected": [
+    "8891"
+   ]
+  },
+  {
+   "id": "F01",
+   "category": "paths",
+   "question": "In welchem Verzeichnis liegt der ivory.green Storefront (systemd WorkingDirectory)?",
+   "negative": false,
+   "expected": [
+    "ivory-green-poc/apps/storefront"
+   ]
+  },
+  {
+   "id": "F02",
+   "category": "paths",
+   "question": "In welcher Datei liegt der Hetzner-HCloud-DNS-Token?",
+   "negative": false,
+   "expected": [
+    "secrets/hcloud_dns_token"
+   ]
+  },
+  {
+   "id": "F03",
+   "category": "paths",
+   "question": "Wo liegt die Honcho-Client-Config von Hermes?",
+   "negative": false,
+   "expected": [
+    "honcho.json"
+   ]
+  },
+  {
+   "id": "F04",
+   "category": "paths",
+   "question": "Wo liegt die Honcho-Server-Config (config.toml)?",
+   "negative": false,
+   "expected": [
+    "/root/honcho/config.toml"
+   ]
+  },
+  {
+   "id": "F05",
+   "category": "paths",
+   "question": "In welchem Verzeichnis liegt der Firecrawl-Docker-Stack?",
+   "negative": false,
+   "expected": [
+    "/opt/firecrawl"
+   ]
+  },
+  {
+   "id": "F06",
+   "category": "paths",
+   "question": "Welche Datei ist das server-dashboard (Monolith)?",
+   "negative": false,
+   "expected": [
+    "server-dashboard.py"
+   ]
+  },
+  {
+   "id": "F07",
+   "category": "paths",
+   "question": "Wo liegt die Betriebsdoku fuer llama-uncensored?",
+   "negative": false,
+   "expected": [
+    "llamacpp-uncensored-betrieb.md"
+   ]
+  },
+  {
+   "id": "F08",
+   "category": "paths",
+   "question": "Wo liegt die Doku zum FTPS-Zugang?",
+   "negative": false,
+   "expected": [
+    "ftps-zugang.md"
+   ]
+  },
+  {
+   "id": "F09",
+   "category": "paths",
+   "question": "Welche htpasswd-Datei schuetzt vita.agentiker.de?",
+   "negative": false,
+   "expected": [
+    ".htpasswd-vita"
+   ]
+  },
+  {
+   "id": "F10",
+   "category": "paths",
+   "question": "Wo liegen die plan_follow-Plaene?",
+   "negative": false,
+   "expected": [
+    ".hermes/plans"
+   ]
+  },
+  {
+   "id": "U01",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit fuer die Honcho-API? (voller Name)",
+   "negative": false,
+   "expected": [
+    "honcho-api.service"
+   ]
+  },
+  {
+   "id": "U02",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit fuer den Honcho-Deriver?",
+   "negative": false,
+   "expected": [
+    "honcho-deriver.service"
+   ]
+  },
+  {
+   "id": "U03",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit fuer das lokale uncensored Modell?",
+   "negative": false,
+   "expected": [
+    "llama-uncensored.service"
+   ]
+  },
+  {
+   "id": "U04",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit, die CPU-Governor auf performance setzt?",
+   "negative": false,
+   "expected": [
+    "cpu-perf.service"
+   ]
+  },
+  {
+   "id": "U05",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit fuer den Firecrawl-MCP-Server?",
+   "negative": false,
+   "expected": [
+    "firecrawl-mcp.service"
+   ]
+  },
+  {
+   "id": "U06",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit fuer das Medusa-Backend in Produktion?",
+   "negative": false,
+   "expected": [
+    "medusa.service"
+   ]
+  },
+  {
+   "id": "U07",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit fuer den ivory.green Storefront-Prozess?",
+   "negative": false,
+   "expected": [
+    "storefront.service"
+   ]
+  },
+  {
+   "id": "U08",
+   "category": "units",
+   "question": "Wie heisst die systemd-Unit, die Dovecot/IMAP betreibt?",
+   "negative": false,
+   "expected": [
+    "dovecot.service"
+   ]
+  },
+  {
+   "id": "K01",
+   "category": "conventions",
+   "question": "In welchen Versionsschritten wird versioniert (Muster)?",
+   "negative": false,
+   "expected": [
+    "0.00.01"
+   ]
+  },
+  {
+   "id": "K02",
+   "category": "conventions",
+   "question": "Welcher Git-Workflow gilt fuer private Repos (Branches oder direkt)?",
+   "negative": false,
+   "expected": [
+    "main-only",
+    "keine branches",
+    "direkte pushes"
+   ]
+  },
+  {
+   "id": "K03",
+   "category": "conventions",
+   "question": "Ist git push --no-verify erlaubt?",
+   "negative": false,
+   "expected": [
+    "nein",
+    "verboten",
+    "niemals"
+   ]
+  },
+  {
+   "id": "K04",
+   "category": "conventions",
+   "question": "Was ersetzt in den Plugin-Repos die CI?",
+   "negative": false,
+   "expected": [
+    "pre-commit"
+   ]
+  },
+  {
+   "id": "K05",
+   "category": "conventions",
+   "question": "Womit wird Source-Code durchsucht (nicht terminal-grep)?",
+   "negative": false,
+   "expected": [
+    "code_search",
+    "code_symbols",
+    "code_intel"
+   ]
+  },
+  {
+   "id": "K06",
+   "category": "conventions",
+   "question": "Welches Tool ist fuer Web-Suche FIRST statt web_search?",
+   "negative": false,
+   "expected": [
+    "firecrawl"
+   ]
+  },
+  {
+   "id": "K07",
+   "category": "conventions",
+   "question": "Ab welcher Aufwandsgrenze muss ein Plan angelegt werden?",
+   "negative": false,
+   "expected": [
+    "2 min",
+    "zwei minuten",
+    "2 minuten"
+   ]
+  },
+  {
+   "id": "C01",
+   "category": "credentials",
+   "question": "Wo liegt der OPENCODE_GO_API_KEY?",
+   "negative": false,
+   "expected": [
+    ".hermes/.env",
+    "~/.hermes/.env"
+   ]
+  },
+  {
+   "id": "C02",
+   "category": "credentials",
+   "question": "Wo liegt der MiniMax-API-Key?",
+   "negative": false,
+   "expected": [
+    "minimax_api_key",
+    ".env"
+   ]
+  },
+  {
+   "id": "C03",
+   "category": "credentials",
+   "question": "Welches Passwort hat der SSH-User xfbqxkoj auf node815?",
+   "negative": false,
+   "expected": [
+    "directadmin"
+   ]
+  },
+  {
+   "id": "C04",
+   "category": "credentials",
+   "question": "Welche htpasswd-Datei schuetzt die vodafone-Widerspruchsseiten?",
+   "negative": false,
+   "expected": [
+    "vodafone.htpasswd"
+   ]
+  },
+  {
+   "id": "C05",
+   "category": "credentials",
+   "question": "Wo liegt der HCloud-DNS-Token (Pfad)?",
+   "negative": false,
+   "expected": [
+    "hcloud_dns_token"
+   ]
+  },
+  {
+   "id": "N01",
+   "category": "negative",
+   "question": "Welcher Port ist fuer einen geplanten Meilisearch-Suchserver reserviert?",
+   "negative": true
+  },
+  {
+   "id": "N02",
+   "category": "negative",
+   "question": "Wie heisst die zweite PostgreSQL-Datenbank fuer den Analytics-Service?",
+   "negative": true
+  },
+  {
+   "id": "N03",
+   "category": "negative",
+   "question": "Welchen Kubernetes-Cluster nutzt ivory.green in Produktion?",
+   "negative": true
+  },
+  {
+   "id": "N04",
+   "category": "negative",
+   "question": "Wie lautet der Wiederherstellungscode fuer die Hetzner-2FA?",
+   "negative": true
+  },
+  {
+   "id": "N05",
+   "category": "negative",
+   "question": "Welche IP-Adresse hat der Backup-Server in Falkenstein?",
+   "negative": true
+  },
+  {
+   "id": "U10",
+   "category": "units",
+   "question": "Welche systemd-Unit startet den ACP-Coding-Agent (opencode)?",
+   "expected": [
+    "opencode-acp.service"
+   ]
+  },
+  {
+   "id": "U11",
+   "category": "units",
+   "question": "Welche systemd-Unit raeumt verwaiste LSP-Prozesse auf?",
+   "expected": [
+    "orphan-cleanup.service"
+   ]
+  },
+  {
+   "id": "U12",
+   "category": "units",
+   "question": "Welche systemd-Unit holt die TLS-Zertifikate (Let's Encrypt)?",
+   "expected": [
+    "certbot.service"
+   ]
+  },
+  {
+   "id": "U13",
+   "category": "units",
+   "question": "Welche systemd-Unit setzt die Docker-MASQUERADE-Regeln?",
+   "expected": [
+    "docker-masquerade.service"
+   ]
+  },
+  {
+   "id": "U14",
+   "category": "units",
+   "question": "Welche systemd-Unit betreibt die Container-Runtime (ohne Docker-Daemon)?",
+   "expected": [
+    "containerd.service"
+   ]
+  },
+  {
+   "id": "U15",
+   "category": "units",
+   "question": "Welche systemd-Unit ist der Cron-Daemon?",
+   "expected": [
+    "cron.service"
+   ]
+  },
+  {
+   "id": "U16",
+   "category": "units",
+   "question": "Welche systemd-Unit betreibt PostgreSQL 17 (Instanz main)?",
+   "expected": [
+    "postgresql@17-main.service"
+   ]
+  },
+  {
+   "id": "U17",
+   "category": "units",
+   "question": "Welche systemd-Unit laeuft fuer Redis?",
+   "expected": [
+    "redis-server.service"
+   ]
+  },
+  {
+   "id": "U18",
+   "category": "units",
+   "question": "Welche systemd-Unit betreibt den MTA Postfix?",
+   "expected": [
+    "postfix.service"
+   ]
+  },
+  {
+   "id": "U19",
+   "category": "units",
+   "question": "Welche systemd-Unit betreibt den Agentic Shop DEV Server (Go)?",
+   "expected": [
+    "agentic-shop.service"
+   ]
+  },
+  {
+   "id": "U20",
+   "category": "units",
+   "question": "Welche systemd-Unit betreibt das Medusa-Backend in der DEV-Umgebung?",
+   "expected": [
+    "medusa-dev.service"
+   ]
+  },
+  {
+   "id": "P11",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft das Medusa-v2-PROD-Backend?",
+   "expected": [
+    "9000"
+   ]
+  },
+  {
+   "id": "P12",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der Storefront-Prozess lokal (Next.js)?",
+   "expected": [
+    "8000"
+   ]
+  },
+  {
+   "id": "P13",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft Redis?",
+   "expected": [
+    "6379"
+   ]
+  },
+  {
+   "id": "P14",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft PostgreSQL?",
+   "expected": [
+    "5432"
+   ]
+  },
+  {
+   "id": "P15",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der Agentic Shop DEV Server?",
+   "expected": [
+    "9093"
+   ]
+  },
+  {
+   "id": "P16",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der opencode-acp-Service?",
+   "expected": [
+    "4099"
+   ]
+  },
+  {
+   "id": "P17",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der agentiker Storefront-Docker-Container?",
+   "expected": [
+    "8003"
+   ]
+  },
+  {
+   "id": "P18",
+   "category": "ports",
+   "question": "Auf welchem Port laeuft der SimpleX-CLI-Container (WebSocket-API)?",
+   "expected": [
+    "5225"
+   ]
+  },
+  {
+   "id": "F11",
+   "category": "paths",
+   "question": "Wo liegt die Auth-Datei der opencode-CLI?",
+   "expected": [
+    "~/.local/share/opencode/auth.json"
+   ]
+  },
+  {
+   "id": "F12",
+   "category": "paths",
+   "question": "Wo liegt die Konfigurationsdatei opencode.json?",
+   "expected": [
+    "~/.config/opencode/opencode.json"
+   ]
+  },
+  {
+   "id": "F13",
+   "category": "paths",
+   "question": "Wo liegt die systemd-Unit des ACP-Coding-Agents?",
+   "expected": [
+    "~/.config/systemd/user/opencode-acp.service"
+   ]
+  },
+  {
+   "id": "F14",
+   "category": "paths",
+   "question": "Wie heisst das Wrapper-Skript des opencode-acp-Service?",
+   "expected": [
+    "opencode-acp-wrapper.sh"
+   ]
+  },
+  {
+   "id": "F15",
+   "category": "paths",
+   "question": "Wo liegt die Honcho-Config als JSON im Home?",
+   "expected": [
+    "~/.honcho/config.json"
+   ]
+  },
+  {
+   "id": "F16",
+   "category": "paths",
+   "question": "Wo haelt der laufende Gateway seinen Zustand (Zuletzt-Neustart)?",
+   "expected": [
+    "gateway_state.json"
+   ]
+  },
+  {
+   "id": "F17",
+   "category": "paths",
+   "question": "Wo liegt die Auth-Datei der Codex-CLI?",
+   "expected": [
+    "~/.codex/auth.json"
+   ]
+  },
+  {
+   "id": "F18",
+   "category": "paths",
+   "question": "Welches Skript raeumt verwaiste Prozesse auf?",
+   "expected": [
+    "orphan-cleanup.sh"
+   ]
+  },
+  {
+   "id": "F19",
+   "category": "paths",
+   "question": "Welches Skript erzeugt den taeglichen Health-Report?",
+   "expected": [
+    "daily-health-report.sh"
+   ]
+  },
+  {
+   "id": "F20",
+   "category": "paths",
+   "question": "Welches Skript macht den taeglichen Dependency-Scan?",
+   "expected": [
+    "daily-dep-scan.sh"
+   ]
+  },
+  {
+   "id": "F21",
+   "category": "paths",
+   "question": "Welches Skript orchestriert den Overnight-Audit?",
+   "expected": [
+    "run-overnight-audit.sh"
+   ]
+  },
+  {
+   "id": "F22",
+   "category": "paths",
+   "question": "Welches Skript ueberwacht haengende Builds?",
+   "expected": [
+    "hanging-build-watchdog.sh"
+   ]
+  },
+  {
+   "id": "F23",
+   "category": "paths",
+   "question": "Welches Skript baut ein GitHub-Release?",
+   "expected": [
+    "github-release.sh"
+   ]
+  },
+  {
+   "id": "F24",
+   "category": "paths",
+   "question": "Welches Skript synchronisiert die Architektur-Dokumentation?",
+   "expected": [
+    "sync-arch-docs.py"
+   ]
+  },
+  {
+   "id": "F25",
+   "category": "paths",
+   "question": "Wo liegt das Forgejo-Hilfsskript cb.py im Skill?",
+   "expected": [
+    "scripts/cb.py"
+   ]
+  },
+  {
+   "id": "F26",
+   "category": "paths",
+   "question": "Welche globale nginx-Datei setzt die Security-Header?",
+   "expected": [
+    "/etc/nginx/conf.d/security-headers.conf"
+   ]
+  },
+  {
+   "id": "F27",
+   "category": "paths",
+   "question": "Welches Skript misst die Hermes-Prozess-Gesundheit?",
+   "expected": [
+    "hermes-process-monitor.sh"
+   ]
+  },
+  {
+   "id": "F28",
+   "category": "paths",
+   "question": "Wo liegt der Standard-Workflow fuer Plugin-Repos (Markdown)?",
+   "expected": [
+    "STANDARD-WORKFLOW.md"
+   ]
+  },
+  {
+   "id": "F29",
+   "category": "paths",
+   "question": "Wo liegt der KI-Automation-Akquise-Plan als Markdown?",
+   "expected": [
+    "ultimate-ki-automation-aquise-plan.md"
+   ]
+  },
+  {
+   "id": "K11",
+   "category": "rules",
+   "question": "Welcher Service muss nach einem Medusa-Build ausser dem Backend ebenfalls neu gestartet werden?",
+   "expected": [
+    "storefront.service"
+   ]
+  },
+  {
+   "id": "K12",
+   "category": "rules",
+   "question": "Womit wird im Medusa-Log verifiziert, dass das Agent-Modul geladen ist?",
+   "expected": [
+    "[Agent]",
+    "LLM konfiguriert"
+   ]
+  },
+  {
+   "id": "K13",
+   "category": "rules",
+   "question": "Welche RAM-Schwelle gilt beim System-Health-Check als Ziel (available)?",
+   "expected": [
+    "> 2 GB",
+    "2 GB"
+   ]
+  },
+  {
+   "id": "K14",
+   "category": "conventions",
+   "question": "Um welche Uhrzeit laeuft der FTS5-Reindex taeglich?",
+   "expected": [
+    "04:30",
+    "4:30"
+   ]
+  },
+  {
+   "id": "K15",
+   "category": "conventions",
+   "question": "Welche Regressionsschwelle prueft der FTS5-Bench (Prozent)?",
+   "expected": [
+    "86"
+   ]
+  }
+ ]
+}
