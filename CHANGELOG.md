@@ -3,6 +3,30 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.5] — 2026-11-21
+
+Betriebs-Härtung nach der Messanalyse (ANALYSE-2026-11-20.md). Kein Verhaltenswechsel in
+der Suche — nur Latenz, Sichtbarkeit und Wartbarkeit.
+
+### Changed
+- **Suche 25 % schneller:** `ORDER BY rank` statt `ORDER BY score` in `Store._run_match`.
+  FTS5 nutzt damit den vorsortierten Rang-Pfad; Reihenfolge und Scores sind bit-identisch
+  (6,05 → 4,51 ms je Query über die 40 Bench-Fragen gemessen).
+
+### Added
+- **`Store.integrity_check(rebuild_on_failure=False)`** — prüft den Rückindex gegen
+  `entries` (0,08 s). `rank=1` ist dabei Pflicht: ohne das Flag prüft FTS5 nur die interne
+  Struktur und übersieht fehlende Indexeinträge.
+- **`backup_paths()`** im Provider — die DB liegt außerhalb von HERMES_HOME und wurde
+  bisher von `hermes backup` übersehen. Funktioniert ohne `initialize()`.
+- **Reindex-Cron** ruft `integrity_check(rebuild_on_failure=True)` auf, warnt bei
+  auffällig vielen Entfernungen (> 50) und rotiert DB-Backups (2 Generationen, nur bei
+  gesundem Index und ≥ 1.000 Einträgen).
+
+### Fixed
+- Zwei identische Reindex-Cronjobs (04:00 und 04:30) — der zweite Lauf war immer `+0 -0`.
+  Nur der 04:30-Job bleibt.
+
 ## [0.1.4] — 2026-11-19
 
 Bug-Hunt-Runde: zwei Datenverlust-Pfade, ein falsch zugewiesener Skill-Name und ein

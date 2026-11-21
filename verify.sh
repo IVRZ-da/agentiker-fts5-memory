@@ -38,6 +38,10 @@ print(f"   Letzter Index: {stats['last_indexed'] or 'nie'}")
 seiten = conn.execute("PRAGMA page_count").fetchone()[0]
 frei = conn.execute("PRAGMA freelist_count").fetchone()[0]
 print(f"   Seiten       : {seiten} (frei {frei}, {frei / max(seiten, 1) * 100:.1f} %)")
+# integrity-check ist ein Kontrollkommando der FTS-Tabelle: es prueft nur und aendert
+# keine Daten. rank=1 ist Pflicht, sonst wird ein fehlender Indexeintrag nicht bemerkt.
+gesundheit = store.integrity_check()
+print(f"   Integritaet  : {'ok' if gesundheit['ok'] else 'KAPUTT — ' + gesundheit['detail']}")
 store.close()
 PY
 else

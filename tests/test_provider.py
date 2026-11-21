@@ -276,3 +276,20 @@ class TestSearchToolBudget:
         assert data["chars"] <= 1000 or len(data["results"]) == 1
         assert len(out) < 2600
         assert all(len(r["content"]) <= 401 for r in data["results"])
+
+
+class TestBackupPaths:
+    """backup_paths() muss ohne initialize() funktionieren — Hermes ruft es beim Backup."""
+
+    def test_zeigt_auf_die_konfigurierte_db(self, provider, tmp_path):
+        assert provider.backup_paths() == [os.path.abspath(os.path.join(tmp_path, "p.db"))]
+
+    def test_funktioniert_ohne_initialize_und_ohne_datei(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings["dbPath"] = os.path.join(tmp_path, "gibtsnochnicht.db")
+        prov = Fts5MemoryProvider(settings)
+        assert prov.backup_paths() == [os.path.abspath(os.path.join(tmp_path, "gibtsnochnicht.db"))]
+
+    def test_faellt_ohne_dbpath_auf_default_zurueck(self):
+        prov = Fts5MemoryProvider({})
+        assert prov.backup_paths() == [os.path.abspath(os.path.expanduser(DEFAULTS["dbPath"]))]

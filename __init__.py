@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.4"
+PLUGIN_VERSION = "0.1.5"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -163,6 +163,16 @@ class Fts5MemoryProvider:
         if self._store is not None:
             self._store.close()
             self._store = None
+
+    def backup_paths(self) -> list[str]:
+        """DB ausserhalb von HERMES_HOME, damit `hermes backup` sie mitschreibt.
+
+        Bewusst ohne initialize(): Pfad kommt aus den Settings (dbPath), die Datei muss
+        nicht existieren. Ohne diesen Hook lag der komplette FTS5-Bestand ausserhalb
+        jedes Backups.
+        """
+        path = str(self._settings.get("dbPath") or DEFAULT_DB)
+        return [os.path.abspath(os.path.expanduser(path))]
 
     # ------------------------------------------------------------- Prompt-Teil
     def system_prompt_block(self) -> str:

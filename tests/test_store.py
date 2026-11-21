@@ -605,6 +605,28 @@ class TestReconciliation:
         assert result["vacuumed"] is True
         assert result["freelist_pages"] >= 0
 
+    def test_integrity_check_meldet_ok(self, store):
+        store.add("Port 3002 gehoert zu Firecrawl")
+        result = store.integrity_check()
+        assert result["ok"] is True
+        assert result["detail"] == "ok"
+        assert result["rebuilt"] is False
+
+    def test_integrity_check_erkennt_fehlenden_indexeintrag_und_rebuildet(self, store):
+        store.add("Port 3002 gehoert zu Firecrawl")
+        rid = store._connect().execute("SELECT id FROM entries").fetchone()[0]
+        # Indexeintrag direkt entfernen: der Trigger haengt an `entries`, nicht an der
+        # FTS-Tabelle. Genau der Zustand, den ein abgebrochener Schreibvorgang hinterlaesst.
+        with store._connect() as conn:
+            conn.execute("DELETE FROM entries_fts WHERE rowid=?", (rid,))
+        kaputt = store.integrity_check()
+        assert kaputt["ok"] is False
+        assert kaputt["rebuilt"] is False
+        geheilt = store.integrity_check(rebuild_on_failure=True)
+        assert geheilt["rebuilt"] is True
+        assert geheilt["ok"] is True          # nach dem Rebuild ist der Index wieder gesund
+        assert store.search("3002")
+
 
 class TestHashScope:
     """Dedupe pro (hash, origin): derselbe Text in zwei Dateien darf nicht kollidieren."""
