@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.6"
+PLUGIN_VERSION = "0.1.7"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -74,6 +74,80 @@ def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, 
         (passt if ok else rest).append(h)
     return passt + rest if passt else hits
 
+
+
+def _profile_db_path(hermes_home: str) -> str:
+    """Store-Datei fuer ein Hermes-Profil: <hermes_home>/fts5_memory/memory.db.
+
+    Das Default-Profil (``~/.hermes``) behaelt den historischen Pfad. Ohne diese Bindung
+    teilen sich alle Profile (``profiles/<name>``) denselben Index und sehen die Skills
+    des jeweils anderen.
+    """
+    base = str(hermes_home or "").strip()
+    if not base:
+        return ""
+    base = os.path.abspath(os.path.expanduser(base))
+    if not base:
+        return ""
+    default_home = os.path.dirname(os.path.dirname(os.path.abspath(os.path.expanduser(DEFAULT_DB))))
+    if base == default_home:
+        return DEFAULT_DB
+    return os.path.join(base, "fts5_memory", "memory.db")
+
+
+DELEGATION_ORIGIN = "delegation"
+SESSION_ORIGIN = "session"
+MAX_DELEGATION_CHARS = 4000   # mehr landet nicht im Index, sonst kippt ein Turn den Store
+MAX_IDENTIFIERS = 12
+
+_IDENTIFIER_PATTERNS = (
+    re.compile(r"\b[a-z0-9][a-z0-9._-]*\.service\b", re.I),
+    re.compile(r"(?:~|/)[\w./@-]{6,}\.(?:md|py|sh|json|toml|conf|yaml|env|htpasswd)"),
+    re.compile(r"Port\s*[:=]?\s*(\d{2,5})\b", re.I),
+)
+
+
+def _extract_identifiers(text: str, limit: int = MAX_IDENTIFIERS) -> list[str]:
+    """Bezeichner aus Freitext: Units, Dateipfade, Ports — die Sorte Fakt, die man nachschlaegt."""
+    gefunden: list[str] = []
+    for muster in _IDENTIFIER_PATTERNS:
+        for m in muster.finditer(text or ""):
+            wert = m.group(1) if m.re.groups else m.group(0)
+            if wert and wert not in gefunden:
+                gefunden.append(wert)
+    return gefunden[:limit]
+
+
+def _chunk_text(text: str, size: int = 1200) -> list[str]:
+    """An Zeilengrenzen in Bloecke von hoechstens ``size`` Zeichen schneiden."""
+    bloecke, aktuell = [], ""
+    for zeile in (text or "").splitlines(keepends=True):
+        if aktuell and len(aktuell) + len(zeile) > size:
+            bloecke.append(aktuell.strip())
+            aktuell = ""
+        aktuell += zeile
+        while len(aktuell) > size:          # eine einzelne Riesenzeile
+            bloecke.append(aktuell[:size].strip())
+            aktuell = aktuell[size:]
+    if aktuell.strip():
+        bloecke.append(aktuell.strip())
+    return [b for b in bloecke if b]
+
+
+def _messages_text(messages: Any) -> str:
+    """Text aus einem OpenAI-Transcript ziehen (content ist str oder Liste von Parts)."""
+    teile: list[str] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        inhalt = msg.get("content")
+        if isinstance(inhalt, str):
+            teile.append(inhalt)
+        elif isinstance(inhalt, list):
+            for part in inhalt:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    teile.append(part["text"])
+    return "\n".join(teile)
 
 
 def _load_settings() -> dict[str, Any]:
@@ -187,11 +261,106 @@ class Fts5MemoryProvider:
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id or ""
+        self._bind_profile(kwargs.get("hermes_home"))
         try:
             stats = self._store_instance().stats()
             logger.debug("fts5_memory: %s Eintraege (%s)", stats["entries"], stats["db_path"])
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory initialize: %s", exc)
+
+    def _bind_profile(self, hermes_home: Any) -> None:
+        """Store an das Profil binden. Explizit gesetzter ``dbPath`` gewinnt immer."""
+        try:
+            ziel = _profile_db_path(str(hermes_home or ""))
+            if not ziel:
+                return
+            aktuell = os.path.abspath(os.path.expanduser(
+                str(self._settings.get("dbPath") or DEFAULT_DB)))
+            if aktuell != os.path.abspath(os.path.expanduser(DEFAULT_DB)):
+                return  # bewusst konfiguriert
+            if ziel != aktuell:
+                self._settings["dbPath"] = ziel
+                self._store = None
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory _bind_profile: %s", exc)
+
+    def on_profile_created(self, profile_name: str, hermes_home: str) -> None:
+        """Verzeichnis fuer die Store-Datei des neuen Profils anlegen (schnell, lokal)."""
+        try:
+            ziel = _profile_db_path(hermes_home)
+            if ziel:
+                os.makedirs(os.path.dirname(ziel), exist_ok=True)
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory on_profile_created: %s", exc)
+
+    def on_profile_renamed(self, old_name: str, new_name: str, hermes_home: str) -> None:
+        """Store-Datei des umbenannten Profils mitnehmen, sonst startet es ohne Gedaechtnis.
+
+        Es werden db, -wal und -shm gemeinsam verschoben; ein existierendes Ziel wird nie
+        ueberschrieben. Fehlende Dateien sind kein Fehler.
+        """
+        try:
+            ziel = _profile_db_path(hermes_home)
+            if not ziel:
+                return
+            neu_home = os.path.dirname(os.path.dirname(ziel))
+            alt_home = os.path.join(os.path.dirname(neu_home), str(old_name))
+            alt_db = os.path.join(alt_home, "fts5_memory", "memory.db")
+            if not os.path.exists(alt_db) or os.path.exists(ziel):
+                return
+            os.makedirs(os.path.dirname(ziel), exist_ok=True)
+            for suffix in ("", "-wal", "-shm"):
+                quelle = alt_db + suffix
+                if os.path.exists(quelle):
+                    os.replace(quelle, ziel + suffix)
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory on_profile_renamed: %s", exc)
+
+    def on_session_switch(self, new_session_id: str, *, parent_session_id: str = "",
+                          reset: bool = False, rewound: bool = False, **kwargs) -> None:
+        """Session-ID rebinden; der Treffer-Zaehler darf nicht von der alten Session stammen."""
+        self._session_id = new_session_id or ""
+        self._last_hits = 0
+
+    def on_delegation(self, task: str, result: str, *, child_session_id: str = "",
+                      **kwargs) -> None:
+        """Ergebnis einer Delegation in den Store schreiben.
+
+        Das Wissen eines Subagenten ist nach dem Turn weg — hier landet es im Index
+        (``source="manual"``, damit der Reindex es nicht als verwaiste Quelldatei loescht).
+        Gekuerzt auf MAX_DELEGATION_CHARS und an Zeilengrenzen gestueckelt.
+        """
+        text = (result or "").strip()
+        if not text:
+            return
+        try:
+            store = self._store_instance()
+            origin = f"{DELEGATION_ORIGIN}:{child_session_id or 'unbekannt'}"
+            kopf = f"Delegation: {(task or '').strip()[:200]}"
+            bloecke = _chunk_text(text[:MAX_DELEGATION_CHARS], 1200)
+            for i, block in enumerate(bloecke):
+                store.add(f"{kopf}\n\n{block}" if i == 0 else block,
+                          source="manual", origin=origin, scope="delegation", skill="")
+        except Exception as exc:  # pragma: no cover - Hooks duerfen den Turn nie brechen
+            logger.debug("fts5_memory on_delegation: %s", exc)
+
+    def on_pre_compress(self, messages: list[dict[str, Any]], **kwargs) -> str:
+        """Bezeichner aus dem Transcript retten, bevor es verdichtet wird.
+
+        Rueckgabe bleibt leer: der Hook-Text landet im Summary-Prompt und kostet dort
+        Tokens. Die Fakten gehen stattdessen in den Index (``source="manual"``,
+        ``origin="session:<id>"``) und sind danach nachschlagbar.
+        """
+        try:
+            fakten = _extract_identifiers(_messages_text(messages))
+            if fakten:
+                self._store_instance().add(
+                    "Session-Bezeichner vor Kompression: " + ", ".join(fakten),
+                    source="manual", origin=f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}",
+                    scope="session", skill="")
+        except Exception as exc:  # pragma: no cover
+            logger.debug("fts5_memory on_pre_compress: %s", exc)
+        return ""
 
     def identity_signature(self) -> dict[str, Any]:
         return {"provider": "fts5_memory", "version": PLUGIN_VERSION, "indicator": INDICATOR}
@@ -360,6 +529,14 @@ class Fts5MemoryProvider:
                     "max_chars": {"type": "integer",
                                   "description": "Gesamtbudget der Antwort (default 6000 Zeichen)"}},
                    ["query"]),
+            schema("fts5_memory_context",
+                   "Laedt die Nachbar-Abschnitte eines Treffers (gleiche Datei, +-span). "
+                   "Nutze es, wenn ein Treffer den Fakt nur anreisst oder Kontext fehlt.",
+                   {"id": {"type": "integer", "description": "Treffer-ID aus der Suche"},
+                    "span": {"type": "integer", "description": "Chunks davor/danach (1-5, default 1)"},
+                    "snippet": {"type": "integer",
+                                "description": "Zeichen pro Chunk (default 400, 0 = voller Chunk)"}},
+                   ["id"]),
             schema("fts5_memory_add",
                    "Speichert einen Fakt idempotent im FTS5-Memory (Dedupe ueber Inhalts-Hash).",
                    {"content": {"type": "string", "description": "Der Fakt, ein bis drei Saetze"},
@@ -409,6 +586,30 @@ class Fts5MemoryProvider:
                                            "chars": used,
                                            "omitted": max(0, len(hits) - len(results))}
                 return json.dumps(payload, ensure_ascii=False)
+
+            if tool_name == "fts5_memory_context":
+                entry_id = int(args.get("id") or 0)
+                if not entry_id:
+                    return json.dumps({"error": "id fehlt"}, ensure_ascii=False)
+                span = max(1, min(int(args.get("span", 1) or 1), 5))
+                snippet_chars = int(args.get("snippet", self._settings.get("snippetChars", 400)))
+                selbst = store.get(entry_id)
+
+                def pack(row: dict[str, Any]) -> dict[str, Any]:
+                    text = (row["content"] if snippet_chars <= 0
+                            else _snippet(row["content"], snippet_chars, []))
+                    return {"id": row["id"], "content": text,
+                            "source": row.get("source", ""), "scope": row.get("scope", ""),
+                            "skill": row.get("skill", "")}
+
+                nachbarn = store.neighbors(entry_id, span)
+                if selbst is None:
+                    return json.dumps({"error": f"kein Eintrag mit id {entry_id}"},
+                                      ensure_ascii=False)
+                return json.dumps({"parent": pack(selbst),
+                                   "neighbors": [pack(n) for n in nachbarn],
+                                   "origin": selbst.get("origin", "")},
+                                  ensure_ascii=False)
 
             if tool_name == "fts5_memory_add":
                 new_id = store.add(str(args.get("content", "")),

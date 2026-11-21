@@ -583,6 +583,26 @@ class Store:
                 detail = f"rebuild fehlgeschlagen: {type(exc).__name__}: {exc}"
         return {"ok": ok, "detail": detail, "rebuilt": rebuilt}
 
+    def neighbors(self, entry_id: int, span: int = 1) -> list[dict[str, Any]]:
+        """Chunks direkt vor/nach ``entry_id`` in derselben Quelldatei.
+
+        Ein Treffer ist oft nur ein Ausschnitt: die Zeile mit dem Fakt steht im Nachbar-
+        Chunk derselben Datei (``origin``). Der Prefetch darf das nicht automatisch tun
+        (gemessen: kostet Recall, weil es Budget verbraucht), als Nachladen auf Anfrage
+        ist es genau richtig.
+        """
+        conn = self._connect()
+        row = conn.execute("SELECT origin FROM entries WHERE id=?", (int(entry_id),)).fetchone()
+        if row is None or not row[0]:
+            return []
+        origin = row[0]
+        span = max(1, min(int(span), 5))
+        rows = conn.execute(
+            "SELECT id, content, origin, source, scope, skill, created_at FROM entries "
+            "WHERE origin=? AND id BETWEEN ? AND ? AND id<>? ORDER BY id",
+            (origin, int(entry_id) - span, int(entry_id) + span, int(entry_id))).fetchall()
+        return [dict(r) for r in rows]
+
     def forget(self, entry_id: int) -> bool:
         conn = self._connect()
         cur = conn.execute("DELETE FROM entries WHERE id=?", (int(entry_id),))

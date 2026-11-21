@@ -3,6 +3,36 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.7] — 2026-11-21
+
+Die ungenutzten ABC-Hooks, die echten Nutzen haben — jeweils gegen den Vertrag in
+`agent/memory_provider.py` und ohne Kosten im Turn-Pfad.
+
+### Added
+- **`on_delegation()`**: Subagent-Ergebnisse landen im Index (`origin="delegation:<child>"`,
+  `source="manual"`, max. 4.000 Zeichen, an Zeilengrenzen gestückelt, idempotent über Hash).
+  Vorher war das Wissen nach dem Turn weg.
+- **`on_pre_compress()`**: rettet Units, Dateipfade und Ports aus dem Transcript in den Index,
+  bevor verdichtet wird. Rückgabe bewusst `""` — der Hook-Text landet sonst im Summary-Prompt
+  und kostet Tokens.
+- **`on_session_switch()`**: rebindet die Session-ID und setzt den Treffer-Zähler zurück.
+- **`on_profile_created()` / `on_profile_renamed()`** und Profil-Bindung in `initialize()`:
+  jedes Profil bekommt `profiles/<name>/fts5_memory/memory.db`; das Default-Profil behält
+  `~/.hermes/fts5_memory/memory.db`, ein expliziter `dbPath` gewinnt immer. Beim Umbenennen
+  wandern db, `-wal` und `-shm` gemeinsam, ein vorhandenes Ziel wird nie überschrieben.
+- **Tool `fts5_memory_context(id, span)`**: lädt die Nachbar-Chunks derselben Quelldatei
+  (`Store.neighbors()`). Damit ist der Fakt erreichbar, der im Nachbar-Abschnitt steht,
+  ohne dass der Prefetch Budget dafür ausgeben muss.
+
+### Not implemented (begründet)
+- **`queue_prefetch()`**: bekommt die Query des abgeschlossenen Turns, nicht die des nächsten.
+  Bei 5,9 ms Suchlatenz gibt es nichts zu verstecken — ein Thread für eine Vermutung wäre
+  Komplexität ohne Nutzen.
+- **`on_turn_start()`-Gating**: ein Prefetch-Verzicht müsste messbar Tokens sparen, ohne
+  Fakten zu kosten; diese Messung existiert nicht.
+- **`get_config_schema()`**: `config.yaml` deckt die Einstellungen ab, ein Dashboard-Panel
+  wäre zusätzliches Plumbing ohne Nutzen.
+
 ## [0.1.6] — 2026-11-21
 
 Messbasis verdoppelt, eine Regel belegt übernommen, zwei Empfehlungen als Rauschen

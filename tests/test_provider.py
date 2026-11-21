@@ -58,7 +58,8 @@ class TestAbcVertrag:
     def test_tool_schemas(self, provider):
         names = {s["name"] for s in provider.get_tool_schemas()}
         assert names == {"fts5_memory_search", "fts5_memory_add", "fts5_memory_list",
-                         "fts5_memory_forget", "fts5_memory_stats"}
+                         "fts5_memory_forget", "fts5_memory_stats",
+                         "fts5_memory_context"}
         for schema in provider.get_tool_schemas():
             assert schema["parameters"]["type"] == "object"
 
@@ -322,6 +323,203 @@ class TestAnswerTypeBoost:
         ohne = prov.prefetch("Wie heisst die systemd-Unit fuer Honcho?")
         assert "honcho-api.service" not in ohne
         assert "systemd-Unit fuer Honcho" in ohne
+        prov.shutdown()
+
+
+class TestProfileBinding:
+    """Jedes Profil bekommt seine eigene Store-Datei, das Default-Profil bleibt unberuehrt."""
+
+    def test_default_profil_behaelt_den_pfad(self):
+        assert plugin._profile_db_path(os.path.expanduser("~/.hermes")) == plugin.DEFAULT_DB
+
+    def test_anderes_profil_bekommt_eigene_db(self, tmp_path):
+        home = str(tmp_path / "profiles" / "benchmark")
+        assert plugin._profile_db_path(home) == os.path.join(home, "fts5_memory", "memory.db")
+
+    def test_leeres_home_liefert_leeren_pfad(self):
+        assert plugin._profile_db_path("") == ""
+
+    def test_initialize_bindet_das_profil(self, tmp_path):
+        home = str(tmp_path / "profiles" / "benchmark")
+        settings = dict(DEFAULTS)
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s1", hermes_home=home)
+        assert prov._settings["dbPath"] == os.path.join(home, "fts5_memory", "memory.db")
+        prov.shutdown()
+
+    def test_expliziter_dbpath_gewinnt(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings["dbPath"] = str(tmp_path / "eigene.db")
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s1", hermes_home=str(tmp_path / "profiles" / "x"))
+        assert prov._settings["dbPath"] == str(tmp_path / "eigene.db")
+        prov.shutdown()
+
+    def test_profil_anlegen_und_umbenennen(self, tmp_path):
+        settings = dict(DEFAULTS)
+        prov = Fts5MemoryProvider(settings)
+        alt_home = str(tmp_path / "profiles" / "alt")
+        prov.on_profile_created("alt", alt_home)
+        alt_db = os.path.join(alt_home, "fts5_memory", "memory.db")
+        assert os.path.isdir(os.path.dirname(alt_db))
+        with open(alt_db, "wb") as fh:
+            fh.write(b"SQLite format 3\x00")
+        with open(alt_db + "-wal", "wb") as fh:
+            fh.write(b"wal")
+        neu_home = str(tmp_path / "profiles" / "neu")
+        prov.on_profile_renamed("alt", "neu", neu_home)
+        assert os.path.exists(os.path.join(neu_home, "fts5_memory", "memory.db"))
+        assert os.path.exists(os.path.join(neu_home, "fts5_memory", "memory.db-wal"))
+        assert not os.path.exists(alt_db)
+        prov.shutdown()
+
+    def test_umbenennen_ueberschreibt_kein_ziel(self, tmp_path):
+        settings = dict(DEFAULTS)
+        prov = Fts5MemoryProvider(settings)
+        alt_home = str(tmp_path / "profiles" / "alt")
+        neu_home = str(tmp_path / "profiles" / "neu")
+        for home, inhalt in ((alt_home, b"alt"), (neu_home, b"neu")):
+            os.makedirs(os.path.join(home, "fts5_memory"), exist_ok=True)
+            with open(os.path.join(home, "fts5_memory", "memory.db"), "wb") as fh:
+                fh.write(inhalt)
+        prov.on_profile_renamed("alt", "neu", neu_home)
+        with open(os.path.join(neu_home, "fts5_memory", "memory.db"), "rb") as fh:
+            assert fh.read() == b"neu"
+        prov.shutdown()
+
+
+class TestDelegationHook:
+    def _prov(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "d.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s1")
+        return prov
+
+    def test_schreibt_ergebnis_mit_origin(self, tmp_path):
+        prov = self._prov(tmp_path)
+        prov.on_delegation("Pruefe Ports", "Der Dienst laeuft auf Port 8891.", child_session_id="c1")
+        hits = prov._store_instance().search("Port 8891", limit=3)
+        assert hits and hits[0]["origin"] == "delegation:c1"
+        assert "Pruefe Ports" in hits[0]["content"]
+        prov.shutdown()
+
+    def test_leeres_ergebnis_schreibt_nichts(self, tmp_path):
+        prov = self._prov(tmp_path)
+        prov.on_delegation("egal", "   ")
+        assert prov._store_instance().stats()["entries"] == 0
+        prov.shutdown()
+
+    def test_idempotent_und_gekuerzt(self, tmp_path):
+        prov = self._prov(tmp_path)
+        text = "\n".join(f"Zeile {i} mit Inhalt und etwas Text" for i in range(400))
+        prov.on_delegation("lang", text, child_session_id="c2")
+        erste = prov._store_instance().stats()["entries"]
+        prov.on_delegation("lang", text, child_session_id="c2")
+        assert prov._store_instance().stats()["entries"] == erste
+        gesamt = sum(len(h["content"]) for h in
+                     prov._store_instance().search("Zeile", limit=50)
+                     if h["origin"] == "delegation:c2")
+        assert gesamt <= plugin.MAX_DELEGATION_CHARS + 400
+        prov.shutdown()
+
+
+class TestPreCompressHook:
+    def test_liefert_leeren_string_und_retten_bezeichner(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "p.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("sess-42")
+        messages = [{"role": "user",
+                     "content": "dovecot.service auf Port 8891, Config /etc/dovecot/dovecot.conf"}]
+        assert prov.on_pre_compress(messages) == ""
+        eintraege = prov._store_instance().search("dovecot.service")
+        assert eintraege
+        inhalt = eintraege[0]["content"]
+        assert "dovecot.service" in inhalt and "8891" in inhalt
+        assert eintraege[0]["origin"] == "session:sess-42"
+        prov.shutdown()
+
+    def test_parts_liste_im_content(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "p2.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s2")
+        prov.on_pre_compress([{"role": "user",
+                               "content": [{"type": "text",
+                                            "text": "redis-server.service laeuft"}]}])
+        assert prov._store_instance().search("redis-server.service")
+        prov.shutdown()
+
+    def test_ohne_bezeichner_kein_eintrag(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "p3.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s3")
+        assert prov.on_pre_compress([{"role": "user", "content": "nur prose, keine fakten"}]) == ""
+        assert prov._store_instance().stats()["entries"] == 0
+        prov.shutdown()
+
+    def test_lange_zeile_und_fremde_messages(self):
+        assert plugin._chunk_text("x" * 2500, 1000)
+        assert all(len(b) <= 1000 for b in plugin._chunk_text("x" * 2500, 1000))
+        assert plugin._chunk_text("") == []
+        assert plugin._messages_text(["kein dict", {"content": None}, {"content": [{"kein": "text"}]}]) == ""
+        assert plugin._extract_identifiers("") == []
+
+
+class TestSessionSwitch:
+    def test_setzt_zaehler_zurueck(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "s.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("alt")
+        prov._store_instance().add("Ein Fakt ueber Port 8891 laeuft", scope="x")
+        prov.prefetch("Port 8891")
+        assert prov._last_hits >= 1
+        prov.on_session_switch("neu", parent_session_id="alt", reset=True, rewound=False)
+        assert prov._session_id == "neu" and prov._last_hits == 0
+        prov.shutdown()
+
+
+class TestContextTool:
+    def _prov(self, tmp_path):
+        settings = dict(DEFAULTS)
+        settings.update({"dbPath": os.path.join(tmp_path, "c.db")})
+        prov = Fts5MemoryProvider(settings)
+        prov.initialize("s1")
+        store = prov._store_instance()
+        ids = [store.add(f"Abschnitt {i}: Detail {i}", source="reference",
+                         origin="/tmp/datei.md", scope="ref") for i in range(3)]
+        return prov, ids
+
+    def test_schema_enthalten(self, tmp_path):
+        prov, _ = self._prov(tmp_path)
+        namen = {s["name"] for s in prov.get_tool_schemas()}
+        assert "fts5_memory_context" in namen
+        prov.shutdown()
+
+    def test_liefert_nachbarn(self, tmp_path):
+        prov, ids = self._prov(tmp_path)
+        payload = json.loads(prov.handle_tool_call("fts5_memory_context",
+                                                  {"id": ids[1], "span": 1}))
+        assert payload["parent"]["id"] == ids[1]
+        assert {n["id"] for n in payload["neighbors"]} == {ids[0], ids[2]}
+        assert payload["origin"] == "/tmp/datei.md"
+        prov.shutdown()
+
+    def test_unbekannte_id_und_fehlende_id(self, tmp_path):
+        prov, _ = self._prov(tmp_path)
+        assert "error" in json.loads(prov.handle_tool_call("fts5_memory_context", {}))
+        assert "error" in json.loads(prov.handle_tool_call("fts5_memory_context", {"id": 999999}))
+        prov.shutdown()
+
+    def test_eintrag_ohne_origin_hat_keine_nachbarn(self, tmp_path):
+        prov, _ = self._prov(tmp_path)
+        store = prov._store_instance()
+        solo = store.add("Fakt ohne Quelldatei", source="manual", origin="")
+        assert store.neighbors(solo) == []
+        assert store.neighbors(999999) == []
         prov.shutdown()
 
 

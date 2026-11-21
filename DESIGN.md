@@ -93,6 +93,27 @@ auf 300 Zeichen gekürzt. Kein Treffer = kein Block = 0 Tokens.
   mit `metadata["previous_content"]`; bei `replace`/`remove` wird die alte Fassung über
   `forget_content()` entfernt. Origin ist `memory-tool`, geschützt in
   `Store.PROTECTED_ORIGINS`, damit der Reindex die Fakten nicht als verwaiste Quelle löscht.
+- `on_delegation(task, result, child_session_id=…)` — schreibt das Ergebnis eines Subagenten
+  in den Index (`source="manual"`, `origin="delegation:<child>"`, `scope="delegation"`),
+  gekürzt auf 4.000 Zeichen und an Zeilengrenzen gestückelt. Nach dem Turn ist das Wissen
+  sonst weg. `source="manual"` ist Pflicht: `purge_missing_origins()` räumt nur
+  `memory|user|skill|reference` ab, Delegationen haben keine Quelldatei.
+- `on_pre_compress(messages)` — rettet Bezeichner (Units, Dateipfade, Ports) aus dem
+  Transcript in den Index (`origin="session:<id>"`), **bevor** verdichtet wird. Rückgabe ist
+  bewusst `""`: der Hook-Text landet im Summary-Prompt und kostet dort Tokens; die Fakten
+  sind stattdessen nachschlagbar. Die Messages kommen bereits secret-gescrubbt an.
+- `on_session_switch()` — rebindet Session-ID und setzt den Treffer-Zähler zurück, damit
+  `recall_status()` nicht die Treffer der Vorgängersession meldet.
+- `on_profile_created()` / `on_profile_renamed()` — Profil-Store anlegen bzw. db + `-wal`
+  + `-shm` gemeinsam mitnehmen (ein vorhandenes Ziel wird nie überschrieben).
+  `initialize()` bindet den Store an `hermes_home`: Default-Profil bleibt
+  `~/.hermes/fts5_memory/memory.db`, jedes andere Profil bekommt
+  `profiles/<name>/fts5_memory/memory.db`. Ein explizit konfigurierter `dbPath` gewinnt immer.
+- **Bewusst nicht implementiert: `queue_prefetch()`.** Der Hook liefert die Query des
+  abgeschlossenen Turns, nicht die des nächsten — bei 5,9 ms Suchlatenz gibt es nichts zu
+  verstecken, und ein Thread nur für eine Vermutung wäre Komplexität ohne Nutzen.
+- **Bewusst nicht implementiert: `on_turn_start()`-Gating.** Ein Prefetch-Verzicht müsste
+  messbar Tokens sparen, ohne Fakten zu kosten; diese Messung gibt es nicht.
 - `shutdown()` — alle Verbindungen schließen (nicht nur die des aufrufenden Threads).
 
 ## Tools
@@ -104,6 +125,7 @@ auf 300 Zeichen gekürzt. Kein Treffer = kein Block = 0 Tokens.
 | `fts5_memory_list` | letzte Einträge chronologisch |
 | `fts5_memory_forget` | Eintrag per ID löschen |
 | `fts5_memory_stats` | Anzahl, Quellen, DB-Größe |
+| `fts5_memory_context` | Nachbar-Abschnitte eines Treffers (`span` 1–5) — wenn der Treffer den Fakt nur anreißt |
 
 ## Abgrenzung
 
