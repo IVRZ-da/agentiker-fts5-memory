@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.1.15] — 2026-11-22
+
+Bug-Hunt-Runde 6: 11 Befunde (1x P1, 5x P2, 5x P3), alle in der Hunt-Session
+`f9f8208e-0b9` selbst nachgemessen. Sechs davon waren Regressionen aus 0.1.14.
+
+### Behoben
+- **R6-1 (P1)** `staged_files()` liest `git diff --cached --name-only` jetzt mit `-z`.
+  Git quotet Pfade mit Nicht-ASCII-Zeichen (`"t\303\244st.py"`), `git show :…` scheiterte
+  und `staged_text()` gab `None` — alle Gates uebersprangen die Datei still. Ein
+  GitHub-Token plus Syntaxfehler in `täst.py` ging mit Exit 0 in den Commit.
+  `staged_text()` wirft jetzt `IndexUnlesbar`, die Gates brechen ab. `check_ruff()` prueft
+  den Index ueber `--stdin` statt der Arbeitskopie.
+- **R6-2** `purge_missing_origins(under=…)` nimmt jetzt die tatsaechlich gescannten
+  Wurzeln (`memories`, `skills`) statt `HERMES_HOME`. Profile liegen physisch darunter,
+  ein Default-Home-Lauf loeschte ihren Bestand.
+- **R6-11** Relative, Windows- und `~/`-Origins wurden immer geloescht (`os.path.isabs`).
+  Regel ist jetzt: nur unter einer gescannten Wurzel wird geloescht, alles andere bleibt.
+- **R6-3** `close()` schreibt den "Index geprueft"-Stempel nur noch, wenn die Pruefung
+  wirklich bestanden wurde (`_index_geprueft`). Eine unter Sperre uebersprungene Pruefung
+  wurde vorher als bestanden gestempelt — der kaputte Index blieb dauerhaft unsichtbar.
+- **R6-4** Der `SUCHINDEX`-Alarm aus einer blockierten Schema-Init verschwindet, sobald
+  eine MATCH-Query laeuft. Vorher lieferte `prefetch()` fuer die restliche Prozess-Laufzeit
+  einen Banner (146 Zeichen) statt Erinnerungen.
+- **R6-5** `includeSources` filtert jetzt VOR der `minScore`-Normierung. Vorher normierte
+  die Schwelle gegen einen Treffer, den der Filter danach wegwarf: 98 Zeichen -> 0.
+- **R6-6** Unlesbare Verzeichnisse werden gemeldet und ihr Index-Anteil bleibt stehen
+  (`onerror` im Walk, `unterbrochen` in `purge_missing_origins`). Vorher: stiller Purge.
+- **R6-7** Eine DB mit `user_version > SCHEMA_VERSION` wird nicht mehr angefasst
+  (vorher 4 -> 3). Vollstaendige Alt-DBs (`user_version 0`) bekommen den Stempel jetzt.
+- **R6-8** `toolMaxChars` ist eine echte Obergrenze: die Untergrenze 200 galt auch dann,
+  wenn die Konfiguration kleiner war (100 -> 191 Zeichen Antwort).
+- **R6-9** `list` und `context` sind gedeckelt (`_cap_rows`, `_budget_texte`,
+  `TOOL_LIMIT_MAX`). `list limit=100000` lieferte 33.595, `context span=5 snippet=0`
+  54.518 Zeichen in einem Ergebnis.
+- **R6-10** Symlink-Dateien unter `references/` werden nicht mehr indiziert; ein Link auf
+  eine Datei ausserhalb des Baums brachte fremden Inhalt in den Index.
+
+### Geaendert
+- `purge_missing_origins()` bekommt `unterbrochen=`; `_scan_wurzeln()` im Importer liefert
+  die Grenzen des Laufs.
+- 19 neue Regressionstests in `tests/test_hunt_r6.py` (271 -> 290).
+- Recall unveraendert 86,7 % bei k=4; Coverage-Gate und Ruff gruen.
+
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 

@@ -149,6 +149,33 @@ def _norm_hash(content: str) -> str:
     return hashlib.sha1(content.strip().encode("utf-8")).hexdigest()
 
 
+def _norm_pfad(pfad: str, basis: str = "") -> str:
+    """Vergleichsform eines Origin-Pfads (``~`` aufgeloest, absolut, normalisiert).
+
+    Relative Origins (``skills/foo/SKILL.md``) loest ``abspath`` sonst gegen das
+    Arbeitsverzeichnis auf — also gegen den Ort des Aufrufs, nicht gegen das Home.
+    ``basis`` ist die gemeinsame Wurzel der gescannten Verzeichnisse und macht daraus
+    wieder einen echten Pfad.
+    """
+    p = os.path.expanduser(str(pfad))
+    if basis and not os.path.isabs(p):
+        p = os.path.join(basis, p)
+    return os.path.abspath(p)
+
+
+def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
+    """Liegt ``origin`` unter ``wurzel``?
+
+    ``commonpath`` statt ``startswith``: sonst gilt ``/home/jo/.hermes/skills-alt`` als
+    unter ``/home/jo/.hermes/skills``. ``ValueError`` faengt den Fall "verschiedene
+    Laufwerke" (Windows-Pfad auf POSIX) — dann liegt der Origin nirgends darunter.
+    """
+    try:
+        return os.path.commonpath([_norm_pfad(origin, basis), wurzel]) == wurzel
+    except ValueError:
+        return False
+
+
 def skill_from_origin(origin: str) -> str:
     """Skill-Name aus einem Import-Pfad ermitteln.
 
@@ -267,6 +294,17 @@ class Store:
         # Grenze setzen, ohne das Klassenattribut zu ueberschreiben.
         self.query_log_max_rows = self.QUERY_LOG_MAX_ROWS
         self._stats_cache: Optional[tuple[tuple, dict[str, Any]]] = None
+        # Wahr, sobald dieses Store-Objekt weiss, dass der FTS-Index in Ordnung ist:
+        # entweder der Stempel passte (der Vorlauf hat geprueft und seither hat sich
+        # nichts geaendert) oder integrity_check() hat in diesem Prozess bestanden.
+        # Nur dann darf close() den "sauber beendet, Index geprueft"-Stempel schreiben.
+        # Vorher stempelte close() auch eine UEBERSPRUNGENE Pruefung als bestanden und
+        # der naechste Start uebersprang integrity_check() dauerhaft — ein kaputter
+        # Index blieb unsichtbar (R6-3, gemessen: 0 Treffer, last_error None).
+        self._index_geprueft = False
+        # Der SUCHINDEX-Alarm aus einer blockierten Schema-Init ist erledigt, sobald
+        # eine MATCH-Query nachweislich laeuft (R6-4).
+        self._init_alarm = False
         # Fingerabdruck VOR dem Oeffnen: nach dem Connect existiert die WAL bereits und
         # ihre Groesse waere nicht mehr mit "sauber beendet" vergleichbar.
         self._open_stamp = self._stamp_token()
@@ -417,6 +455,13 @@ class Store:
         except OSError:
             pass
 
+    def _db_version(self) -> int:
+        """``PRAGMA user_version`` der Datei (0 = jede DB von vor 0.1.14)."""
+        try:
+            return int(self._connect().execute("PRAGMA user_version").fetchone()[0])
+        except (sqlite3.Error, TypeError):  # pragma: no cover - defekte Datei
+            return 0
+
     def _schema_aktuell(self) -> bool:
         """True, wenn Schema und Migrationen schon aktuell sind — rein lesend.
 
@@ -443,6 +488,18 @@ class Store:
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
+            version = self._db_version()
+            if version > SCHEMA_VERSION:
+                # Die Datei stammt aus einer NEUEREN Plugin-Version (Downgrade, zweiter
+                # Rechner). Hier darf nichts geschrieben werden: vorher setzte
+                # executescript den Stempel auf 3 zurueck, die neuere Schema-Version war
+                # damit geloescht und ein spaeteres Release hielt die DB fuer migriert
+                # (R6-7, gemessen: user_version 4 -> 3).
+                self._migrated = True
+                logger.warning(
+                    "fts5_memory: DB-Schema v%s ist neuer als dieses Plugin (v%s) — keine "
+                    "Migration, kein Schema-Schreiben", version, SCHEMA_VERSION)
+                return
             if not self._schema_aktuell():
                 # executescript() nur bei Bedarf: schon das Parsen von
                 # "CREATE TABLE IF NOT EXISTS" beginnt eine Write-Transaktion. Lief
@@ -455,6 +512,15 @@ class Store:
                 # Stempel-Reparatur (fehlender .fts-check -> integrity_check + rebuild).
                 self._migrate(conn)
                 self._migrated = True
+            if version != SCHEMA_VERSION:
+                # Auch eine vollstaendige Alt-DB (user_version 0, alles bis 0.1.13) bekommt
+                # den Versionsstempel. Ohne ihn kann ein kuenftiger SCHEMA_VERSION-Bump sie
+                # nie invalidieren — sie saehe immer wie "Version 0, also migrieren" aus.
+                # Read-only: still ueberspringen, das ist kein Fehlerfall.
+                try:
+                    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                except sqlite3.OperationalError as exc:
+                    logger.debug("fts5_memory: user_version nicht setzbar (%s)", exc)
             conn.commit()
         except sqlite3.OperationalError as exc:
             if not _ist_sperre(exc):
@@ -463,6 +529,7 @@ class Store:
             # offen und meldet den Ausfall, statt den Aufrufer ohne Store zu lassen.
             self._migrated = True
             self.last_error = f"SUCHINDEX: Schema nicht initialisierbar ({exc})"
+            self._init_alarm = True
             logger.warning("fts5_memory: Schema-Init blockiert: %s", exc)
         # Hier KEIN _write_stamp(): der Stempel beschreibt den Zustand NACH einem
         # sauberen Schliessen (WAL gecheckpointet). Wuerde er hier nach dem Connect
@@ -626,6 +693,14 @@ class Store:
             if befund["rebuilt"]:
                 logger.warning("fts5_memory: FTS-Index war inkonsistent (%s) — beim Oeffnen "
                                "neu aufgebaut", befund["detail"])
+            if not befund["checked"]:
+                # Gesperrt/read-only: die Pruefung fiel aus. Ohne diesen Zweig galt der
+                # Index danach als geprueft und close() stempelte den Zustand fest (R6-3).
+                logger.warning("fts5_memory: Index-Pruefung uebersprungen (%s) — wird beim "
+                               "naechsten Start wiederholt", befund["detail"])
+        else:
+            # Stempel passt: der Vorlauf hat geprueft, seither hat sich nichts geaendert.
+            self._index_geprueft = True
         return backfilled
 
     def _backfill_skill(self, conn: sqlite3.Connection, force: bool = False) -> int:
@@ -787,18 +862,28 @@ class Store:
                     removed += cur.rowcount or 0
         return {"added": added, "removed": removed}
 
-    def purge_missing_origins(self, keep: set[str], under: str = "") -> int:
+    def purge_missing_origins(self, keep: set[str],
+                              under: str | Iterable[str] = "",
+                              unterbrochen: Iterable[str] = ()) -> int:
         """Loescht importierte Eintraege, deren Quelldatei es nicht mehr gibt.
 
         Nur Quellen, die der Importer kontrolliert (memory/user/skill/reference); Eintraege
         aus dem Tool (``origin="tool"``, ``source="manual"``) bleiben unberuehrt.
 
-        ``under`` schraenkt das Loeschen auf Origins ein, die zu diesem Home gehoeren.
-        Ohne die Grenze loescht ein Lauf mit fremdem HERMES_HOME den Bestand des anderen
-        Profils: die Quellen folgen HERMES_HOME, die keep-Liste enthaelt dann nur die
-        eigenen Pfade, und die absoluten Pfade des anderen Home gelten als "geloescht"
-        (gemessen: 2 Eintraege -> 2, die fremden weg). Relative Origins (``skills/...``)
-        bleiben loeschbar, weil sie bewusst home-unabhaengig sind.
+        ``under`` nennt die Wurzeln, die der Importer in diesem Lauf **tatsaechlich
+        gescannt** hat (``HERMES_HOME/memories`` und ``HERMES_HOME/skills``). Gelöscht wird
+        nur, was unter einer dieser Wurzeln liegt — alles andere ist nicht "verwaist",
+        sondern ausserhalb unseres Zustands und bleibt stehen.
+
+        Vorher war ``under`` ein Praefix auf Home-Ebene. Damit lagen die Profile
+        (``~/.hermes/profiles/<name>/``) mit darunter und ein Lauf mit dem Default-Home
+        loeschte den Bestand jedes Profils (R6-2, gemessen: "1 verwaist entfernt").
+        Die zweite Fassung pruefte ``os.path.isabs`` und loeschte Nicht-POSIX-Origins
+        (Windows-Pfad, ``../x``, ``~/x``) unabhaengig von ``under`` immer (R6-11).
+        Beides ist jetzt dieselbe Regel: nicht unter einer gescannten Wurzel -> behalten.
+
+        ``unterbrochen`` nennt Verzeichnisse, die der Lauf nicht lesen konnte. Ihre
+        Origins bleiben stehen: eine unlesbare Datei ist nicht geloescht (R6-6).
         """
         conn = self._connect()
         if not keep:
@@ -810,15 +895,35 @@ class Store:
                 "fts5_memory: purge_missing_origins ohne keep-Liste uebersprungen "
                 "(Quellen nicht lesbar?)")
             return 0
+        wurzeln = [under] if isinstance(under, str) else list(under)
+        wurzeln = [os.path.abspath(os.path.expanduser(w)) for w in wurzeln if w]
+        # Verzeichnisse, die dieser Lauf nicht lesen konnte (Rechte, nicht gemountetes
+        # Share): ihre Dateien sind nicht geloescht, nur unsichtbar (R6-6).
+        gesperrt = [os.path.abspath(os.path.expanduser(u)) for u in unterbrochen if u]
+        # Relative Origins (skills/foo/SKILL.md) gegen die gemeinsame Wurzel aufloesen,
+        # nicht gegen das Arbeitsverzeichnis.
+        basen = [w for w in wurzeln + gesperrt if w]
+        basis = os.path.commonpath(basen) if basen else ""
+        # Ist die gemeinsame Wurzel selbst eine der Wurzeln (nur eine uebergeben), ist
+        # sie als Basis zu eng: ein relativer Origin landete dann per Konstruktion
+        # "darunter" — auch ein Windows-Pfad oder "../fremd" (R6-11).
+        if basis and any(basis == w for w in basen):
+            basis = os.path.dirname(basis)
+        bekannt = {_norm_pfad(k, basis) for k in keep if k}
         known = [row[0] for row in conn.execute(
             "SELECT DISTINCT origin FROM entries WHERE source IN "
             "('memory','user','skill','reference')")]
-        weg = [o for o in known if o and o not in keep and o not in self.PROTECTED_ORIGINS]
-        if under:
-            wurzel = os.path.abspath(os.path.expanduser(under)) + os.sep
-            weg = [o for o in weg
-                   if not os.path.isabs(o)
-                   or os.path.abspath(os.path.expanduser(o)).startswith(wurzel)]
+        weg = []
+        for origin in known:
+            if not origin or origin in self.PROTECTED_ORIGINS:
+                continue
+            if _norm_pfad(origin, basis) in bekannt:
+                continue
+            if wurzeln and not any(_unter_pfad(origin, w, basis) for w in wurzeln):
+                continue
+            if any(_unter_pfad(origin, g, basis) for g in gesperrt):
+                continue
+            weg.append(origin)
         if not weg:
             return 0
         deleted = 0
@@ -934,6 +1039,11 @@ class Store:
                 ok = False
                 detail = f"rebuild fehlgeschlagen: {type(exc).__name__}: {exc}"
                 self.last_error = f"SUCHINDEX: {detail}"
+        if pruefbar and ok:
+            # Ab hier darf close() den "Index geprueft"-Stempel schreiben. Bei
+            # checked=False (Sperre/read-only) bleibt das Flag False — sonst friert der
+            # Stempel einen ungeprueften Zustand als geprueft ein (R6-3).
+            self._index_geprueft = True
         return {"ok": ok, "detail": detail, "rebuilt": rebuilt, "checked": pruefbar}
 
     # ------------------------------------------------------------- Miss-Log
@@ -1150,6 +1260,14 @@ class Store:
         # Suche mit Treffern die Warnung, obwohl der Index weiter inkonsistent war.
         if self.last_error and not self.last_error.startswith("SUCHINDEX"):
             self.last_error = None
+        elif self.last_error and self._init_alarm:
+            # Die Schema-Init war nur blockiert (Lock/read-only); dass diese MATCH-Query
+            # Zeilen liefert, beweist, dass der Index benutzbar ist. Ohne diesen Zweig
+            # stand der Alarm fuer die gesamte Prozess-Lebensdauer und prefetch() gab
+            # statt Erinnerungen einen Banner zurueck (R6-4, gemessen: 146 Zeichen
+            # Banner bei 0 Fakten, waehrend die Suche normal traf).
+            self.last_error = None
+            self._init_alarm = False
         return rows
 
     def list_recent(self, limit: int = 20, scope: str = "", skill: str = "") -> list[dict[str, Any]]:
@@ -1250,5 +1368,8 @@ class Store:
             self._local.conn = None
         # Nach dem Schliessen ist die WAL gecheckpointet bzw. geloescht — erst jetzt
         # stimmt der Fingerabdruck fuer "sauber beendet".
-        if write_stamp:
+        # Nur stempeln, wenn der Index in diesem Prozess tatsaechlich geprueft wurde
+        # (Stempel des Vorlaufs passte oder integrity_check() bestand). Eine
+        # uebersprungene Pruefung darf nicht als bestanden gelten (R6-3).
+        if write_stamp and self._index_geprueft:
             self._write_stamp()

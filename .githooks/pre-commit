@@ -57,40 +57,68 @@ def run_bytes(cmd: list[str], timeout: int = 600) -> tuple[int, bytes]:
     return proc.returncode, proc.stdout
 
 
-def staged_text(path: Path) -> str | None:
+class IndexUnlesbar(RuntimeError):
+    """Der Index-Inhalt einer gestagten Datei ist nicht lesbar.
+
+    Kein "dann pruefen wir sie eben nicht": eine unlesbare Datei ist der Weg, an ALLEN
+    Gates vorbei zu committen (R6-1).
+    """
+
+
+def staged_text(path: Path) -> str:
     """Inhalt der Datei *aus dem Index*, nicht aus dem Arbeitsbaum.
 
     Committet wird der Index. Vorher las das Gate ``path.read_text()`` — also die
     Datei auf der Platte. Wer eine Datei stagt und danach im Editor bereinigt, bekam
     ein "ok" fuer einen Inhalt, der nie in den Commit geht (gemessen: Token gestagt,
     Arbeitsdatei auf ``x = 1`` gesetzt -> Exit 0, Token trotzdem im Commit).
+
+    Wirft ``IndexUnlesbar``, wenn git den Inhalt nicht liefert. Frueher gab die Funktion
+    dann ``None`` zurueck und JEDES Gate uebersprang die Datei still — so gingen ein
+    GitHub-Token und ein Syntaxfehler in ``täst.py`` mit Exit 0 durch, weil git den Pfad
+    im ``diff --name-only`` quotet (``"t\\303\\244st.py"``) und ``git show`` daran
+    scheiterte (R6-1).
     """
     try:
         rel = path.relative_to(ROOT).as_posix()
     except ValueError:
-        return None
+        return ""     # Pfad ausserhalb des Repos: nichts zu pruefen
     code, out = run_bytes(["git", "show", f":{rel}"])
     if code != 0:
-        return None
+        raise IndexUnlesbar(f"{rel}: git show exit {code}")
     return out.decode("utf-8", "replace")
 
 
+def staged_or_error(path: Path, errors: list[str]) -> str | None:
+    """``staged_text`` fuer Gate-Schleifen: unlesbarer Index wird zum Commit-Fehler."""
+    try:
+        return staged_text(path)
+    except IndexUnlesbar as exc:
+        errors.append(f"Index-Inhalt nicht lesbar ({exc}) — Commit abgebrochen")
+        return None
+
+
 def staged_files() -> list[Path]:
-    code, out = run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"])
+    # -z: git quotet sonst Pfade mit Nicht-ASCII-Zeichen ("t\\303\\244st.py") und die
+    # Gates liefen auf einem Pfad, den es nicht gibt. NUL-getrennt kommen die Namen
+    # unveraendert zurueck (R6-1).
+    code, out = run_bytes(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM",
+                           "-z"])
     if code != 0:
         # Frueher wurde daraus eine leere Liste: alle Gates liefen danach ueber null
         # Dateien und der Commit ging ungeprueft durch (gemessen: Kopie ohne .git ->
         # exit 0 ohne jede Ausgabe). Ein kaputtes Repo darf nicht wie "nichts zu tun"
         # aussehen.
-        raise SystemExit(f"PRE-COMMIT: git diff --cached fehlgeschlagen ({code}): {out[-500:]}")
-    return [ROOT / line for line in out.splitlines() if line.strip()]
+        raise SystemExit(f"PRE-COMMIT: git diff --cached fehlgeschlagen ({code})")
+    namen = out.decode("utf-8", "surrogateescape").split("\0")
+    return [ROOT / name for name in namen if name.strip()]
 
 
 def check_secrets(files: list[Path], errors: list[str]) -> None:
     for path in files:
         if path.suffix in {".db", ".png", ".jpg", ".ico"}:
             continue
-        text = staged_text(path)
+        text = staged_or_error(path, errors)
         if text is None:
             continue
         for pattern, label in SECRET_PATTERNS:
@@ -100,7 +128,7 @@ def check_secrets(files: list[Path], errors: list[str]) -> None:
 
 def check_conflicts(files: list[Path], errors: list[str]) -> None:
     for path in files:
-        text = staged_text(path)
+        text = staged_or_error(path, errors)
         if text is None:
             continue
         if CONFLICT.search(text):
@@ -118,7 +146,7 @@ def check_syntax(files: list[Path], errors: list[str]) -> None:
     for path in files:
         if path.suffix != ".py":
             continue
-        text = staged_text(path)
+        text = staged_or_error(path, errors)
         if text is None:
             continue
         try:
@@ -136,16 +164,29 @@ def ruff_binary() -> str | None:
 
 
 def check_ruff(files: list[Path], errors: list[str], warnings: list[str]) -> None:
-    targets = [str(p.relative_to(ROOT)) for p in files if p.suffix == ".py" and p.is_file()]
-    if not targets:
+    py_dateien = [p for p in files if p.suffix == ".py"]
+    if not py_dateien:
         return
     binary = ruff_binary()
     if binary is None:
         warnings.append("ruff nicht gefunden — Lint-Check uebersprungen (pip install ruff)")
         return
-    code, out = run([binary, "check", "--no-cache", *targets], timeout=120)
-    if code != 0:
-        errors.append(f"ruff-Befunde:\n{out[-2000:]}")
+    for path in py_dateien:
+        # ruff prueft sonst die ARBEITSKOPIE: ein gestagter F401, den der Editor schon
+        # behoben hat, ging durch (R6-1, gleiche Klasse wie das Secret-Gate).
+        text = staged_or_error(path, errors)
+        if text is None:
+            continue
+        try:
+            proc = subprocess.run([binary, "check", "--no-cache", "--stdin-filename",
+                                   _rel(path), "-"], input=text, capture_output=True,
+                                  text=True, cwd=ROOT, timeout=120)
+        except subprocess.TimeoutExpired:
+            errors.append(f"ruff Timeout bei {_rel(path)}")
+            continue
+        if proc.returncode != 0:
+            errors.append(f"ruff-Befunde in {_rel(path)}:\n"
+                          f"{(proc.stdout + proc.stderr)[-1500:]}")
 
 
 def check_tests_and_coverage(errors: list[str], warnings: list[str]) -> None:

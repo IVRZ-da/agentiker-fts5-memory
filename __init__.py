@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.14"
+PLUGIN_VERSION = "0.1.15"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -235,6 +235,45 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rsplit(" ", 1)[0] + "…"
+
+
+def _cap_rows(rows: list[dict[str, Any]], budget: int) -> tuple[list[dict[str, Any]], int, int]:
+    """Schneidet eine Trefferliste auf ``budget`` Zeichen (JSON-Rahmen mitgezaehlt).
+
+    ``fts5_memory_list`` hatte als einziges Tool keine Deckelung: ``limit=100000``
+    lieferte 33.595 Zeichen in einem Ergebnis und sprengte das Kontextbudget (R6-9).
+    Der erste Treffer wird gekuerzt statt verworfen — ein gekuerzter Eintrag ist besser
+    als keiner, ein Budgetbruch ist es nicht.
+    """
+    gekappt: list[dict[str, Any]] = []
+    used = 2  # "[]"
+    for row in rows:
+        size = len(json.dumps(row, ensure_ascii=False)) + 1
+        if gekappt and used + size > budget:
+            break
+        if not gekappt and size > budget:
+            platz = budget - used - 80
+            if platz <= 40:
+                break
+            row = dict(row)
+            if "content" in row:
+                row["content"] = str(row["content"])[: platz - 1] + "…"
+            size = len(json.dumps(row, ensure_ascii=False)) + 1
+        gekappt.append(row)
+        used += size
+    return gekappt, used, max(0, len(rows) - len(gekappt))
+
+
+def _budget_texte(texte: list[str], budget: int) -> list[str]:
+    """Verteilt ein Zeichenbudget gleichmaessig auf mehrere Texte.
+
+    ``fts5_memory_context`` mit ``span=5`` und ``snippet=0`` lieferte sechs Volltexte
+    (54.518 Zeichen). Jeder Text bekommt hier hoechstens ``budget / n`` Zeichen (R6-9).
+    """
+    if not texte:
+        return texte
+    je = max(40, budget // len(texte))
+    return [t if len(t) <= je else t[: je - 1] + "…" for t in texte]
 
 
 def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
@@ -582,6 +621,13 @@ class Fts5MemoryProvider:
             self._last_hits = 0
             return (f"<fts5-memory>SUCHINDEX-FEHLER: {store.last_error} — die Suche ist "
                     f"ausgefallen, nicht leer.</fts5-memory>")
+        # Quellenfilter VOR minScore: sonst normiert minScore gegen einen Treffer, den
+        # der Filter im naechsten Schritt wegwirft. Gemessen: 2x memory (bester bm25) +
+        # 2x skill, includeSources="skill" -> 98 Zeichen, mit minScore=0.7 zusaetzlich
+        # -> 0 Zeichen, weil die skill-Treffer unter 50 % des memory-Scores lagen (R6-5).
+        # Die beiden R5-Fixes (Filter, relative Schwelle) neutralisierten sich damit.
+        if allowed:
+            hits = [h for h in hits if h["source"] in allowed]
         # minScore ist RELATIV zum besten Treffer (0..1): bm25 liefert Rohwerte um 1e-6,
         # ein absoluter Schwellwert wie 1.0 war damit unerreichbar und schaltete den
         # Recall komplett ab (gemessen: 0.001 -> 0 Treffer, 0.0 -> 184 Zeichen).
@@ -590,8 +636,6 @@ class Fts5MemoryProvider:
             bester = min(h["score"] for h in hits)   # bm25: negativer = besser
             if bester:
                 hits = [h for h in hits if (h["score"] / bester) >= min_score]
-        if allowed:
-            hits = [h for h in hits if h["source"] in allowed]
         hits = hits[:limit]
         # Kein Early-Return bei 0 Treffern: der Miss ist der wichtigste Eintrag im
         # Log, aus ihm waechst das Gold-Set. Die Schleife unten laeuft dann leer,
@@ -790,10 +834,15 @@ class Fts5MemoryProvider:
                 terms = query_terms(query)
                 snippet_chars = self._int_arg(
                     args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
-                budget_max = int(self._settings.get("toolMaxChars", 6000) or 6000)
+                budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
                 # max_chars ist eine Obergrenze, keine Freikarte: gemessen lieferte
                 # max_chars=1e9 den kompletten Index in einem Ergebnis.
-                budget = max(200, min(self._int_arg(args, "max_chars", budget_max), budget_max))
+                # Die Untergrenze 200 gilt nur, solange sie die Konfiguration nicht
+                # ueberschreibt: toolMaxChars=100 ergab vorher eine Antwort mit 191
+                # Zeichen, weil max(200, min(100, 100)) = 200 war (R6-8).
+                untergrenze = min(200, budget_max)
+                budget = max(untergrenze,
+                             min(self._int_arg(args, "max_chars", budget_max), budget_max))
                 results: list[dict[str, Any]] = []
                 used = 0
                 for hit in hits:
@@ -834,6 +883,8 @@ class Fts5MemoryProvider:
                 span = max(1, min(self._int_arg(args, "span", 1), 5))
                 snippet_chars = self._int_arg(
                     args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
+                # span=5 x snippet=0 lieferte 6 Volltexte = 54.518 Zeichen (R6-9).
+                snippet_chars = max(0, min(snippet_chars, 4000))
                 selbst = store.get(entry_id)
 
                 def pack(row: dict[str, Any]) -> dict[str, Any]:
@@ -847,8 +898,13 @@ class Fts5MemoryProvider:
                 if selbst is None:
                     return json.dumps({"error": f"kein Eintrag mit id {entry_id}"},
                                       ensure_ascii=False)
-                return json.dumps({"parent": pack(selbst),
-                                   "neighbors": [pack(n) for n in nachbarn],
+                budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
+                ausgabe = [pack(selbst)] + [pack(n) for n in nachbarn]
+                texte = _budget_texte([e["content"] for e in ausgabe], budget_max)
+                for eintrag, text in zip(ausgabe, texte):
+                    eintrag["content"] = text
+                return json.dumps({"parent": ausgabe[0],
+                                   "neighbors": ausgabe[1:],
                                    "origin": selbst.get("origin", "")},
                                   ensure_ascii=False)
 
@@ -867,10 +923,18 @@ class Fts5MemoryProvider:
                 return json.dumps({"added": new_id is not None, "id": new_id}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_list":
-                rows = store.list_recent(limit=self._int_arg(args, "limit", 20),
+                # Kein Cap war hier der Fehler: limit=100000 lieferte 33.595 Zeichen in
+                # einem Ergebnis, waehrend search() gedeckelt war (R6-9).
+                budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
+                limit = max(1, min(self._int_arg(args, "limit", 20), TOOL_LIMIT_MAX))
+                rows = store.list_recent(limit=limit,
                                          scope=str(args.get("scope", "") or ""),
                                          skill=str(args.get("skill", "") or ""))
-                return json.dumps({"entries": rows}, ensure_ascii=False)
+                rows, used, omitted = _cap_rows(rows, budget_max)
+                payload: dict[str, Any] = {"entries": rows, "chars": used}
+                if omitted:
+                    payload["omitted"] = omitted
+                return json.dumps(payload, ensure_ascii=False)
 
             if tool_name == "fts5_memory_forget":
                 ok = store.forget(self._int_arg(args, "id", 0))

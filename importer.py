@@ -36,6 +36,17 @@ SKILLS_ROOT = os.path.join(HERMES_HOME, "skills")
 MAX_CHUNK = 800
 
 
+def _scan_wurzeln() -> list[str]:
+    """Alle Verzeichnisse, aus denen dieser Lauf Quellen liest.
+
+    Nur unter diesen darf ``purge_missing_origins`` loeschen. Bewusst **nicht**
+    ``HERMES_HOME``: darunter liegen auch ``profiles/<name>/...``, und ein Lauf mit dem
+    Default-Home wertete deren Origins dann als verwaist (R6-2, gemessen: "1 verwaist
+    entfernt" fuer einen Profil-Origin).
+    """
+    return [os.path.dirname(MEMORIES[0]), SKILLS_ROOT]
+
+
 def split_blocks(text: str) -> list[str]:
     """MEMORY.md-Struktur: Bloecke getrennt durch eine Zeile mit nur '§'.
 
@@ -165,15 +176,27 @@ def _lies(path: str) -> str:
     return roh.decode("latin-1")
 
 
-def _iter_md_unter(root: str) -> Iterator[str]:
+def _iter_md_unter(root: str, unlesbar: list[str] | None = None) -> Iterator[str]:
     """Alle ``*.md`` unter ``root`` — ohne Symlink-Zyklen.
 
     ``glob(recursive=True)`` folgt Symlinks. Ein Link zurueck auf den Skills-Root liess
     den Import dieselbe Datei unter immer laengeren Pfaden neu indizieren (gemessen:
     eine 30-Byte-Datei -> 43 Origins, Pfadtiefe 82).
+
+    ``unlesbar`` sammelt Verzeichnisse, die nicht gelesen werden konnten. ``os.walk``
+    ueberspringt sie sonst stumm, der Importer hielt ihre Dateien fuer geloescht und
+    ``purge`` raeumte den Index-Anteil ab (R6-6, gemessen: chmod 000 -> "1 verwaist
+    entfernt", keine Warnung in stderr).
     """
     besucht: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def _fehler(exc: OSError) -> None:
+        pfad = getattr(exc, "filename", "") or root
+        if unlesbar is not None:
+            unlesbar.append(pfad)
+        print(f"  WARNUNG: {pfad}: {exc}", file=sys.stderr)
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_fehler):
         echt = os.path.realpath(dirpath)
         if echt in besucht:
             dirnames[:] = []
@@ -186,12 +209,20 @@ def _iter_md_unter(root: str) -> Iterator[str]:
         dirnames[:] = [d for d in dirnames
                        if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))]
         for name in filenames:
+            # Symlink-DATEIEN ueberspringen: ein Link unter references/ auf eine Datei
+            # ausserhalb des Baums wurde verfolgt und ihr Inhalt indiziert, mit dem
+            # Link-Pfad als Origin (damit von purge geschuetzt). Verzeichnis-Symlinks
+            # fallen schon oben raus (R6-10).
             if name.endswith(".md") and not name.startswith("."):
-                yield os.path.join(dirpath, name)
+                voll = os.path.join(dirpath, name)
+                if os.path.islink(voll):
+                    continue
+                yield voll
 
 
 def iter_sources(verbose: bool = False, seen: set[str] | None = None,
-                 gelesen: set[str] | None = None) -> Iterator[dict]:
+                 gelesen: set[str] | None = None,
+                 unlesbar: list[str] | None = None) -> Iterator[dict]:
     """Alle importierbaren Eintraege.
 
     ``gelesen`` sammelt nur die Origins, deren Datei erfolgreich gelesen wurde — auch
@@ -224,13 +255,13 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None,
             yield {"content": block, "source": source, "origin": path,
                    "scope": f"{scope}:{i}", "skill": ""}
 
-    skill_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT)
+    skill_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT, unlesbar)
                          if os.path.basename(p) == "SKILL.md")
     # Das "**" zwischen references und *.md ist Pflicht: Referenzen liegen auch in
     # Unterordnern (real z.B. ivory-green/references/deployment-workflow/*.md) — 140
     # Dateien, die das flache Muster nie importiert hat. SKILL.md unter references/
     # steht schon in skill_files und wuerde sonst zweimal geliefert.
-    ref_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT)
+    ref_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT, unlesbar)
                        if "references" in p.split(os.sep) and os.path.basename(p) != "SKILL.md")
     for path in skill_files + ref_files:
         # scope bleibt der Ordnername (bei references also "references"): er steht im
@@ -268,7 +299,8 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
     """
     seen: set[str] = set()
     gelesen: set[str] = set()
-    items = list(iter_sources(verbose=verbose, seen=seen, gelesen=gelesen))
+    unlesbar: list[str] = []
+    items = list(iter_sources(verbose=verbose, seen=seen, gelesen=gelesen, unlesbar=unlesbar))
     if dry_run:
         by_source: dict[str, int] = {}
         for item in items:
@@ -292,7 +324,13 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
         # unlesbare Datei steht nicht in by_origin, existiert aber weiter. Mit
         # set(by_origin) wuerde purge sie als geloescht werten und ihren kompletten
         # Index-Anteil entfernen (bis zum naechsten erfolgreichen Lauf).
-        stale = store.purge_missing_origins(seen | set(by_origin), under=HERMES_HOME)
+        #
+        # Grenze sind die WURZELN dieses Laufs, nicht HERMES_HOME: Profile liegen
+        # physisch unter ~/.hermes/profiles/<name>/ und wurden von einem Lauf mit dem
+        # Default-Home als verwaist geloescht (R6-2).
+        stale = store.purge_missing_origins(seen | set(by_origin),
+                                            under=_scan_wurzeln(),
+                                            unterbrochen=unlesbar)
     else:  # pragma: no cover - nur fuer Altvergleiche
         result = {"added": store.add_many(items), "removed": 0}
         stale = 0
