@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.17"
+PLUGIN_VERSION = "0.1.18"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -358,11 +358,21 @@ def _kuerze_json(ausgabe: list[dict[str, Any]],
             if len(bau(ausgabe)) <= budget:
                 return bau(ausgabe)
         if letzter:
-            return bau(ausgabe)
+            # Nicht returnen: die Minimalpruefung unten entscheidet, ob selbst diese
+            # Form noch zu gross ist (toolMaxChars < ~120).
+            break
         ausgabe.pop(idx)
         if len(bau(ausgabe)) <= budget:
             return bau(ausgabe)
-    return bau(ausgabe)
+    minimal = bau(ausgabe)
+    if len(minimal) > budget:
+        # Selbst ohne jeden Inhalt sprengt der Wrapper das Budget (toolMaxChars unter
+        # ~120). Eine Antwort MIT Inhalt waere ein Vielfaches darueber; eine kurze,
+        # ehrliche Meldung ist besser als ein Budgetbruch, dessen Ursache niemand sieht.
+        return json.dumps({"error": "toolMaxChars zu klein fuer dieses Tool",
+                           "budget": budget, "minChars": len(minimal)},
+                          ensure_ascii=False)
+    return minimal
 
 
 def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:

@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.1.18] — 2026-11-22
+
+Nachtrag zu Bug-Hunt-Runde 8: die drei dort offen gebliebenen Punkte, alle behoben.
+
+### Behoben
+- **R7-8 (P1, seit Runde 7 offen) Origin-Kollision zwischen Homes.** Die DB-Origins
+  sind relativ (`skills/<kat>/<skill>/SKILL.md`) und haben keinen Home-Tag. Ein Lauf
+  aus einem fremden Home (`HERMES_HOME` des Profils `benchmark`) schreibt **denselben**
+  Origin und ersetzt damit den Inhalt des Default-Homes — gemessen:
+  `replace_origins` meldete `removed=1 added=1`, Inhalt A wurde zu B. 174 identische
+  Relativpfade existieren zwischen `~/.hermes` und den Profilen.
+  Neu: `importer._home_tag()` stellt bei einem **Nicht-Default-Home** dessen
+  Verzeichnisnamen voran (`benchmark/skills/...`). Das Default-Home bleibt untagged —
+  die 2.013 bestehenden Origins brauchen **keine Migration**. `store._origin_ohne_home()`
+  entfernt das Präfix vor jedem Pfadvergleich (purge, Symlink-/Wurzelprüfung), und
+  `skill_from_origin()` findet `skills` auch hinter einem Präfix oder in absoluten
+  Pfaden (sonst bliebe die Skill-Spalte für Profil-Einträge leer).
+  Nachgemessen auf DB-Kopie: main-Lauf `added=84 removed=11`, danach Benchmark-Lauf
+  **`removed=0`** (vorher removed=1), 4.920 Zeilen unter `benchmark/`, 2.016
+  main-Origins unverändert.
+- **R8-3-Rest: `toolMaxChars` unter der Mindestantwort.** Bei `toolMaxChars: 100`
+  lieferte `context` die entkernte Form mit 119 Zeichen. Der Parent-Eintrag
+  (`id`/`source`/`scope`/`skill`) ist die Mindestantwort; darunter ist inhaltlich
+  nichts mehr zu retten. Jetzt kommt eine kurze Meldung, die ins Budget passt:
+  `{"error": "toolMaxChars zu klein fuer dieses Tool", "budget": 100, "minChars": 119}`
+  — 83 Zeichen. Gemessen: Budget 100 → 83.
+- **Flaky Test `test_hunt_r7.py::test_r7_1_kaputte_db_wird_gemeldet`.** Der Test
+  patchte eine Stelle in der **Mitte** der DB-Datei; je nach Seitenlayout traf das
+  Daten- oder Indexseiten und wurde mal sofort, mal erst beim Lesen bemerkt
+  (gemessen: 1 von 30 Läufen kam bis zur Suche durch). Jetzt wird der
+  SQLite-Header zerstört — das ist immer ein `DatabaseError` beim Öffnen.
+  Nachgemessen: 12 aufeinanderfolgende Läufe grün.
+
+### Tests
+338 Tests (29 in `tests/test_hunt_r8.py`, 5 neu für R7-8), Coverage 96,86 %.
+Die R6-Tests erwarten jetzt das Tag-Format ihres Temp-Homes.
+
 ## [0.1.17] — 2026-11-22
 
 Bug-Hunt-Runde 8: 17 Befunde (2x P1, 5x P2, 10x P3) in der Hunt-Session

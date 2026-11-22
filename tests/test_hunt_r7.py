@@ -177,9 +177,13 @@ class TestR7StoreAusfall:
             store.add(f"Hetzner Port {8000 + i} Fakt {i} " + "x" * 60, source="skill",
                       origin=f"/tmp/o{i}.md")
         store.close()
+        # Header zerstoeren statt eine Stelle in der Mitte zu patchen: ein Patch in der
+        # Mitte trifft je nach Seitenlayout Daten- oder Indexseiten und wird mal sofort,
+        # mal erst beim Lesen bemerkt — der Test war dadurch flaky (gemessen: 1 von 30
+        # Laeufen kam bis zur Suche durch). Ein kaputter Header ist immer ein
+        # DatabaseError beim Oeffnen, also deterministisch.
         roh = db.read_bytes()
-        mitte = len(roh) // 2
-        db.write_bytes(roh[:mitte] + b"\xde\xad\xbe\xef" * 200 + roh[mitte + 800:])
+        db.write_bytes(b"XXXXXXXXXXXXXXX" + roh[15:])
 
         prov = Fts5MemoryProvider({"dbPath": str(db)})
 

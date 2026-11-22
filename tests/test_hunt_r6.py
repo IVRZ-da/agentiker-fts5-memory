@@ -304,7 +304,9 @@ class TestR6UnlesbaresVerzeichnis:
         (home / "skills" / "b" / "SKILL.md").write_text("# B\n\nInhalt B\n", encoding="utf-8")
         db = tmp_path / "mem.db"
         _import(home, db)
-        a_origin = "skills/a/SKILL.md"        # Skill-Origins sind relativ zum Home
+        # Fremdes Home -> Origin traegt den Home-Namen als Praefix (R7-8/R8-14): sonst
+        # kollidiert derselbe Relativpfad mit dem Default-Home.
+        a_origin = f"{home.name}/skills/a/SKILL.md"
         assert a_origin in _origins(db)
 
         gesperrt = home / "skills" / "a"
@@ -330,13 +332,14 @@ class TestR6UnlesbaresVerzeichnis:
         (home / "skills" / "b" / "SKILL.md").write_text("# B\n\nInhalt B\n", encoding="utf-8")
         db = tmp_path / "mem.db"
         _import(home, db)
-        assert "skills/b/SKILL.md" in _origins(db)
+        b_origin = f"{home.name}/skills/b/SKILL.md"
+        assert b_origin in _origins(db)
 
         import shutil
         shutil.rmtree(home / "skills" / "b")
         lauf = _import(home, db)
 
-        assert "skills/b/SKILL.md" not in _origins(db), "geloeschter Skill blieb im Index"
+        assert b_origin not in _origins(db), "geloeschter Skill blieb im Index"
         assert "1 verwaist" in lauf.stdout
 
 

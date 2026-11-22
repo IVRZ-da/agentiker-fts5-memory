@@ -177,13 +177,24 @@ eingestuft als P3-Härtung. Der Befund ist real, nur nicht der Auslöser: der sc
 Fall ist `<repo>/.git` als ROOT bei Installation nach `.git/hooks/`, und der trat auch
 in den Mini-Repos der Subagenten auf (`cwd`-Fehler in deren Messungen).
 
+## Nachtrag 0.1.18 — die offenen Punkte sind erledigt
+
+- **R7-8 (Origin-Kollision zwischen Homes)** behoben: `importer._home_tag()` stellt bei
+  einem Nicht-Default-Home dessen Verzeichnisnamen voran (`benchmark/skills/...`), das
+  Default-Home bleibt untagged — keine Migration der 2.013 Origins nötig.
+  `store._origin_ohne_home()` entfernt das Präfix vor jedem Pfadvergleich.
+  Nachmessung auf DB-Kopie: Benchmark-Lauf **`removed=0`** (vorher 1 → Inhalt
+  überschrieben), 4.920 Zeilen unter `benchmark/`, 2.016 main-Origins unverändert.
+- **`toolMaxChars` unter ~120** liefert jetzt eine Meldung, die ins Budget passt
+  (83 Zeichen bei Budget 100) statt der entkernten Form mit 119.
+- **Flaky Test** `test_hunt_r7.py:186` deterministisch: Header der DB wird zerstört
+  statt eine Stelle in der Mitte gepatcht. 12 Läufe grün.
+
 ## Offen
 
-- **R7-8 (relative Origins zwischen Homes)** bleibt offen. R8-1 fängt den Schaden ab;
-  die eigentliche Lösung ist ein Home-Tag im Origin-Key (`home=<x>/skills/...`), was
-  eine Migration aller 2.013 relativen Origins braucht. Eigene Runde.
-- **`toolMaxChars` < ~120** ist nicht einhaltbar (siehe R8-3, dokumentiert).
-- **Flaky Test** `tests/test_hunt_r7.py:186` (1 von 30 Läufen): die App verhält sich
-  korrekt (SUCHINDEX-Banner), die Assertion ist zu eng („Korruption wird immer beim
-  Öffnen erkannt"). Nicht in dieser Runde geändert, um die R7-Sicherung nicht zu
-  verwässern — Kandidat für eine gezielte Testrunde.
+Nichts aus dieser Runde. Die drei oben genannten Punkte sind in 0.1.18 erledigt.
+
+Verbleibende Beobachtung ohne Befundcharakter: die gemeinsame DB enthält nach einem
+Profil-Lauf beide Sätze (`skills/...` und `benchmark/skills/...`). Das ist gewollt —
+eine DB, getrennte Herkunft — kostet aber Platz. Wer das nicht will, setzt für das
+Profil `memory.fts5Memory.profileIsolation: true` (eigene Store-Datei pro Profil).

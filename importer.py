@@ -36,6 +36,20 @@ SKILLS_ROOT = os.path.join(HERMES_HOME, "skills")
 MAX_CHUNK = 800
 
 
+def _home_tag(home: str) -> str:
+    """Praefix fuer Origins aus einem NICHT-Default-Home; ``""`` fuer das Default-Home.
+
+    Das Default-Home bleibt untagged, damit die bestehenden relativen Origins
+    (``skills/...``) ohne Migration weiter passen. Ein fremdes Home bekommt seinen
+    Verzeichnisnamen davor (``benchmark/skills/...``), sonst kollidieren gleiche
+    Relativpfade und ein Profil-Lauf ueberschreibt den Inhalt des Default-Homes (R7-8).
+    """
+    default = os.path.dirname(os.path.dirname(DEFAULT_DB))  # ~/.hermes
+    if os.path.abspath(os.path.expanduser(home)) == os.path.abspath(os.path.expanduser(default)):
+        return ""
+    return os.path.basename(os.path.abspath(os.path.expanduser(home)).rstrip(os.sep)) or ""
+
+
 def _scan_wurzeln() -> list[str]:
     """Alle Verzeichnisse, aus denen dieser Lauf Quellen liest.
 
@@ -45,6 +59,9 @@ def _scan_wurzeln() -> list[str]:
     entfernt" fuer einen Profil-Origin).
     """
     return [os.path.dirname(MEMORIES[0]), SKILLS_ROOT]
+
+
+HOME_TAG = _home_tag(HERMES_HOME)
 
 
 def split_blocks(text: str) -> list[str]:
@@ -278,7 +295,9 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None,
         # Skill-Name steht darum in der nicht indexierten Spalte `skill`.
         scope = os.path.basename(os.path.dirname(path))
         _, _, tail = path.partition(os.sep + "skills" + os.sep)
-        origin = f"skills/{tail}" if tail else path
+        # Tag nur fuer fremde Homes (siehe _home_tag): Default bleibt "skills/..."
+        praefix = f"{HOME_TAG}/" if HOME_TAG else ""
+        origin = f"{praefix}skills/{tail}" if tail else path
         skill = skill_from_origin(origin)
         source = "skill" if path.endswith("SKILL.md") else "reference"
         if verbose:

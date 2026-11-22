@@ -182,6 +182,23 @@ def test_r8_3_list_haelt_tool_max_chars(tmp_path):
         assert len(raw) <= budget, f"budget={budget}: {len(raw)} Zeichen"
 
 
+def test_r8_3_context_unter_mindestantwort_meldet_ehrlich(tmp_path):
+    """toolMaxChars unter ~120: der Parent-Rahmen ist die Mindestantwort.
+
+    Vorher wurde die Form mit leerem Inhalt ausgeliefert (119 Zeichen bei Budget 100).
+    Jetzt eine kurze Meldung, die ins Budget passt und die Ursache nennt.
+    """
+    prov = Fts5MemoryProvider({"dbPath": str(tmp_path / "s.db"), "queryLog": False})
+    store = prov._store_instance()
+    eid = store.add("irgendein Inhalt", source="manual", origin="tool", scope="s")
+    prov._settings["toolMaxChars"] = 100
+    raw = prov.handle_tool_call("fts5_memory_context", {"id": str(eid), "span": 3})
+    assert len(raw) <= 100, f"{len(raw)} Zeichen"
+    daten = json.loads(raw)
+    assert "toolMaxChars" in daten.get("error", ""), raw
+    assert daten["minChars"] > 100
+
+
 def test_r8_5_snippet_ist_obergrenze():
     """R8-5 (P3): limit=40 lieferte 41 Zeichen, limit=1 zwei."""
     text = "kopfzeile " * 15 + "Port 8081 ist belegt " + "fuelltext " * 15
@@ -266,3 +283,79 @@ def test_r8_7_dateiname_mit_bindestrich_blockiert_nicht(tmp_path):
     _git(repo, "add", "--", "-x.py")
     proc = _commit(repo, "namen")
     assert proc.returncode == 0, f"{proc.stdout}{proc.stderr}"
+
+
+# ------------------------------------------------- R7-8: Origin-Kollision Homes
+
+def test_r8_14_gleicher_relativpfad_aus_zwei_homes_kollidiert_nicht(tmp_path):
+    """R7-8: ein Lauf im Profil ersetzte den Inhalt des Default-Homes.
+
+    Gemessen vorher: ``replace_origins`` meldete removed=1 added=1 fuer denselben
+    Pfad — der Inhalt A wurde durch B ersetzt. Mit Home-Praefix sind es zwei Origins.
+    """
+    store = Store(str(tmp_path / "k.db"))
+    home_a = "skills/creative/ascii-art/SKILL.md"
+    home_b = "benchmark/skills/creative/ascii-art/SKILL.md"
+
+    store.replace_origins({home_a: [{"content": "Inhalt aus main", "source": "skill",
+                                     "origin": home_a, "scope": "ascii-art",
+                                     "skill": "ascii-art"}]})
+    ergebnis = store.replace_origins({home_b: [{"content": "Inhalt aus benchmark",
+                                                "source": "skill", "origin": home_b,
+                                                "scope": "ascii-art",
+                                                "skill": "ascii-art"}]})
+    assert ergebnis["removed"] == 0, "Inhalt des Default-Homes wurde ueberschrieben"
+    conn = store._connect()
+    inhalt = dict(conn.execute("SELECT origin, content FROM entries").fetchall())
+    assert inhalt[home_a] == "Inhalt aus main"
+    assert inhalt[home_b] == "Inhalt aus benchmark"
+    store.close()
+
+
+def test_r8_14_skill_from_origin_erkennt_home_praefix():
+    """Die Skill-Spalte darf fuer Profil-Eintraege nicht leer bleiben."""
+    from fts5_memory.store import skill_from_origin
+    for origin in ("skills/creative/ascii-art/SKILL.md",
+                   "benchmark/skills/creative/ascii-art/SKILL.md",
+                   "/home/jo/.hermes/profiles/benchmark/skills/creative/ascii-art/SKILL.md",
+                   "skills/ascii-art/SKILL.md"):
+        assert skill_from_origin(origin) == "ascii-art", origin
+
+
+def test_r8_14_home_tag_nur_fuer_fremde_homes(tmp_path, monkeypatch):
+    """Default-Home bleibt untagged — sonst braeuchten 2.013 Origins eine Migration."""
+    from fts5_memory import importer as imp
+    from fts5_memory.store import DEFAULT_DB
+
+    def tag(home):
+        return imp._home_tag(home)
+
+    default = os.path.dirname(os.path.dirname(DEFAULT_DB))
+    assert tag(default) == ""
+    assert tag(os.path.join(default, "profiles", "benchmark")) == "benchmark"
+    assert tag(str(tmp_path / "home")) == "home"
+
+
+def test_r8_14_purge_eines_homes_laesst_das_andere_stehen(tmp_path):
+    """Ein Profil-Lauf darf die Origins des Default-Homes nicht als verwaist werten."""
+    store = Store(str(tmp_path / "p2.db"))
+    for i in range(30):
+        store.add(f"main {i}", source="skill",
+                  origin=f"skills/s{i:03d}/SKILL.md", skill=f"s{i:03d}")
+    for i in range(5):
+        store.add(f"bench {i}", source="skill",
+                  origin=f"benchmark/skills/b{i:03d}/SKILL.md", skill=f"b{i:03d}")
+    wurzel = tmp_path / "profiles" / "benchmark" / "skills"
+    keep = set()
+    for i in range(5):
+        pfad = wurzel / f"b{i:03d}"
+        pfad.mkdir(parents=True)
+        (pfad / "SKILL.md").write_text("x", encoding="utf-8")
+        keep.add(f"benchmark/skills/b{i:03d}/SKILL.md")
+    deleted = store.purge_missing_origins(keep, under=[str(wurzel)])
+    conn = store._connect()
+    main_origins = conn.execute(
+        "SELECT COUNT(DISTINCT origin) FROM entries WHERE origin LIKE 'skills/%'").fetchone()[0]
+    assert main_origins == 30, "Default-Home-Origins wurden von einem Profil-Lauf angefasst"
+    assert deleted == 0
+    store.close()

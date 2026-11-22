@@ -172,6 +172,23 @@ def _norm_pfad(pfad: str, basis: str = "") -> str:
     return os.path.abspath(p)
 
 
+def _origin_ohne_home(origin: str) -> str:
+    """Home-Praefix eines Origins entfernen: ``benchmark/skills/x/SKILL.md`` -> ``skills/x/SKILL.md``.
+
+    Origins aus dem Default-Home sind untagged (``skills/...``), damit die bestehenden
+    Eintraege keine Migration brauchen. Ein Lauf aus einem fremden Home stellt sein
+    Home-Verzeichnis voran (``benchmark/skills/...``), sonst kollidierten gleiche
+    Relativpfade: ein Profil-Lauf ersetzte den Inhalt von ``skills/<x>/SKILL.md`` aus
+    dem Default-Home (R7-8, gemessen: removed=1 added=1, Inhalt A -> B).
+
+    Absolute Pfade und Tag-freie Origins bleiben unveraendert.
+    """
+    parts = [p for p in (origin or "").replace("\\", "/").split("/") if p]
+    if len(parts) > 1 and parts[0] != "skills" and parts[1] == "skills":
+        return "/".join(parts[1:])
+    return origin
+
+
 def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
     """Liegt ``origin`` unter ``wurzel``?
 
@@ -183,7 +200,7 @@ def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
     # commonpath gegen die unnormalisierte Form und war falsch-negativ — als Wurzel eine
     # Leiche, als Sperrverzeichnis ein ungeschuetzter Origin.
     try:
-        return os.path.commonpath([_norm_pfad(origin, basis),
+        return os.path.commonpath([_norm_pfad(_origin_ohne_home(origin), basis),
                                    os.path.normpath(wurzel)]) == os.path.normpath(wurzel)
     except ValueError:
         return False
@@ -205,7 +222,12 @@ def skill_from_origin(origin: str) -> str:
     ``references`` und den Dateinamen entfernen, den Rest von hinten lesen.
     """
     parts = [p for p in (origin or "").replace("\\", "/").split("/") if p]
-    if not parts or parts[0] != "skills":
+    # ``skills`` kann hinter einem Home-Praefix stehen (``benchmark/skills/...``) oder
+    # mitten in einem absoluten Pfad (``/home/x/.hermes/skills/...``). Blind parts[0]
+    # zu pruefen liess die Skill-Spalte fuer Profil-Eintraege leer.
+    if "skills" in parts:
+        parts = parts[parts.index("skills"):]
+    else:
         return ""
     # Dateiname (letztes Segment mit Punkt) und reine Struktur-Segmente entfernen.
     segs = [p for p in parts[1:] if p != "references" and "." not in p]
