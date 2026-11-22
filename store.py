@@ -237,6 +237,10 @@ class Store:
         # Registrierte Verbindungen aller Threads: ohne diese Liste koennte close() nur
         # die eigene Verbindung schliessen und die uebrigen Handles blieben offen.
         self._all_conns: list[sqlite3.Connection] = []
+        # Besitzer-Thread je Verbindung. Hermes ruft prefetch() pro Turn aus einem neuen
+        # Thread; ohne diese Zuordnung bleibt pro Turn eine Verbindung (2 FDs) bis zum
+        # Prozessende offen. _reap_dead_threads() sammelt die Handles beendeter Threads ein.
+        self._conn_owner: dict[int, threading.Thread] = {}
         self._conn_lock = threading.Lock()
         self._migrated = False
         # Instanzwert statt Klassenkonstante: Tests und Sonderfaelle koennen eine kleinere
@@ -281,9 +285,37 @@ class Store:
                     logger.debug("fts5_memory: journal_mode nicht aenderbar (read-only?)")
             conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = conn
+            # Erst aufraeumen, dann registrieren: dieser Thread lebt per Definition und
+            # wird von _reap_dead_threads() nicht selbst eingesammelt.
+            self._reap_dead_threads()
             with self._conn_lock:
                 self._all_conns.append(conn)
+                self._conn_owner[id(conn)] = threading.current_thread()
         return conn
+
+    def _reap_dead_threads(self) -> None:
+        """Verbindungen beendeter Threads schliessen.
+
+        Hermes ruft ``prefetch()`` pro Turn aus einem frischen Thread. Jede Verbindung
+        blieb bisher in ``_all_conns``, bis der Prozess endet — gemessen 2 Dateideskriptoren
+        pro Turn (60 Turns = +120 FDs). Bei ``ulimit -n`` 4096 laeuft ein langlebiger
+        Prozess damit in EMFILE, und jede weitere Suche scheitert.
+
+        Geprueft wird gegen das Thread-Objekt, nicht gegen ``threading.get_ident()``:
+        Idents werden nach dem Ende eines Threads wiederverwendet, ein Ident-Vergleich
+        wuerde eine tote Verbindung dann faelschlich als lebendig einstufen.
+        """
+        with self._conn_lock:
+            for conn in list(self._all_conns):
+                besitzer = self._conn_owner.get(id(conn))
+                if besitzer is None or besitzer.is_alive():
+                    continue
+                self._all_conns.remove(conn)
+                self._conn_owner.pop(id(conn), None)
+                try:
+                    conn.close()
+                except sqlite3.Error:  # bereits geschlossen
+                    pass
 
     @staticmethod
     def _conn_usable(conn: sqlite3.Connection) -> bool:
@@ -976,7 +1008,7 @@ class Store:
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         try:
-            return [dict(r) for r in self._connect().execute(sql, params).fetchall()]
+            rows = [dict(r) for r in self._connect().execute(sql, params).fetchall()]
         except sqlite3.DatabaseError as exc:
             # DatabaseError ist die gemeinsame Oberklasse — nur so kommt auch
             # "database disk image is malformed" (SQLITE_CORRUPT) hier an; als
@@ -994,6 +1026,11 @@ class Store:
                            "obwohl der Index befragt wurde: %s", exc)
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
+        # Eine erfolgreiche Befragung raeumt den Alarm. Ohne das blieb ein einmaliger
+        # "database is locked" fuer den Rest des Prozesses stehen — jeder Aufrufer haette
+        # danach einen Ausfall gemeldet, den es laengst nicht mehr gibt.
+        self.last_error = None
+        return rows
 
     def list_recent(self, limit: int = 20, scope: str = "", skill: str = "") -> list[dict[str, Any]]:
         sql = "SELECT id, content, source, origin, scope, skill, created_at FROM entries"
@@ -1078,6 +1115,7 @@ class Store:
         """
         with self._conn_lock:
             conns, self._all_conns = self._all_conns, []
+            self._conn_owner.clear()
         for conn in conns:
             try:
                 conn.close()

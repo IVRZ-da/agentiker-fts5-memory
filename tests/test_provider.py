@@ -39,6 +39,17 @@ def leer(tmp_path):
     prov.shutdown()
 
 
+@pytest.fixture(autouse=True)
+def _home_grenze_neutral(monkeypatch):
+    """backup_paths() vergleicht gegen HERMES_HOME; hier liegt tmp_path selbst darin.
+
+    Mit einer kuenstlichen Home-Basis ist jeder tmp-Pfad "ausserhalb" und wird
+    deklariert. Die In-Home-Regel testet gezielt
+    tests/test_hunt_r4.py::test_r48_backup_paths_nur_ausserhalb_home.
+    """
+    monkeypatch.setattr(plugin, "_hermes_home", lambda: "/hermes-home-unter-test")
+
+
 class TestAbcVertrag:
     def test_name(self, provider):
         assert provider.name == "fts5_memory"
@@ -611,7 +622,12 @@ class TestBackupPaths:
         assert prov.backup_paths() == [os.path.abspath(os.path.join(tmp_path, "gibtsnochnicht.db"))]
 
     def test_faellt_ohne_dbpath_auf_default_zurueck(self, monkeypatch):
-        """Default-Pfad zuerst; -wal/-shm haengen am Dateisystem (seit 0.1.11).
+        """Ohne dbPath wird der Default deklariert (hier: kuenstliche Home-Basis).
+
+        Die autouse-Fixture _home_grenze_neutral setzt HERMES_HOME auf einen Pfad, der
+        den Default nicht enthaelt — deshalb gilt er als "ausserhalb" und wird gemeldet.
+        Dass der echte Default (in HERMES_HOME) NICHT doppelt deklariert wird, prueft
+        tests/test_hunt_r4.py::test_r48.
 
         Hermetisch: os.path.exists wird gepatcht, sonst haengt das Ergebnis davon ab,
         ob auf dieser Maschine gerade eine echte DB mit WAL liegt.

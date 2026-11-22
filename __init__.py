@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any, Optional
 
 try:  # als Paket geladen (Hermes)
@@ -21,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.12"
+PLUGIN_VERSION = "0.1.13"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -108,7 +109,11 @@ MAX_IDENTIFIERS = 12
 
 _IDENTIFIER_PATTERNS = (
     re.compile(r"\b[a-z0-9][a-z0-9._-]*\.service\b", re.I),
-    re.compile(r"(?:~|/)[\w./@-]{6,}\.(?:md|py|sh|json|toml|conf|yaml|env|htpasswd)"),
+    # Obergrenze 120 Zeichen: Startzeichen (~ und /) liegen selbst in der Zeichenklasse,
+    # der Regex probiert also an jedem Slash erneut einen Lauf ueber den Rest der Zeile.
+    # Unbegrenzt war das quadratisch — eine 80.000 Zeichen lange URL brauchte 9 Sekunden
+    # in on_pre_compress, das im Turn-Pfad laeuft. Pfade und URLs sind nie laenger.
+    re.compile(r"(?:~|/)[\w./@-]{6,120}\.(?:md|py|sh|json|toml|conf|yaml|env|htpasswd)"),
     re.compile(r"Port\s*[:=]?\s*(\d{2,5})\b", re.I),
 )
 
@@ -251,11 +256,30 @@ def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
             best, best_hits = pos, hits
     end = min(len(flat), best + limit)
     piece = flat[best:end].strip()
+    # Nur einen angeschnittenen Wortrest verwerfen. Vorher wurde das erste Wort pauschal
+    # entfernt — liegt der Schnitt aber auf einem Leerzeichen, ist das Wort vollstaendig
+    # und ging verloren (gemessen: "zeta" fehlte bei limit=40, obwohl es im Fenster lag).
+    # Dieselbe Ueberlegung gilt am Ende des Fensters.
     if best > 0:
-        piece = "…" + piece.split(" ", 1)[-1]
+        # Angeschnitten ist das erste Wort nur, wenn davor UND an der Schnittstelle ein
+        # Wortzeichen steht. Steht an best oder direkt davor ein Leerzeichen, beginnt dort
+        # ein vollstaendiges Wort — genau der Fall, in dem vorher "zeta" verschwand.
+        angeschnitten = not (flat[best].isspace() or flat[best - 1].isspace())
+        piece = "…" + (piece.split(" ", 1)[-1] if angeschnitten else piece)
     if end < len(flat):
-        piece = piece.rsplit(" ", 1)[0] + "…"
+        # Analog am Ende: steht hinter dem Schnitt ein Leerzeichen, ist das letzte Wort voll.
+        angeschnitten = not (flat[end].isspace() or flat[end - 1].isspace())
+        piece = (piece.rsplit(" ", 1)[0] if angeschnitten else piece) + "…"
     return piece
+
+
+def _hermes_home() -> str:
+    """HERMES_HOME-Basis: das Elternverzeichnis des Default-Store-Verzeichnisses.
+
+    Eigene Funktion, damit Tests die Grenze verschieben koennen — auf dieser Maschine
+    liegt pytest-tmp_path selbst im Home, ein fester Vergleich waere nicht hermetisch.
+    """
+    return os.path.abspath(os.path.dirname(os.path.dirname(DEFAULT_DB)))
 
 
 class Fts5MemoryProvider:
@@ -264,6 +288,10 @@ class Fts5MemoryProvider:
     def __init__(self, settings: Optional[dict[str, Any]] = None):
         self._settings = settings or _load_settings()
         self._store: Optional[Store] = None
+        # Hermes ruft prefetch() (eigener Thread) und Tool-Calls parallel; ohne Lock
+        # erzeugte der Lazy-Init in _store_instance() mehrere Store-Instanzen, jede mit
+        # eigener Schema-/Integritaetspruefung auf derselben Datei.
+        self._store_lock = threading.Lock()
         self._session_id = ""
         self._turns = 0
         self._last_hits = 0
@@ -317,6 +345,13 @@ class Fts5MemoryProvider:
                 return  # bewusst konfiguriert
             if ziel != aktuell:
                 self._settings["dbPath"] = ziel
+                # Store nicht einfach wegwerfen: sonst bleiben seine Verbindungen samt
+                # WAL-Handle offen (ein Satz pro Profilwechsel im selben Prozess).
+                if self._store is not None:
+                    try:
+                        self._store.close()
+                    except Exception as exc:  # pragma: no cover
+                        logger.debug("fts5_memory _bind_profile close: %s", exc)
                 self._store = None
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory _bind_profile: %s", exc)
@@ -439,9 +474,20 @@ class Fts5MemoryProvider:
         angelegten Store fehlt darin sogar die Tabelle ``entries``. ``-shm`` ist
         nur der Shared-Memory-Index und wird von SQLite neu aufgebaut, gehoert
         aber zur Dateifamilie.
+
+        Gemeldet wird nur, was ausserhalb ``HERMES_HOME`` liegt: ``hermes backup``
+        laeuft ohnehin ueber das ganze Home (``_iter_backup_files``), eine zusaetzliche
+        Deklaration legte die Datei als ``_external/<rel>`` ein zweites Mal ab — und
+        bei ``profileIsolation: true`` zeigte sie auf den gemeinsamen Default-Store
+        statt auf die Profil-DB, weil ``initialize()`` hier bewusst nicht laeuft.
         """
         path = os.path.abspath(os.path.expanduser(
             str(self._settings.get("dbPath") or DEFAULT_DB)))
+        home = _hermes_home()
+        if path == home or path.startswith(home + os.sep):
+            logger.debug("fts5_memory backup_paths: %s liegt in HERMES_HOME und wird "
+                         "vom normalen Home-Backup erfasst", path)
+            return []
         pfade = [path]
         for suffix in ("-wal", "-shm"):
             if os.path.exists(path + suffix):
@@ -452,9 +498,16 @@ class Fts5MemoryProvider:
     def system_prompt_block(self) -> str:
         """Bewusst klein: laeuft in jedem Turn mit."""
         try:
-            total = self._store_instance().stats()["entries"]
+            store = self._store_instance()
+            total = store.stats()["entries"]
         except Exception:
-            total = 0
+            store, total = None, 0
+        if store is not None and store.last_error:
+            # Ein gestoerter Index ist kein "nichts gespeichert". Ohne diesen Hinweis sieht
+            # eine leere Suche fuer den Agenten aus wie "dazu ist nichts bekannt" — er raet
+            # dann weiter, statt den Ausfall zu bemerken.
+            return (f"FTS5-Memory GESTOERT ({store.last_error}). Treffer der Suche sind "
+                    f"unzuverlaessig — Fakten anders pruefen.")
         if not total:
             return ""
         return (f"FTS5-Memory aktiv ({total} Eintraege). Fuer exakte Fakten (Ports, Pfade, "
@@ -491,6 +544,13 @@ class Fts5MemoryProvider:
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory prefetch: %s", exc)
             return ""
+        if store.last_error:
+            # Gestoerter Index: eine leere Trefferliste heisst hier NICHT "nichts gespeichert".
+            # Der Hinweis kostet ~25 Tokens und verhindert, dass der Agent auf einer
+            # ausgefallenen Suche weiterraet. Bewusst ohne Miss-Log-Eintrag: ein Ausfall ist
+            # keine unbeantwortete Frage und wuerde das Gold-Set verfaelschen.
+            return (f"<fts5-memory>SUCHINDEX-FEHLER: {store.last_error} — die Suche ist "
+                    f"ausgefallen, nicht leer.</fts5-memory>")
         # bm25 liefert negative Werte, kleiner = besser. minScore ist die Mindest-Relevanz:
         # 0 laesst alles durch, 1.0 nur Treffer mit -bm25 >= 1. Vorher stand hier
         # "score <= minScore" — ein positiver minScore warf damit genau die besten Treffer weg
@@ -661,14 +721,23 @@ class Fts5MemoryProvider:
                                         int(self._settings.get("maxHits", 4) or 4)),
                                     scope=str(args.get("scope", "") or ""),
                                     skill=str(args.get("skill", "") or ""))
-                if self._settings.get("queryLog", True):
+                def _log(n_treffer: int, score: float) -> None:
+                    """Loggt, was im Kontext ankommt — nicht, was die Suche gefunden hat."""
+                    if not self._settings.get("queryLog", True):
+                        return
                     try:
-                        store.log_query(query, len(hits), hits[0]["score"] if hits else 0.0,
+                        store.log_query(query, n_treffer, score,
                                         channel="tool", session_id=self._session_id)
                     except Exception as exc:  # pragma: no cover
                         logger.debug("fts5_memory log_query: %s", exc)
+
                 if not hits:
-                    return json.dumps({"results": [], "hint": "kein Treffer"}, ensure_ascii=False)
+                    _log(0, 0.0)
+                    hinweis = "kein Treffer"
+                    if store.last_error:
+                        hinweis = (f"SUCHINDEX-FEHLER: {store.last_error} — die Suche ist "
+                                   f"ausgefallen, nicht leer")
+                    return json.dumps({"results": [], "hint": hinweis}, ensure_ascii=False)
                 # Budget auch fuer das Tool: ein Volltext-Chunk kann bis 9.000 Zeichen haben,
                 # zehn Treffer waeren ~2.400 Tokens. Default: 400 Zeichen pro Treffer (Fenster
                 # an der term-dichtesten Stelle) und 6.000 Zeichen fuer die ganze Antwort.
@@ -699,9 +768,15 @@ class Fts5MemoryProvider:
                                     "scope": hit["scope"], "skill": hit.get("skill", ""),
                                     "source": hit["source"], "content": text})
                     used += size
+                # Erst hier loggen: gemeint ist, was ausgeliefert wurde, nicht was die Suche
+                # fand. Vorher standen 6 im Log bei 2 Ergebnissen im Kontext (Prefetch macht
+                # das seit 0.1.9 genauso) — das Miss-Log ist die Quelle fuer neue Gold-Fragen.
+                _log(len(results), min((r["score"] for r in results), default=0.0))
                 payload: dict[str, Any] = {"results": results,
                                            "chars": used,
                                            "omitted": max(0, len(hits) - len(results))}
+                if store.last_error:
+                    payload["warnung"] = f"SUCHINDEX-FEHLER: {store.last_error}"
                 return json.dumps(payload, ensure_ascii=False)
 
             if tool_name == "fts5_memory_context":
@@ -761,9 +836,20 @@ class Fts5MemoryProvider:
 
     # ---------------------------------------------------------------- intern
     def _store_instance(self) -> Store:
-        if self._store is None:
-            self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
-        return self._store
+        """Store lazy anlegen — mit Lock.
+
+        Hermes ruft ``prefetch()`` in einem eigenen Thread auf, waehrend Tool-Calls und
+        Hooks parallel laufen. Ohne Lock erzeugten zwoelf gleichzeitige Threads zwoelf
+        Store-Instanzen (gemessen), jede mit eigenem ``_init_schema`` auf derselben Datei.
+        Doppelt geprueft, damit der haeufige Pfad ohne Lock auskommt.
+        """
+        store = self._store
+        if store is not None:
+            return store
+        with self._store_lock:
+            if self._store is None:
+                self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
+            return self._store
 
 
 def create_provider(settings: Optional[dict[str, Any]] = None) -> Fts5MemoryProvider:

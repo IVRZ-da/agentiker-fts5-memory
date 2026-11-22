@@ -3,6 +3,53 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.13] — 2026-11-22
+
+Bug-Hunt-Runde 4: 8 Befunde (1× P1, 3× P2, 3× P3, 1× INFO). Belege in
+`BUGHUNT-2026-11-22-runde4.md`; jeder Befund wurde vor dem Fix gemessen.
+
+### Behoben
+
+- **P1: Eine SQLite-Verbindung pro Prefetch-Turn blieb bis zum Shutdown offen.**
+  `Store._connect()` registrierte jede Thread-Verbindung in `_all_conns`, freigegeben
+  wurde nur in `close()`. Hermes startet pro Prefetch einen frischen Thread, also wuchs
+  der Prozess um 2 Dateideskriptoren pro Turn (gemessen: 60 Turns → 61 Verbindungen,
+  +120 FDs; `ulimit -n` ist 4096). `_reap_dead_threads()` schließt die Handles
+  beendeter Threads jetzt beim Anlegen der nächsten Verbindung — gemessen bleiben
+  2 Verbindungen und +3 FDs. Verglichen wird über das Thread-Objekt (`is_alive()`),
+  nicht über `get_ident()`, weil Idents wiederverwendet werden.
+- **P2: `_store_instance()` ohne Lock erzeugte mehrere Stores.** Zwölf parallele
+  Threads legten zwölf Instanzen an, jede mit eigenem `_init_schema` (Migration,
+  ggf. 203 ms `integrity_check`) auf derselben Datei. Jetzt Double-Checked Locking
+  über `_store_lock`.
+- **P2: `last_error` erreichte den Agenten nie.** Der Store setzte den Alarm bei
+  Infrastrukturfehlern, aber `prefetch()`, `handle_tool_call()` und
+  `system_prompt_block()` lasen ihn nicht — ein kaputter Index sah aus wie „kein
+  Treffer". Jetzt: Reset bei erfolgreicher Suche, Warnblock im Prefetch (ohne
+  Miss-Log-Eintrag, ein Ausfall ist keine offene Frage), `hint`/`warnung` im
+  Tool-Ergebnis und eine „GESTOERT"-Zeile im System-Prompt.
+- **P2: `_snippet()` verlor ein vollständiges Wort.** Das erste Wort des Fensters
+  wurde pauschal entfernt; begann das Fenster auf einem Leerzeichen, war es
+  vollständig (gemessen: „zeta" fehlte bei limit=40). Die Kante entscheidet jetzt
+  über `flat[best]` *und* `flat[best-1]` — dieselbe Regel gilt am rechten Rand.
+- **P3: Tool-Pfad loggte Treffer vor der Budget-Kürzung.** 6 im Log, 2 im Kontext.
+  `log_query` läuft jetzt nach der Schleife mit `len(results)`; der Prefetch-Pfad
+  macht das seit 0.1.9 genauso.
+- **P3: `_bind_profile()` verwarf den alten Store ohne `close()`.** Verbindung und
+  WAL-Handle blieben offen.
+- **P3: Quadratischer Pfad-Regex in `_extract_identifiers()`.** 30.000 Zeichen in
+  einer Zeile kosteten ~1 s, 80.000 ~9 s (Turn-Blockade in `on_pre_compress`).
+  Obergrenze `{6,120}`; mehrzeilige Texte waren schon linear (508k Zeichen → 30 ms).
+- **INFO: `backup_paths()` deklarierte Pfade innerhalb HERMES_HOME doppelt** und
+  zeigte bei `profileIsolation: true` auf den gemeinsamen Store. `hermes backup`
+  läuft ohnehin über das ganze Home; gemeldet wird nur noch, was außerhalb liegt.
+
+### Tests
+
+`tests/test_hunt_r4.py` — acht Regressionstests, einer pro Befund. `tmp_path` liegt
+auf dieser Maschine in HERMES_HOME, deshalb setzt eine autouse-Fixture in
+`test_provider.py` eine künstliche Home-Basis; die In-Home-Regel prüft `test_r48`.
+
 ## [0.1.12] — 2026-11-21
 
 Bug-Hunt-Runde 3: 10 Befunde (1× P1, 4× P2, 4× P3, 1× INFO). Belege in
