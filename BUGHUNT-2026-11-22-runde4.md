@@ -22,6 +22,28 @@
 Reihenfolge: R4-1 → R4-2 (gleiche Stelle, beide Ressourcen) → R4-3 → R4-4 → R4-5..R4-8.
 Danach VERSION 0.1.13, CHANGELOG, `pytest` + Ruff-Gate, Commit.
 
+## Fix-Nachtrag (0.1.13, Commit 04c0bd7)
+
+Alle acht Befunde umgesetzt, je ein Regressionstest in `tests/test_hunt_r4.py`.
+Suite 249 Tests grün, Coverage 98 %, Ruff sauber, Pre-Commit-Gate bestanden.
+
+| # | Status | Fix | Nachmessung |
+|---|--------|-----|-------------|
+| R4-1 | gefixt | `_conn_owner` (Thread-Objekt je Verbindung) + `_reap_dead_threads()` beim Anlegen der nächsten Verbindung; `close()` räumt beides | 60 Turns: 61 → 2 Verbindungen, +120 → +3 FDs |
+| R4-2 | gefixt | Double-Checked Locking über `_store_lock` | 12 Threads an einer Barrier → genau 1 Instanz |
+| R4-3 | gefixt | `last_error = None` bei erfolgreicher Suche; Warnblock in `prefetch()`, `hint`/`warnung` im Tool, GESTOERT-Zeile im System-Prompt | nach `DROP TABLE entries_fts`: alle drei Ausgaben melden SUCHINDEX, nach Heilung schweigen sie |
+| R4-4 | gefixt | Kante entscheidet über `flat[best]` **und** `flat[best-1]`, analog rechts über `flat[end]`/`flat[end-1]` | Brute-Force limit 12..60: 0 verlorene Wörter (vorher 6) |
+| R4-5 | gefixt | `log_query` nach der Schleife mit `len(results)` und dem besten ausgelieferten Score; Miss-Pfad loggt 0 | `max_chars=420, limit=6`: Log 2, ausgeliefert 2 (vorher Log 6) |
+| R4-6 | gefixt | `self._store.close()` vor dem Verwerfen in `_bind_profile()` | alte Connection wirft nach dem Rebind `ProgrammingError` |
+| R4-7 | gefixt | `[\w./@-]{6,120}` | 30k-Zeichen-URL: 1.053 ms → ~20 ms |
+| R4-8 | INFO→gefixt | `backup_paths()` meldet nur Pfade außerhalb `_hermes_home()` | In-Home-Pfad → `[]`; Pfad außerhalb → gemeldet |
+
+Anmerkungen aus der Umsetzung: `_bind_profile()` greift nur, wenn `dbPath` noch der
+Default ist — der Rebind passiert also höchstens einmal pro Provider. Der Leak war
+damit seltener als im Befund angenommen (nur wenn der Store schon vor `initialize()`
+existierte), aber real. Und: `tmp_path` liegt auf dieser Maschine selbst in
+HERMES_HOME, deshalb setzt `test_provider.py` eine künstliche Home-Basis.
+
 ## Severity Breakdown
 
 - 🟠 **P1:** 1
