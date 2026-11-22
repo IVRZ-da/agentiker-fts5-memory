@@ -247,10 +247,14 @@ class TestSymlinkZyklus:
         root = tmp_path / "skills"
         (root / "demo").mkdir(parents=True)
         (root / "demo" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+        (root / ".archive" / "alt").mkdir(parents=True)
+        (root / ".archive" / "alt" / "SKILL.md").write_text("# Alt\n", encoding="utf-8")
         os.symlink(str(root), str(root / "demo" / "zurueck"))
 
         treffer = list(_iter_md_unter(str(root)))
 
+        # Versteckte Verzeichnisse bleiben draussen (.archive = 71 ausgemusterte Skills,
+        # die glob() frueher ebenfalls nicht indiziert hat).
         assert treffer == [str(root / "demo" / "SKILL.md")]
 
 

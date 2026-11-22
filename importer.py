@@ -179,9 +179,14 @@ def _iter_md_unter(root: str) -> Iterator[str]:
             dirnames[:] = []
             continue
         besucht.add(echt)
-        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+        # Versteckte Verzeichnisse ueberspringen: glob() tat das standardmaessig, und
+        # unter .archive/ liegen 71 ausgemusterte Skills, die sonst wieder im Index
+        # landen wuerden. Symlink-Verzeichnisse fallen raus, weil realpath schon oben
+        # gegen Zyklen schuetzt und ein Link aus dem Baum heraus fremde Inhalte zieht.
+        dirnames[:] = [d for d in dirnames
+                       if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))]
         for name in filenames:
-            if name.endswith(".md"):
+            if name.endswith(".md") and not name.startswith("."):
                 yield os.path.join(dirpath, name)
 
 
