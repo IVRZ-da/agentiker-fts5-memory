@@ -3,6 +3,81 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format: Keep a Changelog.
 Versionierung in 0.00.01-Schritten.
 
+## [0.1.14] — 2026-11-22
+
+Bug-Hunt-Runde 5: 20 Befunde (1x P1, 7x P2, 12x P3). Belege in
+`BUGHUNT-2026-11-22-runde5.md`; jeder Befund wurde vor dem Fix gemessen, jeder Fix hat
+einen Regressionstest in `tests/test_hunt_r5.py`.
+
+### Behoben
+
+**Pre-Commit-Gate (P1)**
+- R5-1: Das Secret-Gate las die Arbeitskopie statt den Index. Ein gestagter Token, der
+  im Editor wieder entfernt wurde, ging ungeprueft in den Commit (Exit 0, Token in
+  `git show :datei`). Alle Textpruefungen laufen jetzt ueber `git show :<pfad>`.
+- R5-18: Scheiterte `git diff --cached`, wurden alle Gates still uebersprungen (Exit 0,
+  keine Ausgabe). Das Gate bricht jetzt mit Fehlermeldung ab.
+
+**Store**
+- R5-2: `integrity_check(rebuild_on_failure=True)` fuehrte `rebuild` ausserhalb des
+  `try` aus. Auf einer nicht schreibbaren DB oder bei Lock starb `Store()` — kein
+  Prefetch, Tool-Fehler bei reinen Leseanfragen. Rebuild-Fehler werden jetzt als
+  `ok=False` + `detail` gemeldet; `OperationalError` (locked/readonly/disk full) gilt
+  nicht mehr als Indexkorruption. Neuer Parameter `rank` (1 = Docsize-Pruefung).
+- R5-9: Eine gescheiterte `_init_schema` schrieb beim Aufraeumen den "sauber geprueft"-
+  Stempel. Der naechste Start uebersprang `integrity_check` und lief ohne Alarm auf
+  einem leeren Index weiter. `close(write_stamp=False)` im Abbruchpfad.
+- R5-10: Eine MATCH-Query mit Treffern setzte `last_error=None` und loeschte damit den
+  `SUCHINDEX`-Alarm, obwohl der Index weiter inkonsistent war. Strukturelle Alarme
+  ueberleben jetzt eine erfolgreiche Suche.
+- R5-13: `optimize()` lief unter parallelem Zugriff in `database is locked` (nach 10 s)
+  und brach den Reindex ab, obwohl die Arbeit committet war. Jetzt Warnung +
+  `optimized: False`.
+- R5-15: `replace_origins()` glich nur die Position an, und das nur bei vorhandenem
+  `position`-Wert; ein neuer Block am Dateianfang erzeugte `(0,0,1)` statt `(0,1,2)`,
+  eine geaenderte Scope-Zuordnung wurde nie geschrieben. Position und Scope werden
+  jetzt in einem UPDATE abgeglichen, unveraenderte Laeufe bleiben schreibfrei.
+- R5-5: `dbPath` mit `~` wurde nicht expandiert (`~/x` legte ein Verzeichnis `~` im
+  Arbeitsverzeichnis an), ein Nicht-String-Wert wurde per `type()` zu `"123"`.
+- R5-14: `query_log(with_hits_only=...)` — der "Mit Treffern"-Abschnitt des
+  Miss-Reports zeigte dieselben Anfragen wie der Miss-Abschnitt (kein HAVING).
+
+**Provider**
+- R5-3: `includeSources` filterte nach `limit`. 4 memory- und 3 skill-Treffer mit
+  `maxHits=4` + `includeSources="skill"` ergaben einen leeren Prefetch. Der Filter
+  bekommt jetzt einen groesseren Suchpool.
+- R5-4: `minScore` lag auf der bm25-Rohskala (~2e-06); jeder Wert ab 0.001 filterte
+  alles weg. `minScore` ist jetzt relativ zum besten Treffer (0..1).
+- R5-12: Kein Cap fuer `limit`/`max_chars` im Tool-Pfad — 300 Eintraege ergaben 41.715
+  Zeichen in einem Ergebnis. `limit` <= 50, `max_chars` <= `toolMaxChars`.
+- R5-16: Ein einziger Treffer wurde verworfen, wenn das Token-Budget knapp war
+  (`prefetchTokens=100` -> ""). Der erste Treffer wird jetzt gekuerzt statt verworfen.
+- R5-17: `_extract_identifiers` verbrauchte das Limit an Pfaden; "Port: 5432" fehlte.
+  Ports haben jetzt Vorrang, die Schleife bricht beim Limit ab.
+- R5-19: `_chunk_text(text, 0)` lief in eine Endlosschleife.
+- Zusatz: `recall_status` zeigt nach einem leeren Prefetch keinen alten Trefferzaehler.
+
+**Importer**
+- R5-6: `--dry-run` legte eine echte DB an (69.632 Bytes, 9 Tabellen).
+- R5-7: Nur `utf-8-sig` mit `errors="replace"` — latin-1- und UTF-16-Dateien wurden zu
+  Ersatzzeichen, ohne Warnung, und waren nicht mehr auffindbar. Jetzt BOM-Erkennung,
+  latin-1-Fallback mit Warnung, Binaerdateien (NUL) werden uebersprungen.
+- R5-8: Die Quellen folgten `HERMES_HOME`, die DB nicht. Ein Lauf mit fremdem Home
+  purgte die absoluten Origins des anderen Profils (Datenverlust). `purge` ist jetzt
+  auf Origins unter dem aktiven Home begrenzt; relative `skills/...` bleiben global.
+- R5-11: `glob(recursive=True)` folgte Symlinks — eine 30-Byte-Datei wurde zu 43
+  Origins mit Pfadtiefe 82. Der Skill-Baum wird per `os.walk(followlinks=False)`
+  durchlaufen.
+- R5-20: `rotate_backups()` hatte keinen Erzeuger, es gab nie datierte Sicherungen.
+  Der Reindex legt vor dem Import `memory.db.bak-YYYYMMDD-HHMMSS` per
+  `sqlite3.Connection.backup` an; das Rotationsmuster folgt dem DB-Pfad.
+
+### Geaendert
+- `tests/test_miss_report.py` und `tests/test_provider_edges.py` enthielten zwei
+  Zusicherungen, die genau das alte Fehlverhalten festschrieben (R5-14, R5-5). Sie
+  erwarten jetzt das dokumentierte Verhalten.
+- Neu: `tests/test_hunt_r5.py` mit 22 Regressionstests (einer je Befund, drei Gegenproben).
+
 ## [0.1.13] — 2026-11-22
 
 Bug-Hunt-Runde 4: 8 Befunde (1× P1, 3× P2, 3× P3, 1× INFO). Belege in

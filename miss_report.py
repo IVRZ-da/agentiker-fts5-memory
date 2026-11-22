@@ -29,8 +29,11 @@ from store import DEFAULT_DB, Store  # noqa: E402
 def report(store: Store, days: int = 30, limit: int = 30) -> dict[str, Any]:
     """Misses und Treffer der letzten ``days`` Tage als ein Dict."""
     misses = store.query_log(limit=limit, days=days, misses_only=True)
-    treffer = store.query_log(limit=limit, days=days, misses_only=False)
-    return {"stats": store.query_log_stats(), "misses": misses, "hits": treffer}
+    # Die Treffer-Liste braucht nur_with_hits: sonst enthaelt sie dieselben Null-Treffer
+    # wie die Miss-Liste (gemessen: deckungsgleiche Abschnitte im Report).
+    treffer = store.query_log(limit=limit, days=days, with_hits_only=True)
+    return {"days": days, "stats": store.query_log_stats(),
+            "misses": misses, "hits": treffer}
 
 
 def _zeile(entry: dict[str, Any]) -> str:
@@ -51,6 +54,9 @@ def render(data: dict[str, Any]) -> str:
                   f"({stats['share_without_hits']} %), "
                   f"{stats['first']} .. {stats['last']} "
                   f"(Rollover bei {stats['max_rows']})")
+    # Der Zeitraum oben ist der des GESAMTEN Logs. Die Listen darunter sind gefiltert —
+    # ohne diese Zeile las sich "--days 7" wie ein wirkungsloser Schalter.
+    zeilen.append(f"Gefiltert: letzte {data.get('days', 30)} Tage")
     zeilen.append("")
     zeilen.append("Ohne jeden Treffer — hier fehlt Wissen oder Wortlaut:")
     if data["misses"]:

@@ -227,7 +227,11 @@ class Store:
     """
 
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = db_path or DEFAULT_DB
+        roh = db_path or DEFAULT_DB
+        # expanduser hier, nicht beim Aufrufer: "~/mymem/memory.db" aus der Config landete
+        # sonst als Verzeichnis "~" unter dem Arbeitsverzeichnis (gemessen), waehrend
+        # backup_paths() den expandierten Pfad nannte.
+        self.db_path = roh if roh == ":memory:" else os.path.expanduser(str(roh))
         # Letzter Infrastrukturfehler der Suche (None = alles gut). Ein kaputter Index
         # sieht sonst fuer den Aufrufer genauso aus wie "keine Treffer".
         self.last_error: Optional[str] = None
@@ -255,7 +259,9 @@ class Store:
         except Exception:
             # Migration/Setup gescheitert: die bereits geoeffnete Verbindung darf nicht
             # als Leck zurueckbleiben (ResourceWarning, offenes WAL-Handle).
-            self.close()
+            # OHNE Stempel: der beschreibt sonst den kaputten Zustand als "geprueft" und
+            # der naechste Start ueberspringt integrity_check().
+            self.close(write_stamp=False)
             raise
 
     # ---------------------------------------------------------------- intern
@@ -283,7 +289,13 @@ class Store:
                     # read-only DB (Restore, Verify, Read-Replica): im vorhandenen
                     # Journal-Modus weiterarbeiten, statt den Store zu verweigern.
                     logger.debug("fts5_memory: journal_mode nicht aenderbar (read-only?)")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            try:
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                # Ein nicht setzbares Tuning-Pragma darf den Store nicht verweigern.
+                # Achtung: das macht die Datei noch nicht read-only-tauglich — im
+                # WAL-Modus braucht schon das Oeffnen Schreibzugriff auf die -shm.
+                logger.debug("fts5_memory: synchronous nicht setzbar (read-only?)")
             self._local.conn = conn
             # Erst aufraeumen, dann registrieren: dieser Thread lebt per Definition und
             # wird von _reap_dead_threads() nicht selbst eingesammelt.
@@ -669,9 +681,11 @@ class Store:
                     continue
                 rows = self._rows_for(
                     [{**item, "origin": item.get("origin") or origin} for item in items], now)
-                have = {row[0] for row in conn.execute(
-                    "SELECT hash FROM entries WHERE origin=? AND source IN "
-                    "('memory','user','skill','reference')", (origin,))}
+                bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "")
+                           for row in conn.execute(
+                               "SELECT hash, position, scope FROM entries WHERE origin=? AND source IN "
+                               "('memory','user','skill','reference')", (origin,))}
+                have = set(bestand)
                 # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
                 # _rows_for(); eine zusaetzliche Spalte (position) hat den festen Index
                 # 6 sonst still auf `content` verschoben.
@@ -687,16 +701,21 @@ class Store:
                     before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
                     self._insert_rows(conn, neu)
                     added += conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - before
-                # Positionen der unveraenderten Chunks angleichen: sie werden nicht neu
-                # eingefuegt, behalten also ihre alte position (0 aus der Migration), und
-                # neighbors() bliebe fuer Bestandsdaten dauerhaft unscharf. Der
-                # position<>-Filter macht den Lauf danach wieder schreibfrei.
-                verschoben = [(row[5], origin, row[-1], row[5])
-                              for row in rows if row[-1] in have and row[5] is not None]
+                # Position und Scope angleichen.
+                # Position, weil ein neuer Block am Dateianfang sonst auf 0 landet und die
+                # alten Positionen stehen bleiben (gemessen: A,X,B -> 0,0,1; neighbors()
+                # liefert dort das falsche Umfeld). Scope, weil eine geaenderte Zuordnung
+                # bei gleichem Inhalt denselben Hash hat und damit nie geschrieben wurde.
+                # Nur echte Abweichungen: ein unveraenderter Lauf schreibt null Zeilen.
+                soll = {row[-1]: (row[5] if row[5] is not None else 0, row[3] or "")
+                        for row in rows}
+                verschoben = [(pos, scope, origin, h)
+                              for h, (pos, scope) in soll.items()
+                              if h in bestand and bestand[h] != (pos, scope)]
                 if verschoben:
                     conn.executemany(
-                        "UPDATE entries SET position=? WHERE origin=? AND hash=? "
-                        "AND position<>?", verschoben)
+                        "UPDATE entries SET position=?, scope=? WHERE origin=? AND hash=?",
+                        verschoben)
             # Origins, die es noch gibt, aber die jetzt null Chunks liefern (Datei auf
             # "nur Ueberschriften" geschrumpft, geleert, oder alle Chunks gefiltert):
             # sie fehlen in `mapping` und wuerden von purge_missing_origins() als
@@ -712,11 +731,18 @@ class Store:
                     removed += cur.rowcount or 0
         return {"added": added, "removed": removed}
 
-    def purge_missing_origins(self, keep: set[str]) -> int:
+    def purge_missing_origins(self, keep: set[str], under: str = "") -> int:
         """Loescht importierte Eintraege, deren Quelldatei es nicht mehr gibt.
 
         Nur Quellen, die der Importer kontrolliert (memory/user/skill/reference); Eintraege
         aus dem Tool (``origin="tool"``, ``source="manual"``) bleiben unberuehrt.
+
+        ``under`` schraenkt das Loeschen auf Origins ein, die zu diesem Home gehoeren.
+        Ohne die Grenze loescht ein Lauf mit fremdem HERMES_HOME den Bestand des anderen
+        Profils: die Quellen folgen HERMES_HOME, die keep-Liste enthaelt dann nur die
+        eigenen Pfade, und die absoluten Pfade des anderen Home gelten als "geloescht"
+        (gemessen: 2 Eintraege -> 2, die fremden weg). Relative Origins (``skills/...``)
+        bleiben loeschbar, weil sie bewusst home-unabhaengig sind.
         """
         conn = self._connect()
         if not keep:
@@ -732,6 +758,11 @@ class Store:
             "SELECT DISTINCT origin FROM entries WHERE source IN "
             "('memory','user','skill','reference')")]
         weg = [o for o in known if o and o not in keep and o not in self.PROTECTED_ORIGINS]
+        if under:
+            wurzel = os.path.abspath(os.path.expanduser(under)) + os.sep
+            weg = [o for o in weg
+                   if not os.path.isabs(o)
+                   or os.path.abspath(os.path.expanduser(o)).startswith(wurzel)]
         if not weg:
             return 0
         deleted = 0
@@ -751,8 +782,17 @@ class Store:
         Komplettkopie der Datei.
         """
         conn = self._connect()
-        conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('optimize')")
-        conn.commit()
+        try:
+            conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('optimize')")
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            # Ein paralleler Schreiber haelt die DB. Die Segmente bleiben dann stehen,
+            # verloren geht nichts — der Reindex soll deswegen nicht als Fehler enden
+            # (gemessen: 'database is locked' nach 10 s Wartezeit, Arbeit war committet).
+            logger.warning("optimize uebersprungen (paralleler Zugriff): %s", exc)
+            self._stats_cache = None
+            return {"busy": None, "log_frames": None, "checkpointed": None,
+                    "freelist_pages": None, "vacuumed": False, "optimized": False}
         busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         pages = conn.execute("PRAGMA page_count").fetchone()[0] or 0
         free = conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
@@ -769,7 +809,7 @@ class Store:
                 logger.warning("VACUUM uebersprungen (paralleler Zugriff): %s", exc)
         self._stats_cache = None
         return {"busy": busy, "log_frames": log_frames, "checkpointed": checkpointed,
-                "freelist_pages": free, "vacuumed": vacuumed}
+                "freelist_pages": free, "vacuumed": vacuumed, "optimized": True}
 
     def integrity_check(self, rebuild_on_failure: bool = False,
                         rank: bool = True) -> dict[str, Any]:
@@ -793,6 +833,7 @@ class Store:
             if not fremde_transaktion:
                 conn.commit()
 
+        pruefbar = True
         try:
             # rank=1 ist Pflicht: ohne das Flag prueft FTS5 nur die interne Struktur und
             # merkt nicht, wenn eine Zeile aus `entries` im Rueckindex fehlt (gemessen —
@@ -804,6 +845,12 @@ class Store:
                          (1 if rank else 0,))
             _commit()
             ok, detail = True, "ok"
+        except sqlite3.OperationalError as exc:
+            # locked / readonly / "disk full" sind keine Aussage ueber den Index. Frueher
+            # galt jeder DatabaseError als Korruption, der Rebuild lief los und riss den
+            # Store mit: Store() warf 'attempt to write a readonly database', obwohl der
+            # Kommentar oben read-only ausdruecklich unterstuetzt (gemessen).
+            ok, detail, pruefbar = True, f"nicht pruefbar: {type(exc).__name__}: {exc}", False
         except sqlite3.DatabaseError as exc:
             ok, detail = False, f"{type(exc).__name__}: {exc}"
             # Auch fuer search() sichtbar machen: ein inkonsistenter Index liefert dort
@@ -812,19 +859,24 @@ class Store:
             # und der Ausfall ist unsichtbar, bis jemand den Cron-Log liest.
             self.last_error = f"SUCHINDEX: {detail}"
         rebuilt = False
-        if not ok and rebuild_on_failure:
-            conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
-            _commit()
-            rebuilt = True
-            self._stats_cache = None
-            try:  # nach dem Rebuild ist die Aussage "kaputt" nicht mehr aktuell
+        if not ok and pruefbar and rebuild_on_failure:
+            try:
+                conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
+                _commit()
+                rebuilt = True
+                self._stats_cache = None
+                # nach dem Rebuild ist die Aussage "kaputt" nicht mehr aktuell
                 conn.execute("INSERT INTO entries_fts(entries_fts, rank) VALUES('integrity-check', 1)")
                 _commit()
                 ok, detail = True, "rebuilt-ok"
                 self.last_error = None  # der Ausfall ist behoben, kein Alarm mehr noetig
-            except sqlite3.DatabaseError as exc:
+            except sqlite3.Error as exc:
+                # Der Index bleibt kaputt — aber der Store bleibt benutzbar und der
+                # Befund steht in last_error, statt als Exception im Aufrufer zu landen.
+                ok = False
                 detail = f"rebuild fehlgeschlagen: {type(exc).__name__}: {exc}"
-        return {"ok": ok, "detail": detail, "rebuilt": rebuilt}
+                self.last_error = f"SUCHINDEX: {detail}"
+        return {"ok": ok, "detail": detail, "rebuilt": rebuilt, "checked": pruefbar}
 
     # ------------------------------------------------------------- Miss-Log
     # Wie viele Suchanfragen behalten werden. 5.000 Zeilen sind bei einem Turn pro
@@ -862,7 +914,8 @@ class Store:
             conn.commit()
 
     def query_log(self, limit: int = 20, days: int = 30,
-                  misses_only: bool = False) -> list[dict[str, Any]]:
+                  misses_only: bool = False,
+                  with_hits_only: bool = False) -> list[dict[str, Any]]:
         """Haeufigste Anfragen der letzten ``days`` Tage, gruppiert nach Query und Kanal.
 
         ``score_best``/``score_worst`` sind bm25-Werte des Top-Treffers (negativer =
@@ -878,7 +931,13 @@ class Store:
                "FROM query_log WHERE created_at >= ? ")
         if misses_only:
             sql += "AND hits=0 "
-        sql += "GROUP BY query, channel ORDER BY leer DESC, n DESC LIMIT ?"
+        sql += "GROUP BY query, channel "
+        if with_hits_only:
+            # Ohne HAVING standen Anfragen, die nie einen Treffer hatten, auch im
+            # "Mit Treffern"-Abschnitt des Reports (gemessen: dieselben Zeilen in beiden
+            # Listen). miss_report trennt die Abschnitte jetzt ueber diesen Filter.
+            sql += "HAVING SUM(hits) > 0 "
+        sql += "ORDER BY leer DESC, n DESC LIMIT ?"
         return [dict(r) for r in conn.execute(sql, (grenze, int(limit)))]
 
     def query_log_stats(self) -> dict[str, Any]:
@@ -1026,10 +1085,13 @@ class Store:
                            "obwohl der Index befragt wurde: %s", exc)
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
-        # Eine erfolgreiche Befragung raeumt den Alarm. Ohne das blieb ein einmaliger
-        # "database is locked" fuer den Rest des Prozesses stehen — jeder Aufrufer haette
-        # danach einen Ausfall gemeldet, den es laengst nicht mehr gibt.
-        self.last_error = None
+        # Eine erfolgreiche Befragung raeumt einen *transienten* Alarm (ein einmaliges
+        # "database is locked" soll nicht fuer den Rest des Prozesses stehen bleiben).
+        # Ein struktureller Befund bleibt: "SUCHINDEX" kommt von integrity_check und
+        # wird nur durch einen erfolgreichen Rebuild widerrufen. Vorher loeschte jede
+        # Suche mit Treffern die Warnung, obwohl der Index weiter inkonsistent war.
+        if self.last_error and not self.last_error.startswith("SUCHINDEX"):
+            self.last_error = None
         return rows
 
     def list_recent(self, limit: int = 20, scope: str = "", skill: str = "") -> list[dict[str, Any]]:
@@ -1102,7 +1164,7 @@ class Store:
         row = self._connect().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
 
-    def close(self) -> None:
+    def close(self, write_stamp: bool = True) -> None:
         """Schliesst ALLE Verbindungen dieses Stores, nicht nur die des Aufrufers.
 
         Die Connections liegen thread-lokal. Hermes ruft prefetch() und Tool-Calls aus
@@ -1112,6 +1174,11 @@ class Store:
 
         Der Aufruf ist fuer den Shutdown gedacht. Ein Thread, der danach weiterarbeitet,
         holt sich in ``_connect()`` eine neue Verbindung.
+
+        ``write_stamp=False`` fuer den Abbruchpfad: der Stempel behauptet "sauber
+        beendet, Index geprueft". Schreibt ihn eine gescheiterte Initialisierung,
+        ueberspringt der naechste Start integrity_check() und arbeitet mit einem leeren
+        Index weiter, ohne Alarm (gemessen).
         """
         with self._conn_lock:
             conns, self._all_conns = self._all_conns, []
@@ -1125,4 +1192,5 @@ class Store:
             self._local.conn = None
         # Nach dem Schliessen ist die WAL gecheckpointet bzw. geloescht — erst jetzt
         # stimmt der Fingerabdruck fuer "sauber beendet".
-        self._write_stamp()
+        if write_stamp:
+            self._write_stamp()

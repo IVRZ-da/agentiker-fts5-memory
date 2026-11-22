@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.13"
+PLUGIN_VERSION = "0.1.14"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -106,31 +106,45 @@ DELEGATION_ORIGIN = "delegation"
 SESSION_ORIGIN = "session"
 MAX_DELEGATION_CHARS = 4000   # mehr landet nicht im Index, sonst kippt ein Turn den Store
 MAX_IDENTIFIERS = 12
+# Obergrenze fuer limit im Tool-Pfad: ohne sie liefert limit=100000 den ganzen Index.
+TOOL_LIMIT_MAX = 50
 
+# Reihenfolge = Wertigkeit. Der Port steht vorn, weil MAX_IDENTIFIERS sonst von
+# zwoelf Pfaden aufgebraucht wird und genau der Fakt fehlt, fuer den das Plugin gebaut
+# ist (gemessen: 12 Pfade + 4 Units + "Port: 5432" -> 5432 nicht enthalten).
 _IDENTIFIER_PATTERNS = (
+    re.compile(r"Port\s*[:=]?\s*(\d{2,5})\b", re.I),
     re.compile(r"\b[a-z0-9][a-z0-9._-]*\.service\b", re.I),
     # Obergrenze 120 Zeichen: Startzeichen (~ und /) liegen selbst in der Zeichenklasse,
     # der Regex probiert also an jedem Slash erneut einen Lauf ueber den Rest der Zeile.
     # Unbegrenzt war das quadratisch — eine 80.000 Zeichen lange URL brauchte 9 Sekunden
     # in on_pre_compress, das im Turn-Pfad laeuft. Pfade und URLs sind nie laenger.
     re.compile(r"(?:~|/)[\w./@-]{6,120}\.(?:md|py|sh|json|toml|conf|yaml|env|htpasswd)"),
-    re.compile(r"Port\s*[:=]?\s*(\d{2,5})\b", re.I),
 )
 
 
 def _extract_identifiers(text: str, limit: int = MAX_IDENTIFIERS) -> list[str]:
-    """Bezeichner aus Freitext: Units, Dateipfade, Ports — die Sorte Fakt, die man nachschlaegt."""
+    """Bezeichner aus Freitext: Ports, Units, Dateipfade — die Sorte Fakt, die man nachschlaegt.
+
+    Bricht beim Erreichen von ``limit`` ab, statt erst alle Muster zu sammeln und dann zu
+    schneiden: sonst verbrauchen die zahlreichsten Treffer (Pfade) das Budget.
+    """
     gefunden: list[str] = []
     for muster in _IDENTIFIER_PATTERNS:
+        if len(gefunden) >= limit:
+            break
         for m in muster.finditer(text or ""):
             wert = m.group(1) if m.re.groups else m.group(0)
             if wert and wert not in gefunden:
                 gefunden.append(wert)
+                if len(gefunden) >= limit:
+                    break
     return gefunden[:limit]
 
 
 def _chunk_text(text: str, size: int = 1200) -> list[str]:
     """An Zeilengrenzen in Bloecke von hoechstens ``size`` Zeichen schneiden."""
+    size = max(1, int(size))  # size<=0 liess die while-Schleife endlos laufen
     bloecke, aktuell = [], ""
     for zeile in (text or "").splitlines(keepends=True):
         if aktuell and len(aktuell) + len(zeile) > size:
@@ -172,6 +186,10 @@ def _load_settings() -> dict[str, Any]:
         if isinstance(section, dict):
             for key, value in section.items():
                 if key not in cfg or value is None:
+                    continue
+                if key == "dbPath" and not isinstance(value, str):
+                    # type(str)(123) machte daraus "123" und legte eine DB im CWD an.
+                    logger.warning("fts5_memory: dbPath=%r ignoriert (kein String)", value)
                     continue
                 ziel = type(DEFAULTS[key])
                 try:
@@ -517,6 +535,7 @@ class Fts5MemoryProvider:
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """BM25-Suche mit hartem Budget. Leerer String = kein Kontext, keine Tokens."""
         if not self._settings.get("enabled", True):
+            self._last_hits = 0   # recall_status darf keinen alten Stand weiterzeigen
             return ""
         # Alle Settings-Konvertierungen in EINEM try: vorher standen prefetchTokens und
         # minScore ausserhalb, ein YAML-Wert wie "400 Tokens" warf damit ValueError in
@@ -530,6 +549,7 @@ class Fts5MemoryProvider:
             logger.warning("fts5_memory: prefetch-Settings unbrauchbar (%s) — Defaults", exc)
             budget_tokens, limit, min_score, snippet = 400, 4, 0.0, 400
         if budget_tokens <= 0:
+            self._last_hits = 0
             return ""
         try:
             # Antworttyp-Regel (0.1.6): die Frage nach einem Port oder einer systemd-Unit
@@ -537,50 +557,74 @@ class Fts5MemoryProvider:
             # mit Zahl bzw. `.service` im Block stehen. Kostet 0 Tokens, nur etwas SQLite-
             # Arbeit — gemessen +2 Fragen ohne Verlust (88er-Gold-Set).
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
+            include = str(self._settings.get("includeSources") or "").strip()
+            allowed = {s.strip() for s in include.split(",") if s.strip()}
+            # Der Quellenfilter wird NACH der Suche angewendet. Ohne groesseren Pool waeren
+            # die besten `limit` Treffer fremder Quellen und die Antwort leer, obwohl
+            # passende Eintraege existieren (gemessen: 4x memory + 3x skill, maxHits=4,
+            # includeSources="skill" -> prefetch "").
+            pool = limit * 3 if kind else limit
+            if allowed:
+                pool = max(pool, limit * 8)
             store = self._store_instance()
-            hits = store.search(query, limit=limit * 3 if kind else limit)
+            hits = store.search(query, limit=pool)
             if kind:
-                hits = prefer_answer_type(kind, hits)[:limit]
+                hits = prefer_answer_type(kind, hits)
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory prefetch: %s", exc)
+            self._last_hits = 0
             return ""
         if store.last_error:
             # Gestoerter Index: eine leere Trefferliste heisst hier NICHT "nichts gespeichert".
             # Der Hinweis kostet ~25 Tokens und verhindert, dass der Agent auf einer
             # ausgefallenen Suche weiterraet. Bewusst ohne Miss-Log-Eintrag: ein Ausfall ist
             # keine unbeantwortete Frage und wuerde das Gold-Set verfaelschen.
+            self._last_hits = 0
             return (f"<fts5-memory>SUCHINDEX-FEHLER: {store.last_error} — die Suche ist "
                     f"ausgefallen, nicht leer.</fts5-memory>")
-        # bm25 liefert negative Werte, kleiner = besser. minScore ist die Mindest-Relevanz:
-        # 0 laesst alles durch, 1.0 nur Treffer mit -bm25 >= 1. Vorher stand hier
-        # "score <= minScore" — ein positiver minScore warf damit genau die besten Treffer weg
-        # und behielt die schlechten.
-        if min_score > 0:
-            hits = [h for h in hits if -h["score"] >= min_score]
-        include = str(self._settings.get("includeSources") or "").strip()
-        if include:
-            allowed = {s.strip() for s in include.split(",") if s.strip()}
+        # minScore ist RELATIV zum besten Treffer (0..1): bm25 liefert Rohwerte um 1e-6,
+        # ein absoluter Schwellwert wie 1.0 war damit unerreichbar und schaltete den
+        # Recall komplett ab (gemessen: 0.001 -> 0 Treffer, 0.0 -> 184 Zeichen).
+        # 0 laesst alles durch, 1.0 nur den besten Treffer.
+        if min_score > 0 and hits:
+            bester = min(h["score"] for h in hits)   # bm25: negativer = besser
+            if bester:
+                hits = [h for h in hits if (h["score"] / bester) >= min_score]
+        if allowed:
             hits = [h for h in hits if h["source"] in allowed]
+        hits = hits[:limit]
         # Kein Early-Return bei 0 Treffern: der Miss ist der wichtigste Eintrag im
         # Log, aus ihm waechst das Gold-Set. Die Schleife unten laeuft dann leer,
         # `gezeigt` bleibt 0 und wird trotzdem geloggt.
-        budget_chars = budget_tokens * 4
+        schluss = "</fts5-memory>"
+        # Die Schliesszeile und der Zeilenumbruch davor kosten auch Zeichen
+        # (gemessen: Budget 40 -> 50 Zeichen im Block).
+        budget_chars = budget_tokens * 4 - len(schluss) - 1
         try:
             terms = query_terms(query)
         except Exception:  # pragma: no cover - defensiv
             terms = []
-        lines, used = ["<fts5-memory>"], len("<fts5-memory>")
+        lines, gezeigt = ["<fts5-memory>"], 0
+        used = len("<fts5-memory>") + 1
         for hit in hits:
             # Label bewusst aus scope/source, NICHT aus skill: der Skill-Name ist laenger
             # ("ivory-green" statt "references") und kostet im 400-Token-Budget messbar
             # Recall (86,7 % -> 84,4 %). Im Tool-Output steht skill weiterhin drin.
             label = hit.get("scope") or hit.get("source") or "memory"
             line = f"- [{label}] {_snippet(hit['content'], snippet, terms)}"
-            if used + len(line) + 1 > budget_chars:
+            rest = budget_chars - used - 1
+            if len(line) > rest:
+                # Der erste Treffer wird gekuerzt statt verworfen: sonst ist die Antwort
+                # leer, obwohl ein Fakt da ist (gemessen: prefetchTokens=100 -> '').
+                # Ab dem zweiten Treffer gilt das Budget hart.
+                if not gezeigt and rest > 60:
+                    lines.append(line[:rest - 1] + "…")
+                    used += len(lines[-1]) + 1
+                    gezeigt = 1
                 break
             lines.append(line)
             used += len(line) + 1
-        gezeigt = len(lines) - 1
+            gezeigt += 1
         # Miss-Log NACH allen Kuerzungen — auch dem Token-Budget. Vorher stand es
         # davor und zaehlte Treffer, die nie im Kontext ankamen (gemessen: Log 4,
         # Block 2). Aus dieser Statistik wird das Gold-Set gebaut.
@@ -595,7 +639,7 @@ class Fts5MemoryProvider:
         if not gezeigt:
             self._last_hits = 0
             return ""
-        lines.append("</fts5-memory>")
+        lines.append(schluss)
         self._last_hits = gezeigt
         return "\n".join(lines)
 
@@ -715,10 +759,12 @@ class Fts5MemoryProvider:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
                 query = str(args.get("query", ""))
+                # Obergrenze: ohne sie zieht limit=100000 den ganzen Index in den Kontext
+                # (gemessen: 300 Eintraege -> 41.715 Zeichen, Default-Budget ist 6000).
+                limit = max(1, min(self._int_arg(
+                    args, "limit", int(self._settings.get("maxHits", 4) or 4)), TOOL_LIMIT_MAX))
                 hits = store.search(query,
-                                    limit=self._int_arg(
-                                        args, "limit",
-                                        int(self._settings.get("maxHits", 4) or 4)),
+                                    limit=limit,
                                     scope=str(args.get("scope", "") or ""),
                                     skill=str(args.get("skill", "") or ""))
                 def _log(n_treffer: int, score: float) -> None:
@@ -744,8 +790,10 @@ class Fts5MemoryProvider:
                 terms = query_terms(query)
                 snippet_chars = self._int_arg(
                     args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
-                budget = self._int_arg(
-                    args, "max_chars", int(self._settings.get("toolMaxChars", 6000) or 6000))
+                budget_max = int(self._settings.get("toolMaxChars", 6000) or 6000)
+                # max_chars ist eine Obergrenze, keine Freikarte: gemessen lieferte
+                # max_chars=1e9 den kompletten Index in einem Ergebnis.
+                budget = max(200, min(self._int_arg(args, "max_chars", budget_max), budget_max))
                 results: list[dict[str, Any]] = []
                 used = 0
                 for hit in hits:

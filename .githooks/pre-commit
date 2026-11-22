@@ -48,44 +48,83 @@ def run(cmd: list[str], timeout: int = 600) -> tuple[int, str]:
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
+def run_bytes(cmd: list[str], timeout: int = 600) -> tuple[int, bytes]:
+    """Wie run(), aber binaer: fuer ``git show`` (Inhalt kann Nicht-UTF-8 sein)."""
+    try:
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, b""
+    return proc.returncode, proc.stdout
+
+
+def staged_text(path: Path) -> str | None:
+    """Inhalt der Datei *aus dem Index*, nicht aus dem Arbeitsbaum.
+
+    Committet wird der Index. Vorher las das Gate ``path.read_text()`` — also die
+    Datei auf der Platte. Wer eine Datei stagt und danach im Editor bereinigt, bekam
+    ein "ok" fuer einen Inhalt, der nie in den Commit geht (gemessen: Token gestagt,
+    Arbeitsdatei auf ``x = 1`` gesetzt -> Exit 0, Token trotzdem im Commit).
+    """
+    try:
+        rel = path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return None
+    code, out = run_bytes(["git", "show", f":{rel}"])
+    if code != 0:
+        return None
+    return out.decode("utf-8", "replace")
+
+
 def staged_files() -> list[Path]:
     code, out = run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"])
-    return [ROOT / line for line in out.splitlines() if line.strip()] if code == 0 else []
+    if code != 0:
+        # Frueher wurde daraus eine leere Liste: alle Gates liefen danach ueber null
+        # Dateien und der Commit ging ungeprueft durch (gemessen: Kopie ohne .git ->
+        # exit 0 ohne jede Ausgabe). Ein kaputtes Repo darf nicht wie "nichts zu tun"
+        # aussehen.
+        raise SystemExit(f"PRE-COMMIT: git diff --cached fehlgeschlagen ({code}): {out[-500:]}")
+    return [ROOT / line for line in out.splitlines() if line.strip()]
 
 
 def check_secrets(files: list[Path], errors: list[str]) -> None:
     for path in files:
-        if not path.is_file() or path.suffix in {".db", ".png", ".jpg", ".ico"}:
+        if path.suffix in {".db", ".png", ".jpg", ".ico"}:
             continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = staged_text(path)
+        if text is None:
             continue
         for pattern, label in SECRET_PATTERNS:
             if re.search(pattern, text):
-                errors.append(f"Secret-Verdacht ({label}) in {path.relative_to(ROOT)}")
+                errors.append(f"Secret-Verdacht ({label}) in {_rel(path)}")
 
 
 def check_conflicts(files: list[Path], errors: list[str]) -> None:
     for path in files:
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = staged_text(path)
+        if text is None:
             continue
         if CONFLICT.search(text):
-            errors.append(f"Merge-Conflict-Marker in {path.relative_to(ROOT)}")
+            errors.append(f"Merge-Conflict-Marker in {_rel(path)}")
+
+
+def _rel(path: Path) -> str:
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:  # pragma: no cover - Pfad ausserhalb des Repos
+        return str(path)
 
 
 def check_syntax(files: list[Path], errors: list[str]) -> None:
     for path in files:
-        if path.suffix != ".py" or not path.is_file():
+        if path.suffix != ".py":
+            continue
+        text = staged_text(path)
+        if text is None:
             continue
         try:
-            ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            ast.parse(text)
         except SyntaxError as exc:
-            errors.append(f"Syntaxfehler in {path.relative_to(ROOT)}:{exc.lineno}: {exc.msg}")
+            errors.append(f"Syntaxfehler in {_rel(path)}:{exc.lineno}: {exc.msg}")
 
 
 def ruff_binary() -> str | None:

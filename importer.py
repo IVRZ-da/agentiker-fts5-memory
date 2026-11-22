@@ -18,7 +18,6 @@ Aufruf:
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import re
 import sys
@@ -135,15 +134,55 @@ def _split_long(text: str, max_chars: int) -> list[str]:
 
 
 def _lies(path: str) -> str:
-    """Liest eine Datei als UTF-8 und schliesst das Handle sicher.
+    """Liest eine Datei als Text und schliesst das Handle sicher.
 
     Frueher stand hier ``open(path).read()`` ohne ``with``: das Handle blieb bis zum
     GC offen. Bei einem Reindex-Lauf ueber ~1900 Dateien sammelt das Deskriptoren.
+
+    Encoding-Kette statt ``errors="replace"``: eine latin-1- oder UTF-16-Datei wurde
+    vorher stumm zu Ersatzzeichen bzw. NUL-Bytes, die Fakten waren danach nicht mehr
+    auffindbar, und der Lauf meldete trotzdem OK (gemessen: "Kaese" 0 Treffer, kein
+    stderr). Binärinhalt (NUL) wird uebersprungen statt indiziert.
     """
-    # utf-8-sig entfernt ein BOM: sonst beginnt der erste Chunk mit U+FEFF und steht
-    # in jedem Snippet unsichtbar vor dem Text.
-    with open(path, encoding="utf-8-sig", errors="replace") as handle:
-        return handle.read()
+    with open(path, "rb") as handle:
+        roh = handle.read()
+    # BOM zuerst: UTF-16-Text besteht zur Haelfte aus NUL-Bytes und wuerde von der
+    # Binaerpruefung darunter sonst verworfen.
+    if roh.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return roh.decode("utf-16", "replace")
+    # NUL-Pruefung VOR dem Dekodieren: 0x00 ist gueltiges UTF-8, ein Binaerblock kam
+    # sonst als Text mit NULs durch und fiel erst im Index auf.
+    if roh.count(b"\x00") > max(1, len(roh) // 100):
+        print(f"  WARNUNG: {path}: Binaerinhalt (NUL) — nicht indiziert", file=sys.stderr)
+        return ""
+    try:
+        # utf-8-sig entfernt ein BOM: sonst beginnt der erste Chunk mit U+FEFF und steht
+        # in jedem Snippet unsichtbar vor dem Text.
+        return roh.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    print(f"  WARNUNG: {path}: kein UTF-8, als latin-1 gelesen", file=sys.stderr)
+    return roh.decode("latin-1")
+
+
+def _iter_md_unter(root: str) -> Iterator[str]:
+    """Alle ``*.md`` unter ``root`` — ohne Symlink-Zyklen.
+
+    ``glob(recursive=True)`` folgt Symlinks. Ein Link zurueck auf den Skills-Root liess
+    den Import dieselbe Datei unter immer laengeren Pfaden neu indizieren (gemessen:
+    eine 30-Byte-Datei -> 43 Origins, Pfadtiefe 82).
+    """
+    besucht: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        echt = os.path.realpath(dirpath)
+        if echt in besucht:
+            dirnames[:] = []
+            continue
+        besucht.add(echt)
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            if name.endswith(".md"):
+                yield os.path.join(dirpath, name)
 
 
 def iter_sources(verbose: bool = False, seen: set[str] | None = None,
@@ -180,12 +219,14 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None,
             yield {"content": block, "source": source, "origin": path,
                    "scope": f"{scope}:{i}", "skill": ""}
 
-    skill_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "SKILL.md"), recursive=True))
+    skill_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT)
+                         if os.path.basename(p) == "SKILL.md")
     # Das "**" zwischen references und *.md ist Pflicht: Referenzen liegen auch in
-    # Unterordnern (real z.B. ivory-green/references/deployment-workflow/*.md) —
-    # 140 Dateien, die das flache Muster nie importiert hat.
-    ref_files = sorted(glob.glob(os.path.join(SKILLS_ROOT, "**", "references", "**", "*.md"),
-                                 recursive=True))
+    # Unterordnern (real z.B. ivory-green/references/deployment-workflow/*.md) — 140
+    # Dateien, die das flache Muster nie importiert hat. SKILL.md unter references/
+    # steht schon in skill_files und wuerde sonst zweimal geliefert.
+    ref_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT)
+                       if "references" in p.split(os.sep) and os.path.basename(p) != "SKILL.md")
     for path in skill_files + ref_files:
         # scope bleibt der Ordnername (bei references also "references"): er steht im
         # FTS5-Index und wirkt als Ranking-Anker. Ihn auf den Skill-Namen umzuschreiben
@@ -212,7 +253,7 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None,
                    "scope": scope, "skill": skill}
 
 
-def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
+def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = False,
                reconcile: bool = True) -> dict:
     """Importiert den Bestand und haelt ihn deckungsgleich mit den Quelldateien.
 
@@ -231,6 +272,8 @@ def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
         return {"dry_run": True, "candidates": len(items), "unique": would,
                 "by_source": by_source, "origins": len({i["origin"] for i in items})}
 
+    assert store is not None  # der Trockenlauf ist oben zurueckgekehrt
+
     by_origin: dict[str, list[dict]] = {}
     for item in items:
         by_origin.setdefault(item["origin"], []).append(item)
@@ -244,7 +287,7 @@ def import_all(store: Store, dry_run: bool = False, verbose: bool = False,
         # unlesbare Datei steht nicht in by_origin, existiert aber weiter. Mit
         # set(by_origin) wuerde purge sie als geloescht werten und ihren kompletten
         # Index-Anteil entfernen (bis zum naechsten erfolgreichen Lauf).
-        stale = store.purge_missing_origins(seen | set(by_origin))
+        stale = store.purge_missing_origins(seen | set(by_origin), under=HERMES_HOME)
     else:  # pragma: no cover - nur fuer Altvergleiche
         result = {"added": store.add_many(items), "removed": 0}
         stale = 0
@@ -269,22 +312,27 @@ def main() -> int:
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
+    if args.dry_run:
+        # Ohne Store: dessen Konstruktion legt Datei, Schema, Trigger und .fts-check an
+        # (gemessen: 69.632 Bytes, 9 Tabellen fuer einen "nur mal schauen"-Lauf).
+        # import_all liefert im Trockenlauf vor jedem Store-Zugriff zurueck.
+        result = import_all(None, dry_run=True, verbose=args.verbose)
+        print(f"DRY-RUN: {result['candidates']} Kandidaten, {result['unique']} eindeutig")
+        for k, v in sorted(result["by_source"].items()):
+            print(f"  {k:12s} {v}")
+        return 0
+
     store = Store(args.db)
     try:
-        result = import_all(store, dry_run=args.dry_run, verbose=args.verbose)
-        if args.dry_run:
-            print(f"DRY-RUN: {result['candidates']} Kandidaten, {result['unique']} eindeutig")
-            for k, v in sorted(result["by_source"].items()):
-                print(f"  {k:12s} {v}")
-        else:
-            stats = result["stats"]
-            print(f"importiert: {result['added']} neu, {result['removed']} ersetzt, "
-                  f"{result['stale']} verwaist entfernt "
-                  f"({result['candidates']} Kandidaten aus {result['origins']} Quellen)")
-            print(f"Bestand: {stats['entries']} Eintraege, {stats['db_bytes'] / 1024:.0f} KB, "
-                  f"Stand {stats['last_indexed']}")
-            for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1]):
-                print(f"  {k:12s} {v}")
+        result = import_all(store, verbose=args.verbose)
+        stats = result["stats"]
+        print(f"importiert: {result['added']} neu, {result['removed']} ersetzt, "
+              f"{result['stale']} verwaist entfernt "
+              f"({result['candidates']} Kandidaten aus {result['origins']} Quellen)")
+        print(f"Bestand: {stats['entries']} Eintraege, {stats['db_bytes'] / 1024:.0f} KB, "
+              f"Stand {stats['last_indexed']}")
+        for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1]):
+            print(f"  {k:12s} {v}")
     finally:
         # Ohne finally blieb bei einem Fehler (disk full, database is locked) die
         # WAL-Verbindung offen.

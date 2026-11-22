@@ -228,4 +228,6 @@ class TestHuntRegressionen:
         assert cfg["maxHits"] == DEFAULTS["maxHits"]
         assert cfg["snippetChars"] == 200, "ein float mit ganzem Wert ist konvertierbar"
         assert cfg["enabled"] is False, "der String 'false' ist als False gemeint"
-        assert cfg["dbPath"] == "42"
+        # R5-5: dbPath wird NICHT mehr per type() konvertiert. int 42 wurde zu "42" und
+        # legte damit eine DB-Datei "42" im Arbeitsverzeichnis an.
+        assert cfg["dbPath"] == DEFAULTS["dbPath"]

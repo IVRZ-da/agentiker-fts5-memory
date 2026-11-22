@@ -28,7 +28,10 @@ class TestReport:
         assert daten["stats"]["without_hits"] == 2
         assert [e["query"] for e in daten["misses"]] == ["gibts nicht"]
         assert daten["misses"][0]["n"] == 2
-        assert {e["query"] for e in daten["hits"]} == {"gibts nicht", "Port 3002"}
+        # R5-14: der "Mit Treffern"-Abschnitt darf keine Anfragen ohne Treffer zeigen.
+        # Vorher stand "gibts nicht" in beiden Listen (gleiche WHERE-Klausel, kein HAVING).
+        assert {e["query"] for e in daten["hits"]} == {"Port 3002"}
+        assert "Gefiltert: letzte 30 Tage" in miss_report.render(daten)
         text = miss_report.render(daten)
         assert "2 ohne Treffer" in text and "gibts nicht" in text
         s.close()
