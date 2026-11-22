@@ -17,6 +17,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".hermes", "fts5_memory", "memory.db")
 
+# Schutz gegen Massenloeschung durch einen Lauf mit falschen Quellen (fremdes
+# HERMES_HOME, halb restaurierter Baum). Geprueft wird der Anteil der bekannten
+# Origins einer Scan-Wurzel, der noch in ``keep`` steht. Unterhalb der Schwelle wird
+# die Wurzel nicht aufgeraeumt. 0.5 heisst: die Haelfte muss noch da sein; einzelne
+# geloeschte Skills (typisch > 95 % verbleibend) laufen unveraendert durch.
+MIN_KEEP_ANTEIL = 0.5
+# Unter so wenigen bekannten Origins ist der Anteil statistisch wertlos.
+MIN_BESTAND_FUER_ANTEIL = 20
+
 # Wird in PRAGMA user_version geschrieben, nachdem Schema und Migrationen durch sind.
 # Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
 SCHEMA_VERSION = 3
@@ -948,6 +957,34 @@ class Store:
         known = [row[0] for row in conn.execute(
             "SELECT DISTINCT origin FROM entries WHERE source IN "
             "('memory','user','skill','reference')")]
+        # Anteilspruefung gegen Massenloeschung. Der leer-Guard oben greift nur bei
+        # EXAKT null Quellen einer Wurzel; ein halb restaurierter Baum mit einem
+        # einzigen Skill besteht ihn (gemessen: 1 von 231 Skills -> deleted=23.927).
+        # Derselbe Effekt bei fremdem HERMES_HOME: relative Origins werden gegen die
+        # fremde Wurzel aufgeloest, nur 14 % gelten als "bekannt", und 88,9 % des
+        # Bestands wird geloescht (gemessen: 23.983 -> 2.667 Zeilen, deleted=21.316).
+        # Deshalb: steht fuer eine Wurzel nur ein kleiner Teil der dort bekannten
+        # Origins noch in keep, ist der LAUF verdaechtig, nicht der Bestand.
+        verdaechtig: list[tuple[str, int, int, float]] = []
+        for w in wurzeln:
+            drin = [o for o in known if o and _unter_pfad(o, w, basis)]
+            if len(drin) < MIN_BESTAND_FUER_ANTEIL:
+                continue
+            bleibt = sum(1 for o in drin if _norm_pfad(o, basis) in bekannt)
+            anteil = bleibt / len(drin)
+            if anteil < MIN_KEEP_ANTEIL:
+                verdaechtig.append((w, bleibt, len(drin), anteil))
+        if verdaechtig:
+            for w, bleibt, gesamt, anteil in verdaechtig:
+                logger.warning(
+                    "fts5_memory: nur %d von %d bekannten Origins unter %s stehen noch "
+                    "in keep (%.1f %%) — diese Wurzel wird NICHT aufgeraeumt. Stimmt "
+                    "das HERMES_HOME? Fuer ein gewolltes Gross-Loeschen "
+                    "min_keep_anteil senken.", bleibt, gesamt, w, anteil * 100)
+            weggefallen = {w for w, *_ in verdaechtig}
+            wurzeln = [w for w in wurzeln if w not in weggefallen]
+        if not wurzeln:
+            return 0
         weg = []
         for origin in known:
             if not origin or origin in self.PROTECTED_ORIGINS:

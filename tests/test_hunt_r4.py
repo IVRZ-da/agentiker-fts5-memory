@@ -148,10 +148,13 @@ def test_r44_snippet_verliert_kein_wort():
         best, ende = _fenster(text, limit, "theta")
         aus = _snippet(text, limit, ["theta"])
         assert "theta" in aus, f"limit={limit}: Suchwort fehlt in {aus!r}"
-        for wort in text.split():
-            start = text.find(wort)
-            if start >= best and start + len(wort) <= ende:
-                assert wort in aus, f"limit={limit}: {wort!r} lag im Fenster, fehlt in {aus!r}"
+        # Die Fenstergrenze ist seit R8 zwei Zeichen schmaler: die Ellipsen muessen in
+        # snippetChars hineinpassen (Obergrenze der Ausgabe). Geprueft wird deshalb die
+        # eigentliche Zusicherung — kein angeschnittenes Wort in der Ausgabe.
+        for wort in aus.replace("…", " ").split():
+            assert wort in text.split(), \
+                f"limit={limit}: angeschnittenes Wort {wort!r} in {aus!r}"
+        assert len(aus) <= limit, f"limit={limit}: {len(aus)} Zeichen ausgegeben"
 
 
 def test_r45_tool_log_zaehlt_ausgelieferte_treffer(tmp_path):

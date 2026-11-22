@@ -1,5 +1,81 @@
 # Changelog
 
+## [0.1.17] — 2026-11-22
+
+Bug-Hunt-Runde 8: 17 Befunde (2x P1, 5x P2, 10x P3) in der Hunt-Session
+`067db38c-2c0`, jeder P1/P2 selbst nachgemessen. Runde 7 hatte 389 Zeilen Fix-Code
+hinterlassen — diese Runde jagt zuerst diesen Code, und drei der fuenf P1/P2-Befunde
+sitzen genau darin.
+
+### Behoben
+- **R8-1 (P1) `purge_missing_origins` loeschte 88,9 % des Bestands bei fremdem
+  `HERMES_HOME`.** Die DB-Origins sind relativ (`skills/...`, 2.013 von 2.015), werden
+  gegen die gemeinsame Scan-Wurzel aufgeloest und haben keinen Home-Tag. Ein Lauf mit
+  dem Profil-Home (`benchmark`, 87 statt 231 Skills) relativiert alle DB-Origins gegen
+  die FREMDE Wurzel, findet in `keep` nur die dort vorhandenen Dateien und wertet den
+  Rest als geloescht. Gemessen auf DB-Kopie: **23.983 -> 2.667 Zeilen, deleted=21.316**.
+  Neu: Anteilspruefung je Wurzel (`MIN_KEEP_ANTEIL = 0.5`) — steht weniger als die
+  Haelfte der dort bekannten Origins noch in `keep`, wird die Wurzel nicht aufgeraeumt
+  (Warnung mit HERMES_HOME-Hinweis). Nachmessung: fremdes Home **deleted=0**,
+  teilrestaurierter Baum **deleted=0**, legitimes Loeschen einer Kategorie laeuft
+  (deleted=2.138).
+- **R8-2 (P1) Die Teststufe prueft den Arbeitsbaum, nicht den Index.** Dieselbe
+  Fehlerklasse, die R6/R7 fuer Secret-Gate und Ruff geschlossen haben; die Teststufe
+  wurde nicht mitgezogen. Gemessen: Index `mod.py` = `x = 2`, Arbeitsbaum `x = 1`,
+  pytest gruen, Commit **exit 0**, im Commit steht `x = 2`. Umgekehrt blockierte eine
+  nach `git add` geloeschte Datei einen korrekten Commit. Jetzt wird der Index per
+  `git checkout-index -a --prefix=<tmp>/` exportiert und dort getestet; nachgemessen:
+  `FAILED tests/test_mod.py::test_x - assert 2 == 1`, exit 1.
+- **R8-3 (P2) Zeichenbudget rechnete in Rohzeichen, ausgeliefert wird JSON.**
+  `_cap_rows` kuerzte auf `platz - 1` Zeichen, `fts5_memory_context` zog pauschal
+  45 + 91/Eintrag ab. Escaping machte daraus bis zum Doppelten: **12.175 Zeichen bei
+  Budget 6.000** (`\x01` -> `\u0001`), **10.044** bei `context` (5000 `"`). Neu:
+  `_kuerze_zeile()` bisektiert auf der JSON-Laenge, `_kuerze_json()` misst die fertige
+  Antwort. Nachmessung: 5.999 / 1.000 / 5.995 / 5.893 — alle innerhalb.
+- **R8-4 (P2) Secret-Gate blind fuer `sk-proj-`, `sk-ant-` und unquoted `.env`.**
+  `sk-[A-Za-z0-9]{20,}` brach am ersten Bindestrich ab. Gemessen: `OPENAI_API_KEY=sk-proj-<40>`
+  und `PASSWORD=<21 Zeichen, unquoted>` wurden mit **exit 0 committet**. Muster jetzt
+  `sk-[A-Za-z0-9_-]{20,}` plus unquoted-Zuweisung (`(?im)`), `gh[pousr]_`. 6/6
+  Angriffsfälle gefangen, 6/6 legitime Konstrukte unauffaellig.
+- **R8-5 (P2) `decode_source`-Fallback war fail-open.** `utf-8/replace` machte aus
+  ungueltigen Bytes U+FFFD, `ast.parse` gelang, und eine Datei, die CPython nicht
+  importieren kann, ging in den Commit (gemessen: Cookie `utf-8` + `\xe4`, exit 0).
+  Der Code-Kommentar behauptete „fail-closed wie vorher". Jetzt `IndexUnlesbar` mit
+  klarer Meldung.
+- **R8-6 (P2) `ruff --stdin-filename` als getrenntes Argument.** clap parste einen
+  Dateinamen mit fuehrendem `-` als Option; der Commit war dauerhaft blockiert und die
+  Usage-Ausgabe erschien als „ruff-Befund". Jetzt `--stdin-filename=<pfad>`.
+- **R8-7 (P3) `ROOT` kam aus `__file__`.** Korrekt nur in `.githooks/`; nach
+  `cp pre-commit .git/hooks/` war `parent.parent` das `.git`-Verzeichnis und **jeder
+  Commit mit einer .py** blockiert (4x „Index-Inhalt nicht lesbar"). Jetzt
+  `git rev-parse --show-toplevel`.
+- **R8-8 (P3) `leer`-Guard griff erst bei exakt null Quellen.** Ein halb
+  restaurierter Baum mit einem Skill loeschte die uebrigen 23.927 Zeilen; durch die
+  Anteilspruefung aus R8-1 mit abgedeckt.
+- **R8-9 (P3)** Index-Unlesbar erzeugte vier identische Fehlerzeilen (Dedupe);
+  `git diff --check`-Fehler wurden als „Whitespace" etikettiert (exit 2 = Befund,
+  alles andere = git-Fehler).
+- **R8-10 (P3)** `check_versions` las den Arbeitsbaum statt den Index (Warnung
+  widersprach dem Commit). Jetzt ueber `staged_text()`.
+- **R8-11 (P3)** `ast.parse` bei NUL-Bytes meldete `lineno=None`.
+- **R8-12 (P3)** `_snippet` lieferte `limit + 1` Zeichen. Markierungen zaehlen jetzt
+  gegen `snippetChars`; Opferreihenfolge: rechte Ellipse, dann letztes Wort — nie ein
+  Zeichen mitten im Wort.
+- **R8-13 (P3)** Der Ausfall-Banner trug den vollen DB-Pfad (501 Zeichen bei
+  `prefetchTokens=40`). Pfad auf `~` gekuerzt, Fehlertext auf 120 Zeichen gedeckelt.
+
+### Bewusst nicht geaendert
+- **`snippetChars` unter ~120** (z.B. `toolMaxChars: 100`): der Parent-Eintrag mit
+  `id`/`source`/`scope`/`skill` ist die Mindestantwort und kostet ~119 Zeichen. Unter
+  dieser Grenze kann das Tool keine sinnvolle Antwort liefern — gemessen 119 statt 100.
+  Dokumentiert statt weggekuerzt, weil eine leere Antwort schlechter waere.
+- **R7-8 (relative Origins zwischen Homes) bleibt offen.** R8-1 faengt den Schaden
+  (Massenloeschung) ab; die eigentliche Loesung ist ein Home-Tag im Origin-Key und
+  braucht eine Migration aller 2.013 relativen Origins. Eigene Runde.
+
+### Tests
+333 Tests (20 neu in `tests/test_hunt_r8.py`), Coverage 96,69 %.
+
 ## [0.1.16] — 2026-11-22
 
 Bug-Hunt-Runde 7: 17 Befunde (2x P1, 3x P2, 12x P3), alle in der Hunt-Session

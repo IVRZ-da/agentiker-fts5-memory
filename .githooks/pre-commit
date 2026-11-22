@@ -26,24 +26,53 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+def _repo_root() -> Path:
+    """Wurzel des Repos, in das committet wird.
+
+    Vorher ``Path(__file__).resolve().parent.parent``: das stimmt nur, solange der Hook
+    in ``.githooks/`` liegt. Nach ``cp pre-commit .git/hooks/`` ist parent.parent das
+    ``.git``-Verzeichnis selbst, alle git-Aufrufe liefen mit ``cwd=<repo>/.git`` und der
+    Hook las den Index relativ zum falschen Verzeichnis (gemessen: jeder Commit mit einer
+    .py blockiert, 4x "Index-Inhalt nicht lesbar", exit 1).
+    """
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                              cwd=Path.cwd(), capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise SystemExit("PRE-COMMIT: Repo-Wurzel nicht bestimmbar (git rev-parse)")
+
+
+ROOT = _repo_root()
 COVERAGE_MIN = 90
 PYTEST_TIMEOUT = 900
+SCHLUESSEL = r"api[_-]?key|secret|token|passwd|password|access[_-]?key|client[_-]?secret"
 SECRET_PATTERNS = [
-    (r"(?i)\b(api[_-]?key|secret|token|passwd|password)\s*[:=]\s*['\"][A-Za-z0-9_\-]{16,}", "moeglicher Secret-Wert"),
-    (r"ghp_[A-Za-z0-9]{30,}", "GitHub-Token"),
-    (r"sk-[A-Za-z0-9]{20,}", "OpenAI-artiger Key"),
+    # quoted Zuweisung
+    (rf"(?i)\b({SCHLUESSEL})\s*[:=]\s*['\"][A-Za-z0-9_\-]{{16,}}", "moeglicher Secret-Wert"),
+    # unquoted Zuweisung (klassische .env-Zeile): OPENAI_API_KEY=sk-proj-...
+    (rf"(?im)^[ \\t]*(?:export[ \\t]+)?({SCHLUESSEL})[ \\t]*[:=][ \\t]*[A-Za-z0-9_\-]{{16,}}[ \\t]*$",
+     "moeglicher Secret-Wert (unquoted)"),
+    (r"gh[pousr]_[A-Za-z0-9]{30,}", "GitHub-Token"),
+    # sk-proj-, sk-svcacct-, sk-ant-api03- gehoeren zum Format; das alte Muster
+    # [A-Za-z0-9]{20,} brach am ersten Bindestrich ab und fand den Key nie
+    # (gemessen: sk-proj-<40x A> mit exit 0 committet).
+    (r"sk-[A-Za-z0-9_-]{20,}", "OpenAI-artiger Key"),
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "Private Key"),
     (r"(?i)bearer\s+[A-Za-z0-9\-._~+/]{30,}", "Bearer-Token"),
 ]
 CONFLICT = re.compile(r"^(<{7}|={7}|>{7})( |$)", re.M)
 
 
-def run(cmd: list[str], timeout: int = 600) -> tuple[int, str]:
+def run(cmd: list[str], timeout: int = 600, cwd: Path | None = None) -> tuple[int, str]:
     try:
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, cwd=cwd or ROOT, capture_output=True, text=True,
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, f"Timeout nach {timeout}s: {' '.join(cmd)}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
@@ -91,12 +120,17 @@ def staged_text(path: Path) -> str:
         raise IndexUnlesbar(f"{rel}: git show exit {code}")
     # PEP 263: eine gueltige latin-1-Datei wurde durch utf-8/replace zum angeblichen
     # Syntaxfehler und blockierte den Commit (False Positive). decode_source liest das
-    # Coding-Cookie. Bei kaputtem Cookie bleibt der verlustbehaftete Fallback, dann
-    # meldet das Syntax-Gate den Fehler - fail-closed wie vorher.
+    # Coding-Cookie. Schlaegt das fehl, ist die Datei fuer CPython nicht importierbar -
+    # dann wird abgebrochen. Der fruehere verlustbehaftete Fallback war FAIL-OPEN:
+    # ungueltige Bytes wurden U+FFFD, ast.parse gelang, und die kaputte Datei ging mit
+    # exit 0 in den Commit (gemessen: Cookie utf-8 + latin-1-Bytes, python3 -c "import"
+    # wirft SyntaxError, Hook meldet "ok").
     try:
         return importlib.util.decode_source(out)
-    except (SyntaxError, UnicodeDecodeError, LookupError):
-        return out.decode("utf-8", "replace")
+    except (SyntaxError, UnicodeDecodeError, LookupError) as exc:
+        raise IndexUnlesbar(
+            f"{rel}: Quelltext nicht dekodierbar ({type(exc).__name__}) — "
+            f"CPython kann die Datei nicht importieren") from exc
 
 
 def staged_or_error(path: Path, errors: list[str]) -> str | None:
@@ -104,7 +138,11 @@ def staged_or_error(path: Path, errors: list[str]) -> str | None:
     try:
         return staged_text(path)
     except IndexUnlesbar as exc:
-        errors.append(f"Index-Inhalt nicht lesbar ({exc}) — Commit abgebrochen")
+        # Jedes Gate ruft staged_or_error erneut: ohne Dedupe stand dieselbe Zeile
+        # viermal in der Ausgabe (gemessen).
+        msg = f"Index-Inhalt nicht lesbar ({exc}) — Commit abgebrochen"
+        if msg not in errors:
+            errors.append(msg)
         return None
 
 
@@ -184,7 +222,8 @@ def check_syntax(files: list[Path], errors: list[str]) -> None:
         try:
             ast.parse(text)
         except SyntaxError as exc:
-            errors.append(f"Syntaxfehler in {_rel(path)}:{exc.lineno}: {exc.msg}")
+            # NUL-Bytes liefern lineno=None (Commit korrekt blockiert, Diagnose kaputt)
+            errors.append(f"Syntaxfehler in {_rel(path)}:{exc.lineno or '?'}: {exc.msg}")
 
 
 def ruff_binary() -> str | None:
@@ -212,9 +251,13 @@ def check_ruff(files: list[Path], errors: list[str], warnings: list[str]) -> Non
         if text is None:
             continue
         try:
-            proc = subprocess.run([binary, "check", "--no-cache", "--stdin-filename",
-                                   _rel(path), "-"], input=text, capture_output=True,
-                                  text=True, cwd=ROOT, timeout=120)
+            # "--stdin-filename=" mit Gleichheitszeichen: als getrenntes Argument parst
+            # clap einen Dateinamen mit fuehrendem "-" als Option (gemessen: -x.py ->
+            # "unexpected argument", ruff exit 2, echter Lint-Befund unerreichbar).
+            proc = subprocess.run([binary, "check", "--no-cache",
+                                   f"--stdin-filename={_rel(path)}", "-"],
+                                  input=text, capture_output=True, text=True,
+                                  cwd=ROOT, timeout=120)
         except subprocess.TimeoutExpired:
             errors.append(f"ruff Timeout bei {_rel(path)}")
             continue
@@ -231,18 +274,39 @@ def check_tests_and_coverage(errors: list[str], warnings: list[str]) -> None:
     """
     if not (ROOT / "tests").is_dir():
         return
-    code, _ = run([sys.executable, "-c", "import pytest_cov"])
-    if code != 0:
-        warnings.append("pytest-cov fehlt — Coverage-Gate uebersprungen (pip install pytest-cov)")
-        code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x",
-                         "--no-header", "-p", "no:warnings"], timeout=PYTEST_TIMEOUT)
+    # Getestet wird der INDEX, nicht der Arbeitsbaum — committet wird der Index.
+    # Vorher lief pytest gegen die Platte: ein gestagter Fehler, den der Editor danach
+    # behoben hatte, war unsichtbar (gemessen: Index x=2, Arbeitsbaum x=1, Tests gruen,
+    # exit 0, Commit enthielt x=2), und umgekehrt blockierte eine nach `git add`
+    # geloeschte Datei einen inhaltlich korrekten Commit (ModuleNotFoundError, exit 1).
+    with tempfile.TemporaryDirectory(prefix="fts5-precommit-") as tmp:
+        # Der Export muss in ein Verzeichnis namens wie das Paket: conftest.py setzt
+        # PLUGINS_ROOT in sys.path und die Tests importieren ``fts5_memory``. Ohne die
+        # Ebene scheitert die Sammlung mit ModuleNotFoundError (im Selbsttest gemessen).
+        ziel = Path(tmp) / ROOT.name
+        code, out = run(["git", "checkout-index", "-a", f"--prefix={ziel}{os.sep}"])
         if code != 0:
-            errors.append(f"pytest fehlgeschlagen:\n{out[-1500:]}")
-        return
+            errors.append(f"Index-Export fuer die Teststufe fehlgeschlagen "
+                          f"(exit {code}):\n{out[-800:]}")
+            return
+        if not (ziel / "tests").is_dir():
+            warnings.append("tests/ liegt nicht im Index — Teststufe uebersprungen")
+            return
+        code, _ = run([sys.executable, "-c", "import pytest_cov"], cwd=ziel)
+        if code != 0:
+            warnings.append("pytest-cov fehlt — Coverage-Gate uebersprungen "
+                            "(pip install pytest-cov)")
+            code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x",
+                             "--no-header", "-p", "no:warnings"],
+                            timeout=PYTEST_TIMEOUT, cwd=ziel)
+            if code != 0:
+                errors.append(f"pytest fehlgeschlagen:\n{out[-1500:]}")
+            return
 
-    code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x", "--no-header",
-                     "-p", "no:warnings", "--cov=.", "--cov-report=term-missing",
-                     f"--cov-fail-under={COVERAGE_MIN}"], timeout=PYTEST_TIMEOUT)
+        code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x", "--no-header",
+                         "-p", "no:warnings", "--cov=.", "--cov-report=term-missing",
+                         f"--cov-fail-under={COVERAGE_MIN}"],
+                        timeout=PYTEST_TIMEOUT, cwd=ziel)
     total = next((line for line in out.splitlines() if line.startswith("TOTAL")), "")
     if code == 124:
         errors.append(f"pytest/Coverage: {out} (Tests blockieren oder zu langsam)")
@@ -253,23 +317,24 @@ def check_tests_and_coverage(errors: list[str], warnings: list[str]) -> None:
 
 
 def check_versions(warnings: list[str]) -> None:
+    """Versionsstaende aus dem INDEX lesen, nicht aus dem Arbeitsbaum.
+
+    Vorher wurde die Platte gelesen: ein nach dem Stagen geaenderter Versionsstand
+    warnte vor einer Divergenz, die im Commit gar nicht existierte (gemessen).
+    """
     versions = {}
-    pyproject = ROOT / "pyproject.toml"
-    plugin_yaml = ROOT / "plugin.yaml"
-    changelog = ROOT / "CHANGELOG.md"
-    if pyproject.is_file():
-        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.M)
+    for name, muster in (
+        ("pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
+        ("plugin.yaml", r"^version:\s*(\S+)"),
+        ("CHANGELOG.md", r"^##\s*\[([0-9]+\.[0-9]+\.[0-9]+)\]"),
+    ):
+        try:
+            text = staged_text(ROOT / name)
+        except IndexUnlesbar:
+            continue
+        match = re.search(muster, text, re.M)
         if match:
-            versions["pyproject.toml"] = match.group(1)
-    if plugin_yaml.is_file():
-        match = re.search(r"^version:\s*(\S+)", plugin_yaml.read_text(encoding="utf-8"), re.M)
-        if match:
-            versions["plugin.yaml"] = match.group(1).strip("\"'")
-    if changelog.is_file():
-        match = re.search(r"^##\s*\[([0-9]+\.[0-9]+\.[0-9]+)\]",
-                          changelog.read_text(encoding="utf-8"), re.M)
-        if match:
-            versions["CHANGELOG.md"] = match.group(1)
+            versions[name] = match.group(1).strip("\"'")
     if len(set(versions.values())) > 1:
         warnings.append("Versionen laufen auseinander: "
                         + ", ".join(f"{k}={v}" for k, v in versions.items()))
@@ -289,8 +354,12 @@ def main() -> int:
     check_versions(warnings)
 
     code, out = run(["git", "diff", "--cached", "--check"])
-    if code != 0:
+    # Echte Whitespace-Befunde liefern exit 2, nicht 1 (gemessen). Alles andere ist ein
+    # git-Fehler und gehoert nicht unter "Whitespace/EOF-Probleme".
+    if code in (1, 2) and out:
         errors.append(f"Whitespace/EOF-Probleme:\n{out}")
+    elif code != 0:
+        errors.append(f"git diff --cached --check fehlgeschlagen (exit {code}):\n{out[-800:]}")
 
     # Kein is_file(): das prueft den ARBEITSBAUM. Eine gestagte .py, die dort fehlt
     # (nach `git add` geloescht oder verschoben), liess die Teststufe komplett

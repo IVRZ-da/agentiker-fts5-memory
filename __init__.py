@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.16"
+PLUGIN_VERSION = "0.1.17"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -258,28 +258,56 @@ def _cap_rows(rows: list[dict[str, Any]], budget: int) -> tuple[list[dict[str, A
     # gar nicht gezaehlt (gemessen: chars 4783 / Antwort 4829 bei 20 Eintraegen).
     grenze = max(1, budget - 64)
     for row in rows:
-        size = len(json.dumps(row, ensure_ascii=False)) + 1
+        size = _json_len(row) + 1
         if gekappt and used + size > grenze:
             break
-        if not gekappt and size > grenze:
-            # Die Reserve ist der JSON-Rahmen DIESER Zeile ohne content (id, source,
-            # origin, scope, skill, created_at, Schluessel). Die feste 80 war kleiner
-            # als jeder reale Rahmen (gemessen 260-330): das Budget wurde um 180-276
-            # Zeichen ueberschritten.
-            rahmen = len(json.dumps({k: v for k, v in row.items() if k != "content"},
-                                    ensure_ascii=False)) + 2
-            platz = grenze - used - rahmen
-            if platz <= 40:
-                # Der Rahmen allein sprengt das Budget. Dann NICHT content kuerzen (das
-                # ist nicht die Ursache) - der Eintrag wird weggelassen.
+        if used + size > grenze:
+            # Platz ist da, nur nicht fuer DIESEN Inhalt: bisektieren statt abschneiden.
+            # Das frueher benutzte platz = grenze - used - rahmen war die Rohzeichen-
+            # Grenze; JSON-Escaping machte daraus bis zum Doppelten bis Sechsfachen.
+            row = _kuerze_zeile(row, grenze - used)
+            size = _json_len(row) + 1
+            if used + size > grenze or not row.get("content"):
+                # Auch mit leerem content passt die Zeile nicht (Rahmen zu gross) oder
+                # der Inhalt waere komplett weg - dann lieber gar kein Eintrag.
                 break
-            row = dict(row)
-            if "content" in row:
-                row["content"] = str(row["content"])[: platz - 1] + "…"
-            size = len(json.dumps(row, ensure_ascii=False)) + 1
         gekappt.append(row)
         used += size
     return gekappt, used, max(0, len(rows) - len(gekappt))
+
+
+def _json_len(obj: Any) -> int:
+    """Laenge genau so, wie sie ausgeliefert wird (json.dumps, ein Zeilenumbruch)."""
+    return len(json.dumps(obj, ensure_ascii=False))
+
+
+def _kuerze_zeile(row: dict[str, Any], platz: int) -> dict[str, Any]:
+    """Kuerzt ``content``, bis die JSON-Zeile in ``platz`` Zeichen passt.
+
+    Bisektion auf der JSON-Laenge, nicht auf den Rohzeichen: ``"`` wird zu ``\\"``,
+    ``\\x01`` zu ``\\u0001`` (sechs Zeichen). Die alte Rohzeichen-Kuerzung sprengte
+    das Budget dadurch um bis zu 100 % (gemessen: 12.175 Zeichen bei Budget 6.000).
+    """
+    kandidat = dict(row)
+    if "content" not in kandidat:
+        return kandidat
+    roh = str(kandidat.get("content") or "")
+
+    def passt(n: int) -> bool:
+        kandidat["content"] = roh[:n] + ("…" if n < len(roh) else "")
+        return _json_len(kandidat) + 1 <= platz
+
+    if not roh or passt(len(roh)):
+        return kandidat
+    lo, hi = 0, len(roh)
+    while lo < hi:
+        mitte = (lo + hi + 1) // 2
+        if passt(mitte):
+            lo = mitte
+        else:
+            hi = mitte - 1
+    kandidat["content"] = roh[:lo] + "…" if 0 < lo < len(roh) else roh[:lo]
+    return kandidat
 
 
 def _budget_texte(texte: list[str], budget: int) -> list[str]:
@@ -298,6 +326,43 @@ def _budget_texte(texte: list[str], budget: int) -> list[str]:
     texte = texte[: max(1, budget // je)]
     je = max(40, budget // len(texte))
     return [t if len(t) <= je else t[: je - 1] + "…" for t in texte]
+
+
+def _kuerze_json(ausgabe: list[dict[str, Any]],
+                 bau: Any, budget: int, behalte_ersten: bool = False) -> str:
+    """Baut die JSON-Antwort und kuerzt ``content``, bis die Laenge passt.
+
+    Die Rohzeichen-Deckel (``_budget_texte``, feste Reserven 45 + 91/Eintrag) halten
+    das Budget nicht: JSON-Escaping und die Metadaten der Eintraege zaehlen mit
+    (gemessen: 10.044 Zeichen bei Budget 6.000, weil ein Anfuehrungszeichen zu ``\\"``
+    wird). Hier wird auf dem FERTIGEN String gemessen — was ausgeliefert wird, ist das
+    Budget. Gekuerzt wird von hinten (unwichtigste Nachbarn zuerst); mit
+    ``behalte_ersten`` bleibt der gesuchte Eintrag immer enthalten.
+    """
+    text = bau(ausgabe)
+    if len(text) <= budget:
+        return text
+    for idx in range(len(ausgabe) - 1, -1, -1):
+        letzter = behalte_ersten and idx == 0
+        roh = ausgabe[idx].get("content")
+        if isinstance(roh, str) and roh:
+            lo, hi = 0, len(roh)
+            while lo < hi:
+                mitte = (lo + hi + 1) // 2
+                ausgabe[idx]["content"] = roh[:mitte] + ("…" if mitte < len(roh) else "")
+                if len(bau(ausgabe)) <= budget:
+                    lo = mitte
+                else:
+                    hi = mitte - 1
+            ausgabe[idx]["content"] = roh[:lo] + ("…" if 0 < lo < len(roh) else roh[:lo])
+            if len(bau(ausgabe)) <= budget:
+                return bau(ausgabe)
+        if letzter:
+            return bau(ausgabe)
+        ausgabe.pop(idx)
+        if len(bau(ausgabe)) <= budget:
+            return bau(ausgabe)
+    return bau(ausgabe)
 
 
 def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
@@ -335,6 +400,9 @@ def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
         hits = sum(1 for term in terms if term in window)
         if hits > best_hits:
             best, best_hits = pos, hits
+    # Die Fensterbreite bleibt volle ``limit`` Zeichen: ein um 2 verkleinertes Fenster
+    # schnitt den gesuchten Term am rechten Rand an (gemessen: limit=45 verlor "theta").
+    # Die Laengenkorrektur passiert am Ende an der Wortgrenze.
     end = min(len(flat), best + limit)
     piece = flat[best:end].strip()
     # Nur einen angeschnittenen Wortrest verwerfen. Vorher wurde das erste Wort pauschal
@@ -346,11 +414,28 @@ def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
         # Wortzeichen steht. Steht an best oder direkt davor ein Leerzeichen, beginnt dort
         # ein vollstaendiges Wort — genau der Fall, in dem vorher "zeta" verschwand.
         angeschnitten = not (flat[best].isspace() or flat[best - 1].isspace())
+        # Markierung immer setzen: sie zeigt an, dass links Inhalt fehlt. Ob sie ins
+        # Budget passt, entscheidet die Schleife am Ende (dort faellt zuerst die
+        # Markierung, dann das letzte Wort — nie ein Zeichen mitten im Wort).
         piece = "…" + (piece.split(" ", 1)[-1] if angeschnitten else piece)
     if end < len(flat):
         # Analog am Ende: steht hinter dem Schnitt ein Leerzeichen, ist das letzte Wort voll.
         angeschnitten = not (flat[end].isspace() or flat[end - 1].isspace())
         piece = (piece.rsplit(" ", 1)[0] if angeschnitten else piece) + "…"
+    # snippetChars ist laut Tool-Schema die Obergrenze der AUSGABE. Die Markierungen
+    # machten sie um bis zu 2 Zeichen zu lang (limit=40 -> 41/42). Notfalls faellt das
+    # letzte Wort weg — Inhalt vor Markierung, aber nie mitten im Wort.
+    # Reihenfolge der Opfer: erst die rechte Markierung (kostet nur ein Zeichen und
+    # die Aussage "hier ging es weiter" bleibt am linken Rand), dann das letzte Wort.
+    # Ein Zeichen mitten im Wort faellt nie weg.
+    while len(piece) > limit:
+        if piece.endswith("…"):
+            piece = piece[:-1]
+        elif " " in piece:
+            piece = piece.rsplit(" ", 1)[0] + "…"
+        else:
+            piece = piece[: max(0, limit - 1)] + "…"
+            break
     return piece
 
 
@@ -950,10 +1035,14 @@ class Fts5MemoryProvider:
                 ausgabe = ausgabe[:len(texte)]
                 for eintrag, text in zip(ausgabe, texte):
                     eintrag["content"] = text
-                return json.dumps({"parent": ausgabe[0],
-                                   "neighbors": ausgabe[1:],
-                                   "origin": selbst.get("origin", "")},
-                                  ensure_ascii=False)
+
+                def bau(es: list[dict[str, Any]]) -> str:
+                    return json.dumps({"parent": es[0], "neighbors": es[1:],
+                                       "origin": selbst.get("origin", "")},
+                                      ensure_ascii=False)
+
+                # Letzte Instanz: exakt auf der ausgelieferten Laenge messen.
+                return _kuerze_json(ausgabe, bau, budget_max, behalte_ersten=True)
 
             if tool_name == "fts5_memory_add":
                 inhalt = args.get("content")
@@ -978,10 +1067,14 @@ class Fts5MemoryProvider:
                                          scope=str(args.get("scope", "") or ""),
                                          skill=str(args.get("skill", "") or ""))
                 rows, used, omitted = _cap_rows(rows, budget_max)
-                payload: dict[str, Any] = {"entries": rows, "chars": used}
-                if omitted:
-                    payload["omitted"] = omitted
-                return json.dumps(payload, ensure_ascii=False)
+
+                def bau_list(es: list[dict[str, Any]]) -> str:
+                    payload: dict[str, Any] = {"entries": es, "chars": used}
+                    if omitted:
+                        payload["omitted"] = omitted
+                    return json.dumps(payload, ensure_ascii=False)
+
+                return _kuerze_json(rows, bau_list, budget_max)
 
             if tool_name == "fts5_memory_forget":
                 ok = store.forget(self._int_arg(args, "id", 0))
@@ -1010,7 +1103,13 @@ class Fts5MemoryProvider:
                 try:
                     self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
                 except Exception as exc:
-                    self._store_fehler = f"{type(exc).__name__}: {exc}"
+                    # Der Banner laeuft in JEDEM Turn mit und traegt den Fehlertext mit.
+                    # Ein voller DB-Pfad blaehte ihn auf das Dreifache (gemessen: 501
+                    # Zeichen bei prefetchTokens=40). Home kuerzen, hart deckeln.
+                    kurz = str(exc).replace(os.path.expanduser("~"), "~")
+                    if len(kurz) > 120:
+                        kurz = kurz[:119] + "…"
+                    self._store_fehler = f"{type(exc).__name__}: {kurz}"
                     raise
                 self._store_fehler = ""
             return self._store
