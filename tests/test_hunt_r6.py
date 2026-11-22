@@ -144,8 +144,13 @@ class TestR6PurgeGrenze:
         weg_origin = str(home / "memories" / "MEMORY.md")
         store.replace_origins({weg_origin: [{"content": "alter Fakt", "source": "memory"}]})
 
+        # keep enthaelt jetzt auch eine Datei, die es unter memories/ noch GIBT: seit
+        # R7 bleibt der Bestand einer Wurzel stehen, unter der der Lauf nichts gesehen
+        # hat (leerer/teilrestaurierter Baum). Ohne diesen Eintrag waere memories/
+        # "leer" und der verwaiste MEMORY.md-Origin ueberlebte - was der Test nicht meint.
+        (home / "memories" / "USER.md").write_text("aktueller Fakt\n", encoding="utf-8")
         entfernt = store.purge_missing_origins(
-            {str(home / "skills" / "x" / "SKILL.md")},
+            {str(home / "memories" / "USER.md"), str(home / "skills" / "x" / "SKILL.md")},
             under=[str(home / "memories"), str(home / "skills")])
 
         assert entfernt == 1

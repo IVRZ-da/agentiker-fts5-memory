@@ -1,5 +1,78 @@
 # Changelog
 
+## [0.1.16] — 2026-11-22
+
+Bug-Hunt-Runde 7: 17 Befunde (2x P1, 3x P2, 12x P3), alle in der Hunt-Session
+`8d36562b-82e` selbst nachgemessen. Runde 6 hatte 792 Zeilen in 8 Dateien geaendert —
+diese Runde jagt zuerst diesen Fix-Code.
+
+### Behoben
+- **R7-3 (P1)** `--diff-filter=ACM` warf Renames (`R`) und Typechanges (`T`) aus der
+  Dateiliste. `git mv` plus eine kleine Aenderung ist ein Rename mit >=50 % Aehnlichkeit;
+  der Eintrag fehlte, `main()` brach bei leerer Liste ab und **alle** Gates wurden
+  uebersprungen. Gemessen: Token in `r_neu.py`, Commit exit 0. Jetzt `--diff-filter=d`
+  (alles ausser Loeschungen). Runde 6 hatte den Fall nur mit >50 % Aenderung geprueft,
+  wo git `D`+`A` meldet, und ihn deshalb falsch als „nicht ausnutzbar" verworfen.
+- **R7-4 (P1)** `purge_missing_origins` schuetzte nur den Fall „keep komplett leer".
+  Ein Lauf mit lesbarem `memories/` und **leerem** `skills/` hatte `keep != {}` und
+  raeumte den gesamten Skill-Bestand: gemessen **23.983 → 30 Zeilen**. Der Docstring
+  nennt „leerer Skill-Baum" ausdruecklich als geschuetzten Fall. Jetzt bleibt der
+  Bestand einer Wurzel stehen, unter der der Lauf null Dateien gesehen hat (Warnung).
+- **R7-1 (P2)** `Store()` scheitert auf einer korrupten DB mit `DatabaseError`.
+  `_store_instance()` hatte kein `try`; `prefetch()` gab `""` zurueck, und
+  `system_prompt_block()` landete im `total=0`-Zweig — der Agent sah „nichts gespeichert"
+  statt „Gedaechtnis kaputt". Jetzt merkt sich der Provider den Grund (`_store_fehler`)
+  und beide Pfade melden `AUSGEFALLEN` (Tool-Aufruf war schon sichtbar).
+- **R7-5 (P2)** Die pytest-Stufe hing an `p.is_file()`, also am **Arbeitsbaum**. Eine
+  gestagte `.py`, die dort fehlt (nach `git add` geloescht/verschoben), liess die
+  Teststufe komplett entfallen — ein testbrechender Commit ging mit exit 0 durch.
+- **R7-6 (P2)** Der Hook decodierte Blobs vor dem Parsen als UTF-8 mit `replace`. Eine
+  gueltige latin-1-Datei mit PEP-263-Cookie wurde zum „Syntaxfehler" und blockierte den
+  Commit. Jetzt `importlib.util.decode_source()` (respektiert das Coding-Cookie).
+- **R7-9 (P3)** `_cap_rows`: die Reserve von 80 Zeichen war kleiner als jeder reale
+  JSON-Rahmen (260–330). `toolMaxChars` wurde um 180–276 Zeichen ueberschritten; der
+  Wrapper `{"entries": …, "chars": …, "omitted": …}` war gar nicht gezaehlt. Reserve
+  jetzt aus dem echten Rahmen der Zeile plus 64 Zeichen fuer den Wrapper.
+- **R7-10 (P3)** `_budget_texte`: `je = max(40, budget // n)` koppelte die Untergrenze
+  nicht an das Budget (`n=11, budget=100` → 440 Zeichen). Jetzt entscheidet das Budget,
+  wie viele Texte passen; der Aufrufer schneidet die weggefallenen Eintraege ab. Der
+  JSON-Rahmen von `fts5_memory_context` (~91 Zeichen je Eintrag) wird mitgezaehlt.
+- **R7-11 (P3)** `_truncate` kollabierte Snippets auf das erste Wort, wenn nach dem ersten
+  Leerzeichen keins mehr folgt (`'chunk 5' + 9.000 Zeichen` → 8 Zeichen). Wortgrenze
+  greift jetzt nur, wenn sie nicht mehr als die Haelfte wegwirft. (heute 0/12.962 Chunks)
+- **R7-12 (P3)** `if name.strip()` verwarf Dateinamen aus reinem Whitespace — die Datei
+  war fuer alle Gates unsichtbar, Token committet. Jetzt `if name`.
+- **R7-13 (P3)** `git show f":{rel}"` deutete `1:foo.py` als Stage-1-Blob von `foo.py`
+  (exit 128, nie committbar). Jetzt `":./{rel}"`.
+- **R7-14 (P3)** Ein gestagter Symlink auf `*.py` wurde als Link-Ziel-Text geparst und
+  gelintet (F821/W292) — legitime Symlink-Commits waren dauerhaft blockiert. Der
+  Index-Modus wird ueber `git ls-files -s` geprueft (120000).
+- **R7-15 (P3)** Symlink-Dateien/-Verzeichnisse verschwanden ohne Warnung aus dem Index;
+  jetzt eine `HINWEIS`-Zeile je uebersprungenem Symlink.
+- **R7-16 (P3)** `print()` des Dateinamens brach bei ungueltigem UTF-8 mit
+  `UnicodeEncodeError` ab — der Traceback ersetzte die Fehlerliste. `stdout` laeuft mit
+  `errors="backslashreplace"`.
+- **R7-17 (P3)** `purge_missing_origins(under="")` (der Default der oeffentlichen Methode)
+  bedeutete „alles ausserhalb keep loeschen"; `under=Path(...)` warf `TypeError`. Ohne
+  belastbare Wurzel wird jetzt nichts geloescht, `os.PathLike` wird akzeptiert.
+- **R7-18 (P3)** Ein Fremdpfad in `unterbrochen` zog `commonpath` nach oben (`/home`) und
+  schaltete das Aufraeumen global und still ab. Gesperrte Stellen zaehlen nur, wenn sie
+  unter einer Scan-Wurzel liegen; `basis` kommt nur aus den Scan-Wurzeln.
+- `_unter_pfad` normalisiert die Wurzel (`normpath`): mit Trailing-Slash war der Vergleich
+  falsch-negativ — als Wurzel eine Leiche, als Sperrverzeichnis ein ungeschuetzter Origin.
+
+### Offen (dokumentiert, nicht gefixt)
+- **Relative Skill-Origins** (`skills/<kat>/<skill>/SKILL.md`) kollidieren zwischen zwei
+  `HERMES_HOME`s: ein Lauf gegen dieselbe DB ersetzt den Inhalt statt zu schuetzen
+  (145 gleiche Relativpfade in `~/.hermes/profiles/benchmark`). Kein Cron in den Profilen,
+  daher latent. Fix braucht einen Home-Tag im Origin-Key — eigene Runde.
+
+### Tests
+313 Tests (290 → 313), Coverage 97 %, Ruff sauber. 23 neue Regressionstests in
+`tests/test_hunt_r7.py`; drei bestehende Tests kodierten den alten Default
+„ohne Wurzel loeschen" bzw. eine Wurzel ohne gesehene Datei und wurden auf die neue
+Semantik umgestellt.
+
 ## [0.1.15] — 2026-11-22
 
 Bug-Hunt-Runde 6: 11 Befunde (1x P1, 5x P2, 5x P3), alle in der Hunt-Session

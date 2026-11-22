@@ -584,7 +584,9 @@ class TestReconciliation:
             {"content": "datei zwei", "origin": "skills/a/gone/SKILL.md", "source": "skill"},
             {"content": "manuell", "source": "manual", "origin": "tool"},
         ])
-        weg = store.purge_missing_origins({"skills/a/x/SKILL.md"})
+        # under="/": dieser Test prueft das Aufraeumen selbst, nicht die Grenze. Ohne
+        # Wurzel loescht purge seit R7 nichts mehr (under="" war "alles loeschen").
+        weg = store.purge_missing_origins({"skills/a/x/SKILL.md"}, under="/")
         assert weg == 1
         inhalte = {r["content"] for r in store.list_recent(limit=10)}
         assert "datei zwei" not in inhalte
@@ -902,7 +904,7 @@ class TestHuntRegressionen:
         """Gegenprobe: der Leer-Guard darf das normale Aufraeumen nicht abschalten."""
         store.add("Fakt aus Datei eins", source="reference", origin="skills/a.md")
         store.add("Fakt aus Datei zwei", source="reference", origin="skills/b.md")
-        assert store.purge_missing_origins({"skills/a.md"}) == 1
+        assert store.purge_missing_origins({"skills/a.md"}, under="/") == 1
         assert [e["origin"] for e in store.list_recent(10)] == ["skills/a.md"]
 
     def test_query_log_score_best_ist_der_kleinste_bm25(self, store):

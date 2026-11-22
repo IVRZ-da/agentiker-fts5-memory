@@ -216,6 +216,14 @@ def _iter_md_unter(root: str, unlesbar: list[str] | None = None) -> Iterator[str
             if name.endswith(".md") and not name.startswith("."):
                 voll = os.path.join(dirpath, name)
                 if os.path.islink(voll):
+                    # Nicht indizieren ist gewollt (R6-10), aber "Inhalt weg, Datei da"
+                    # passierte spurlos: der alte Eintrag wird beim naechsten Lauf
+                    # geraeumt, ohne dass jemand sieht warum. (Die Zeile kann doppelt
+                    # erscheinen, weil skills/ und references/ in zwei Laeufen gescannt
+                    # werden - sichtbar ist besser als still.)
+                    print(f"  HINWEIS: {voll}: Symlink uebersprungen "
+                          f"(nicht indiziert; ein alter Eintrag dazu wird geraeumt)",
+                          file=sys.stderr)
                     continue
                 yield voll
 

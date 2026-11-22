@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.15"
+PLUGIN_VERSION = "0.1.16"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -234,7 +234,14 @@ def _truncate(text: str, limit: int) -> str:
     text = " ".join((text or "").split())
     if len(text) <= limit:
         return text
-    return text[: max(0, limit - 1)].rsplit(" ", 1)[0] + "…"
+    kopf = text[: max(0, limit - 1)]
+    schnitt = kopf.rsplit(" ", 1)[0]
+    # Wortgrenze nur, wenn sie nicht fast alles wegwirft: ein Chunk mit einem Leerzeichen
+    # am Anfang und keinem weiteren (Base64, Minified, Code) kollabierte auf das erste
+    # Wort - aus 9.000 Zeichen wurden 8 (gemessen: 'chunk 5' + 9.000 Zeichen -> 'chunk 5…').
+    if len(schnitt) * 2 < len(kopf):
+        schnitt = kopf
+    return schnitt + "…"
 
 
 def _cap_rows(rows: list[dict[str, Any]], budget: int) -> tuple[list[dict[str, Any]], int, int]:
@@ -247,13 +254,24 @@ def _cap_rows(rows: list[dict[str, Any]], budget: int) -> tuple[list[dict[str, A
     """
     gekappt: list[dict[str, Any]] = []
     used = 2  # "[]"
+    # {"entries": [...], "chars": N, "omitted": N} kostet ~64 Zeichen und wurde vorher
+    # gar nicht gezaehlt (gemessen: chars 4783 / Antwort 4829 bei 20 Eintraegen).
+    grenze = max(1, budget - 64)
     for row in rows:
         size = len(json.dumps(row, ensure_ascii=False)) + 1
-        if gekappt and used + size > budget:
+        if gekappt and used + size > grenze:
             break
-        if not gekappt and size > budget:
-            platz = budget - used - 80
+        if not gekappt and size > grenze:
+            # Die Reserve ist der JSON-Rahmen DIESER Zeile ohne content (id, source,
+            # origin, scope, skill, created_at, Schluessel). Die feste 80 war kleiner
+            # als jeder reale Rahmen (gemessen 260-330): das Budget wurde um 180-276
+            # Zeichen ueberschritten.
+            rahmen = len(json.dumps({k: v for k, v in row.items() if k != "content"},
+                                    ensure_ascii=False)) + 2
+            platz = grenze - used - rahmen
             if platz <= 40:
+                # Der Rahmen allein sprengt das Budget. Dann NICHT content kuerzen (das
+                # ist nicht die Ursache) - der Eintrag wird weggelassen.
                 break
             row = dict(row)
             if "content" in row:
@@ -272,6 +290,12 @@ def _budget_texte(texte: list[str], budget: int) -> list[str]:
     """
     if not texte:
         return texte
+    # Die Untergrenze 40 war nicht an budget gekoppelt: bei n Texten entstanden 40*n
+    # Zeichen Ausgabe (gemessen: n=11, budget=100 -> 440). Jetzt entscheidet das Budget,
+    # wie VIELE Texte passen; jeder behaelt mindestens 40 Zeichen. Der Aufrufer muss
+    # die zurueckgegebene Laenge beachten (weggefallene Texte sonst voll stehen).
+    je = max(40, budget // len(texte))
+    texte = texte[: max(1, budget // je)]
     je = max(40, budget // len(texte))
     return [t if len(t) <= je else t[: je - 1] + "…" for t in texte]
 
@@ -345,6 +369,12 @@ class Fts5MemoryProvider:
     def __init__(self, settings: Optional[dict[str, Any]] = None):
         self._settings = settings or _load_settings()
         self._store: Optional[Store] = None
+        # Grund, warum der Store sich nicht oeffnen liess ("" = kein Fehler). Ohne diese
+        # Notiz war der Ausfall unsichtbar: prefetch() fing die Exception und gab ""
+        # zurueck, system_prompt_block() landete im total=0-Zweig - der Agent sah
+        # "nichts gespeichert" statt "Gedaechtnis kaputt" (korrupte DB: "database disk
+        # image is malformed").
+        self._store_fehler = ""
         # Hermes ruft prefetch() (eigener Thread) und Tool-Calls parallel; ohne Lock
         # erzeugte der Lazy-Init in _store_instance() mehrere Store-Instanzen, jede mit
         # eigener Schema-/Integritaetspruefung auf derselben Datei.
@@ -559,6 +589,9 @@ class Fts5MemoryProvider:
             total = store.stats()["entries"]
         except Exception:
             store, total = None, 0
+        if self._store_fehler:
+            return (f"FTS5-Memory AUSGEFALLEN ({self._store_fehler}). Es wird nichts "
+                    f"gesucht — Fakten anders pruefen.")
         if store is not None and store.last_error:
             # Ein gestoerter Index ist kein "nichts gespeichert". Ohne diesen Hinweis sieht
             # eine leere Suche fuer den Agenten aus wie "dazu ist nichts bekannt" — er raet
@@ -609,9 +642,16 @@ class Fts5MemoryProvider:
             hits = store.search(query, limit=pool)
             if kind:
                 hits = prefer_answer_type(kind, hits)
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:
             logger.debug("fts5_memory prefetch: %s", exc)
             self._last_hits = 0
+            if self._store_fehler:
+                # Ein Store, der sich nicht oeffnen laesst, ist der schlimmste Fall: es
+                # gibt keine Treffer und keinen last_error, an dem der Aufrufer es
+                # merken koennte. Der Banner kostet ~40 Tokens und nur im Ausfall.
+                return (f"<fts5-memory>GEDAECHTNIS AUSGEFALLEN: {self._store_fehler} — "
+                        f"der Store liess sich nicht oeffnen, es wird nichts gesucht. "
+                        f"Fakten anders pruefen.</fts5-memory>")
             return ""
         if store.last_error:
             # Gestoerter Index: eine leere Trefferliste heisst hier NICHT "nichts gespeichert".
@@ -900,7 +940,14 @@ class Fts5MemoryProvider:
                                       ensure_ascii=False)
                 budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
                 ausgabe = [pack(selbst)] + [pack(n) for n in nachbarn]
-                texte = _budget_texte([e["content"] for e in ausgabe], budget_max)
+                # Der JSON-Rahmen (parent/neighbors/origin + 5 Felder je Eintrag,
+                # ~91 Zeichen) wurde vorher nicht mitgezaehlt: bei snippet=0 lieferte
+                # context 6.995 Zeichen bei Budget 6.000.
+                budget_texte = max(1, budget_max - 45 - 91 * len(ausgabe))
+                texte = _budget_texte([e["content"] for e in ausgabe], budget_texte)
+                # _budget_texte darf Texte wegfallen lassen; ohne diesen Schnitt blieben
+                # sie mit vollem Text stehen und das Budget war wieder offen.
+                ausgabe = ausgabe[:len(texte)]
                 for eintrag, text in zip(ausgabe, texte):
                     eintrag["content"] = text
                 return json.dumps({"parent": ausgabe[0],
@@ -960,7 +1007,12 @@ class Fts5MemoryProvider:
             return store
         with self._store_lock:
             if self._store is None:
-                self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
+                try:
+                    self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
+                except Exception as exc:
+                    self._store_fehler = f"{type(exc).__name__}: {exc}"
+                    raise
+                self._store_fehler = ""
             return self._store
 
 

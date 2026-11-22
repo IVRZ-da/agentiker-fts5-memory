@@ -170,8 +170,12 @@ def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
     unter ``/home/jo/.hermes/skills``. ``ValueError`` faengt den Fall "verschiedene
     Laufwerke" (Windows-Pfad auf POSIX) — dann liegt der Origin nirgends darunter.
     """
+    # normpath auf der Wurzel: mit Trailing-Slash ("<dir>/", "<dir>//") verglich
+    # commonpath gegen die unnormalisierte Form und war falsch-negativ — als Wurzel eine
+    # Leiche, als Sperrverzeichnis ein ungeschuetzter Origin.
     try:
-        return os.path.commonpath([_norm_pfad(origin, basis), wurzel]) == wurzel
+        return os.path.commonpath([_norm_pfad(origin, basis),
+                                   os.path.normpath(wurzel)]) == os.path.normpath(wurzel)
     except ValueError:
         return False
 
@@ -895,20 +899,51 @@ class Store:
                 "fts5_memory: purge_missing_origins ohne keep-Liste uebersprungen "
                 "(Quellen nicht lesbar?)")
             return 0
-        wurzeln = [under] if isinstance(under, str) else list(under)
-        wurzeln = [os.path.abspath(os.path.expanduser(w)) for w in wurzeln if w]
+        # Path-Objekte zulassen: list(Path) warf TypeError, und zwar NACH
+        # replace_origins, also mit halb fertigem Lauf.
+        if isinstance(under, (str, os.PathLike)):
+            wurzeln = [under]
+        else:
+            wurzeln = list(under)
+        wurzeln = [os.path.normpath(os.path.abspath(os.path.expanduser(os.fspath(w))))
+                   for w in wurzeln if w]
         # Verzeichnisse, die dieser Lauf nicht lesen konnte (Rechte, nicht gemountetes
         # Share): ihre Dateien sind nicht geloescht, nur unsichtbar (R6-6).
-        gesperrt = [os.path.abspath(os.path.expanduser(u)) for u in unterbrochen if u]
+        gesperrt = [os.path.normpath(os.path.abspath(os.path.expanduser(os.fspath(u))))
+                    for u in unterbrochen if u]
+        # Eine gesperrte Stelle kann nur INNERHALB einer Scan-Wurzel liegen. Ein
+        # Fremdpfad zog commonpath nach oben (/home) und schaltete damit das Aufraeumen
+        # global und still ab (gemessen: 2 loeschbare Origins, deleted=0).
+        gesperrt = [g for g in gesperrt if any(_unter_pfad(g, w) for w in wurzeln)]
         # Relative Origins (skills/foo/SKILL.md) gegen die gemeinsame Wurzel aufloesen,
-        # nicht gegen das Arbeitsverzeichnis.
-        basen = [w for w in wurzeln + gesperrt if w]
-        basis = os.path.commonpath(basen) if basen else ""
+        # nicht gegen das Arbeitsverzeichnis. Nur die SCAN-Wurzeln zaehlen: gesperrte
+        # Verzeichnisse liegen darunter und wuerden die Basis verfaelschen.
+        basis = os.path.commonpath(wurzeln) if wurzeln else ""
         # Ist die gemeinsame Wurzel selbst eine der Wurzeln (nur eine uebergeben), ist
         # sie als Basis zu eng: ein relativer Origin landete dann per Konstruktion
         # "darunter" — auch ein Windows-Pfad oder "../fremd" (R6-11).
-        if basis and any(basis == w for w in basen):
+        if basis and any(basis == w for w in wurzeln):
             basis = os.path.dirname(basis)
+        # Eine Wurzel, unter der dieser Lauf NICHTS gesehen hat, ist kein "alles
+        # geloescht", sondern ein leerer oder halb restaurierter Baum — genau der Fall,
+        # den der Docstring oben als geschuetzt nennt ("leerer Skill-Baum"). Die
+        # globale Pruefung `if not keep` greift hier nicht, weil das lesbare
+        # memories/ die keep-Menge fuellt. Gemessen: memories/ lesbar + leeres skills/
+        # loeschte 23.955 von 23.983 Zeilen.
+        leer = [w for w in wurzeln if not any(_unter_pfad(k, w, basis) for k in keep if k)]
+        if leer:
+            logger.warning(
+                "fts5_memory: %d Scan-Wurzel(n) ohne Quellen (%s) — Bestand bleibt "
+                "stehen (leerer oder teilrestaurierter Baum?)",
+                len(leer), ", ".join(leer))
+            wurzeln = [w for w in wurzeln if w not in leer]
+        # Ohne belastbare Wurzel gibt es keine Grenze. Vorher hiess "keine Wurzel"
+        # "alles ausserhalb keep loeschen" (under="" als Default der Methode).
+        if not wurzeln:
+            logger.warning(
+                "fts5_memory: purge_missing_origins ohne belastbare Scan-Wurzel "
+                "uebersprungen (nichts geloescht)")
+            return 0
         bekannt = {_norm_pfad(k, basis) for k in keep if k}
         known = [row[0] for row in conn.execute(
             "SELECT DISTINCT origin FROM entries WHERE source IN "

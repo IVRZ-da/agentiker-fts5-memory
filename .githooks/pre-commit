@@ -20,6 +20,7 @@ Umgehen:      SKIP_PRECOMMIT=1 git commit ...   (oder --no-verify, nur im Notfal
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 import re
 import shutil
@@ -83,10 +84,19 @@ def staged_text(path: Path) -> str:
         rel = path.relative_to(ROOT).as_posix()
     except ValueError:
         return ""     # Pfad ausserhalb des Repos: nichts zu pruefen
-    code, out = run_bytes(["git", "show", f":{rel}"])
+    # ":./" entschaerft Pfade, die wie Revisionssyntax aussehen: "1:foo.py" wurde als
+    # Stage-1-Blob von foo.py gelesen (git show exit 128) und war nie committbar.
+    code, out = run_bytes(["git", "show", f":./{rel}"])
     if code != 0:
         raise IndexUnlesbar(f"{rel}: git show exit {code}")
-    return out.decode("utf-8", "replace")
+    # PEP 263: eine gueltige latin-1-Datei wurde durch utf-8/replace zum angeblichen
+    # Syntaxfehler und blockierte den Commit (False Positive). decode_source liest das
+    # Coding-Cookie. Bei kaputtem Cookie bleibt der verlustbehaftete Fallback, dann
+    # meldet das Syntax-Gate den Fehler - fail-closed wie vorher.
+    try:
+        return importlib.util.decode_source(out)
+    except (SyntaxError, UnicodeDecodeError, LookupError):
+        return out.decode("utf-8", "replace")
 
 
 def staged_or_error(path: Path, errors: list[str]) -> str | None:
@@ -98,11 +108,29 @@ def staged_or_error(path: Path, errors: list[str]) -> str | None:
         return None
 
 
+def staged_is_symlink(path: Path) -> bool:
+    """True, wenn der Index-Eintrag ein Symlink ist (Mode 120000).
+
+    Ohne die Pruefung wurde der Link-ZIELTEXT als Python-Quelltext geparst und gelintet
+    (``ln -s mod.py link.py`` -> F821/W292 auf ``link.py``), ein legitimer Symlink-Commit
+    war dauerhaft blockiert.
+    """
+    # run_bytes, nicht run(): mit -z gibt git den Pfad ungequotet aus, ein Dateiname
+    # mit ungueltigem UTF-8 liess text=True mit UnicodeDecodeError abbrechen.
+    code, out = run_bytes(["git", "ls-files", "-s", "-z", "--", _rel(path)])
+    return code == 0 and out.startswith(b"120000")
+
+
 def staged_files() -> list[Path]:
     # -z: git quotet sonst Pfade mit Nicht-ASCII-Zeichen ("t\\303\\244st.py") und die
     # Gates liefen auf einem Pfad, den es nicht gibt. NUL-getrennt kommen die Namen
     # unveraendert zurueck (R6-1).
-    code, out = run_bytes(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM",
+    # --diff-filter=d: alles AUSSER Loeschungen. Vorher stand hier ACM, damit fielen
+    # Renames (R) und Typechanges (T) komplett aus der Liste: `git mv` plus eine kleine
+    # Aenderung ist ein R, und der Commit lief an ALLEN Gates vorbei (gemessen: Token in
+    # r_neu.py, exit 0). Runde 6 hatte den Fall nur mit >50 % Aenderung geprueft, wo git
+    # D+A meldet - deshalb stand dort faelschlich "nicht ausnutzbar".
+    code, out = run_bytes(["git", "diff", "--cached", "--name-only", "--diff-filter=d",
                            "-z"])
     if code != 0:
         # Frueher wurde daraus eine leere Liste: alle Gates liefen danach ueber null
@@ -111,7 +139,9 @@ def staged_files() -> list[Path]:
         # aussehen.
         raise SystemExit(f"PRE-COMMIT: git diff --cached fehlgeschlagen ({code})")
     namen = out.decode("utf-8", "surrogateescape").split("\0")
-    return [ROOT / name for name in namen if name.strip()]
+    # Nur den leeren String aus dem NUL-Split verwerfen, NICHT .strip(): eine Datei
+    # namens " " verschwand damit aus allen Gates (Token committet, exit 0).
+    return [ROOT / name for name in namen if name]
 
 
 def check_secrets(files: list[Path], errors: list[str]) -> None:
@@ -146,6 +176,8 @@ def check_syntax(files: list[Path], errors: list[str]) -> None:
     for path in files:
         if path.suffix != ".py":
             continue
+        if staged_is_symlink(path):
+            continue
         text = staged_or_error(path, errors)
         if text is None:
             continue
@@ -174,6 +206,8 @@ def check_ruff(files: list[Path], errors: list[str], warnings: list[str]) -> Non
     for path in py_dateien:
         # ruff prueft sonst die ARBEITSKOPIE: ein gestagter F401, den der Editor schon
         # behoben hat, ging durch (R6-1, gleiche Klasse wie das Secret-Gate).
+        if staged_is_symlink(path):
+            continue
         text = staged_or_error(path, errors)
         if text is None:
             continue
@@ -258,7 +292,10 @@ def main() -> int:
     if code != 0:
         errors.append(f"Whitespace/EOF-Probleme:\n{out}")
 
-    if any(p.suffix == ".py" and p.is_file() for p in files):
+    # Kein is_file(): das prueft den ARBEITSBAUM. Eine gestagte .py, die dort fehlt
+    # (nach `git add` geloescht oder verschoben), liess die Teststufe komplett
+    # entfallen - ein testbrechender Commit ging mit exit 0 durch (gemessen).
+    if any(p.suffix == ".py" for p in files):
         check_tests_and_coverage(errors, warnings)
 
     if any(p.name in {"store.py", "__init__.py", "importer.py"} for p in files):
@@ -280,4 +317,7 @@ def main() -> int:
 if __name__ == "__main__":
     if os.environ.get("SKIP_PRECOMMIT") == "1":
         sys.exit(0)
+    # Ein Dateiname mit ungueltigem UTF-8 liess print() mit UnicodeEncodeError
+    # abbrechen - der Traceback ersetzte die Fehlerliste, der Befund war unsichtbar.
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
