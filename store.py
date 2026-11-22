@@ -189,6 +189,55 @@ def _origin_ohne_home(origin: str) -> str:
     return origin
 
 
+def _origin_heimat(origin: str) -> Optional[str]:
+    """Home-Tag eines relativen Skill-Origins.
+
+    ``""`` heisst Default-Home (ungetaggte Form ``skills/...``), ein Name heisst
+    Fremd-Home (``benchmark/skills/...``), ``None`` heisst "nicht zuordenbar"
+    (absoluter Pfad, ``~``-Pfad, oder gar kein Skill-Origin).
+    """
+    p = str(origin or "")
+    if not p or os.path.isabs(p) or p.startswith("~"):
+        return None
+    parts = [x for x in p.replace("\\", "/").split("/") if x]
+    if not parts:
+        return None
+    if parts[0] == "skills":
+        return ""
+    if len(parts) > 1 and parts[1] == "skills":
+        return parts[0]
+    return None
+
+
+def _origin_pfad(origin: str, home_tag: str = "", basis: str = "") -> Optional[str]:
+    """Vergleichspfad eines Origins — nur wenn er zum scannenden Home gehoert.
+
+    Ein Origin gehoert dem Home, das sein Tag nennt; ohne Tag dem Default-Home. Ein
+    Lauf darf nur die Origins SEINES Homes bewerten (R9-1/R9-2): sonst loeste ein
+    Default-Lauf das Praefix ``benchmark/`` ab und hielt fremde Profil-Eintraege fuer
+    verwaist (gemessen: deleted=1, Profil-Skill weg), und ein Profil-Lauf loeste
+    ungetaggte Default-Origins gegen sein eigenes Home auf.
+
+    Rueckgabe ``None`` = fremdes Home oder kein Skill-Origin -> der Origin bleibt
+    unberuehrt, weder geloescht noch in der Anteilspruefung mitgezaehlt.
+    """
+    heimat = _origin_heimat(origin)
+    if heimat is None:
+        return _norm_pfad(origin, basis)
+    if heimat != (home_tag or ""):
+        return None
+    return _norm_pfad(_origin_ohne_home(origin), basis)
+
+
+def _unter_pfad_norm(pfad: str, wurzel: str) -> bool:
+    """Liegt der schon normalisierte Vergleichspfad unter ``wurzel``?"""
+    try:
+        return os.path.commonpath([_norm_pfad(pfad),
+                                   os.path.normpath(wurzel)]) == os.path.normpath(wurzel)
+    except ValueError:
+        return False
+
+
 def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
     """Liegt ``origin`` unter ``wurzel``?
 
@@ -199,11 +248,7 @@ def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
     # normpath auf der Wurzel: mit Trailing-Slash ("<dir>/", "<dir>//") verglich
     # commonpath gegen die unnormalisierte Form und war falsch-negativ — als Wurzel eine
     # Leiche, als Sperrverzeichnis ein ungeschuetzter Origin.
-    try:
-        return os.path.commonpath([_norm_pfad(_origin_ohne_home(origin), basis),
-                                   os.path.normpath(wurzel)]) == os.path.normpath(wurzel)
-    except ValueError:
-        return False
+    return _unter_pfad_norm(_norm_pfad(_origin_ohne_home(origin), basis), wurzel)
 
 
 def skill_from_origin(origin: str) -> str:
@@ -899,7 +944,8 @@ class Store:
 
     def purge_missing_origins(self, keep: set[str],
                               under: str | Iterable[str] = "",
-                              unterbrochen: Iterable[str] = ()) -> int:
+                              unterbrochen: Iterable[str] = (),
+                              home_tag: str = "") -> int:
         """Loescht importierte Eintraege, deren Quelldatei es nicht mehr gibt.
 
         Nur Quellen, die der Importer kontrolliert (memory/user/skill/reference); Eintraege
@@ -919,6 +965,13 @@ class Store:
 
         ``unterbrochen`` nennt Verzeichnisse, die der Lauf nicht lesen konnte. Ihre
         Origins bleiben stehen: eine unlesbare Datei ist nicht geloescht (R6-6).
+
+        ``home_tag`` ist das Home, aus dem dieser Lauf importiert (``""`` = Default-Home,
+        sonst der Verzeichnisname, siehe ``importer._home_tag``). Nur Origins dieses
+        Homes werden bewertet. Vorher loeste ein Default-Lauf das Profil-Praefix ab und
+        hielt fremde Eintraege fuer verwaist (R9-1: gemessen deleted=1, Profil-Skill weg),
+        und ein Profil-Lauf sah fuer seine eigenen getaggten Origins 0 % in keep
+        (R9-2: jedes Aufraeumen still gesperrt).
         """
         conn = self._connect()
         if not keep:
@@ -975,10 +1028,24 @@ class Store:
                 "fts5_memory: purge_missing_origins ohne belastbare Scan-Wurzel "
                 "uebersprungen (nichts geloescht)")
             return 0
-        bekannt = {_norm_pfad(k, basis) for k in keep if k}
+        # keep enthaelt Origins, so wie der Importer sie vergibt (getaggt bzw.
+        # ungetaggt) — manche Aufrufer und Tests uebergeben absolute Pfade. Beide
+        # Formen muessen dieselbe Vergleichsform bekommen wie die Origins aus der DB,
+        # sonst gilt jeder Eintrag als verwaist (R9-2: der Tag-Strip fehlte hier).
+        bekannt: set[str] = set()
+        for k in keep:
+            if not k:
+                continue
+            p = _origin_pfad(k, home_tag, basis)
+            if p is not None:
+                bekannt.add(p)
         known = [row[0] for row in conn.execute(
             "SELECT DISTINCT origin FROM entries WHERE source IN "
             "('memory','user','skill','reference')")]
+        # Origin -> Vergleichspfad, aber nur fuer Origins des EIGENEN Homes. Fremde Homes
+        # (getaggte Profil-Origins in einem Default-Lauf) bekommen None: sie werden
+        # weder geloescht noch in der Anteilspruefung mitgezaehlt (R9-1/R9-2).
+        pfade = {o: _origin_pfad(o, home_tag, basis) for o in known if o}
         # Anteilspruefung gegen Massenloeschung. Der leer-Guard oben greift nur bei
         # EXAKT null Quellen einer Wurzel; ein halb restaurierter Baum mit einem
         # einzigen Skill besteht ihn (gemessen: 1 von 231 Skills -> deleted=23.927).
@@ -989,10 +1056,11 @@ class Store:
         # Origins noch in keep, ist der LAUF verdaechtig, nicht der Bestand.
         verdaechtig: list[tuple[str, int, int, float]] = []
         for w in wurzeln:
-            drin = [o for o in known if o and _unter_pfad(o, w, basis)]
+            drin = [p for p in pfade.values()
+                    if p is not None and _unter_pfad_norm(p, w)]
             if len(drin) < MIN_BESTAND_FUER_ANTEIL:
                 continue
-            bleibt = sum(1 for o in drin if _norm_pfad(o, basis) in bekannt)
+            bleibt = sum(1 for p in drin if p in bekannt)
             anteil = bleibt / len(drin)
             if anteil < MIN_KEEP_ANTEIL:
                 verdaechtig.append((w, bleibt, len(drin), anteil))
@@ -1008,14 +1076,14 @@ class Store:
         if not wurzeln:
             return 0
         weg = []
-        for origin in known:
-            if not origin or origin in self.PROTECTED_ORIGINS:
+        for origin, p in pfade.items():
+            if p is None or origin in self.PROTECTED_ORIGINS:
                 continue
-            if _norm_pfad(origin, basis) in bekannt:
+            if p in bekannt:
                 continue
-            if wurzeln and not any(_unter_pfad(origin, w, basis) for w in wurzeln):
+            if not any(_unter_pfad_norm(p, w) for w in wurzeln):
                 continue
-            if any(_unter_pfad(origin, g, basis) for g in gesperrt):
+            if any(_unter_pfad_norm(p, g) for g in gesperrt):
                 continue
             weg.append(origin)
         if not weg:

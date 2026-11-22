@@ -357,7 +357,8 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
         # Default-Home als verwaist geloescht (R6-2).
         stale = store.purge_missing_origins(seen | set(by_origin),
                                             under=_scan_wurzeln(),
-                                            unterbrochen=unlesbar)
+                                            unterbrochen=unlesbar,
+                                            home_tag=HOME_TAG)
     else:  # pragma: no cover - nur fuer Altvergleiche
         result = {"added": store.add_many(items), "removed": 0}
         stale = 0

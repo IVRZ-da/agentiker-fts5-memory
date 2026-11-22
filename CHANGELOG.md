@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.1.19] — 2026-11-22
+
+Bug-Hunt-Runde 9 (Session `b026dbba-823`): 4 Befunde (1× P1, 1× P2, 2× P3), 1× INFO.
+Schwerpunkt war der Code, den 0.1.18 eingeführt hat — die Home-Tags. Beide
+Datenverlust-Zusicherungen, die R6/R7 schon geschlossen hatten, waren dadurch wieder offen.
+
+### Behoben
+- **R9-1 (P1) Default-Lauf löschte Origins fremder Homes.** `_unter_pfad` entfernt seit
+  0.1.18 das Home-Präfix vor dem Pfadvergleich; `purge_missing_origins` löste den
+  gestrippten Pfad dann gegen die **eigene** Wurzel auf. Ein Origin
+  `benchmark/skills/x/SKILL.md` galt damit als `~/.hermes/skills/x/SKILL.md`, stand im
+  Default-Home nicht in `keep` und wurde gelöscht. Gemessen mit echtem Store:
+  `deleted=1`, der Profil-Eintrag war weg (R6-2-Regression).
+  Neu: `store._origin_heimat()` bestimmt das Home eines Origins (Tag, `""` = Default,
+  `None` = absolut/nicht zuordenbar), `store._origin_pfad()` liefert den Vergleichspfad
+  nur für Origins des **eigenen** Homes. `purge_missing_origins(home_tag=…)` bekommt den
+  Tag vom Importer (`HOME_TAG`). Fremde Homes bleiben unberührt — weder gelöscht noch in
+  der Anteilsprüfung mitgezählt.
+- **R9-2 (P2) Anteilsprüfung rechnete mit einer anderen Pfadform als die Wurzelprüfung.**
+  `keep`-Mitgliedschaft lief über `_norm_pfad(origin, basis)` (ohne Tag-Strip),
+  Wurzelzugehörigkeit über `_unter_pfad()` (mit Tag-Strip). Für getaggte Origins kamen
+  zwei verschiedene Pfade heraus: gemessen `nur 0 von 92 bekannten Origins … (0.0 %)`,
+  also stilles Sperren des Aufräumens statt 97 %. Beide Seiten laufen jetzt über
+  `_origin_pfad()`; `keep` darf Origins **und** absolute Pfade enthalten.
+- **R9-3 (P3) Tool-Antwort brach `max_chars`.** Der JSON-Rahmen je Treffer war mit 120
+  Zeichen geschätzt, der echte Rahmen hängt an `skill`/`source`. Gemessen mit
+  300-Zeichen-Skill: Budget 300 → **523 Zeichen**, Budget 600 → **642**, Budget 1000 →
+  **1043**. Zusätzlich fehlte der Wrapper in der Rechnung. Jetzt wird am fertigen Payload
+  über `_kuerze_json()` gedeckelt (misst exakt, kürzt Treffer statt sie zu verwerfen).
+  Nachmessung: 12 Kombinationen (Budget 600/1000/3000/6000 × snippet 100/400/4000) alle
+  innerhalb des Budgets.
+- **R9-4 (P3) Schema-Doku versprach `limit` default 6, geliefert wurden 4.** Die
+  Beschreibung wird jetzt aus `DEFAULTS['maxHits']` und `TOOL_LIMIT_MAX` gebildet und
+  kann nicht mehr auseinanderlaufen.
+
+### Nicht geändert (INFO)
+- `on_profile_renamed` prüft `profileIsolation` nicht (asymmetrisch zu
+  `on_profile_created`); ohne Isolation existiert keine Profil-DB, der `exists`-Guard
+  fängt es ab. `_profile_db_path` enthält einen toten `if not base`-Check nach `abspath`.
+
+### Tests
+- `tests/test_hunt_r9.py`: 17 Tests (Unit + Integration über `importer.py` als
+  Subprozess). Gegenprobe auf 0.1.18: 3 Verhaltens-Tests fallen durch
+  (`Default-Lauf/Profil-Origins`, `Purge-Unit`, `Anteilsprüfung`).
+- Gesamt: 355 Tests, Coverage 96,9 %, `ruff check` sauber.
+
 ## [0.1.18] — 2026-11-22
 
 Nachtrag zu Bug-Hunt-Runde 8: die drei dort offen gebliebenen Punkte, alle behoben.

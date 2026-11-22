@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.18"
+PLUGIN_VERSION = "0.1.19"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -890,7 +890,9 @@ class Fts5MemoryProvider:
                    "Exakte Volltextsuche im lokalen FTS5-Memory (BM25). Nutze es fuer Ports, "
                    "Pfade, systemd-Unit-Namen, Regeln und fruehere Fakten statt zu raten.",
                    {"query": {"type": "string", "description": "Suchbegriffe, Freitext"},
-                    "limit": {"type": "integer", "description": "Treffer (default 6)"},
+                    "limit": {"type": "integer",
+                              "description": f"Treffer (default {DEFAULTS['maxHits']}, "
+                                             f"max {TOOL_LIMIT_MAX})"},
                     "scope": {"type": "string", "description": "optional: nur ein Scope"},
                     "skill": {"type": "string",
                               "description": "optional: nur ein Skill (auch dessen references)"},
@@ -979,37 +981,36 @@ class Fts5MemoryProvider:
                 budget = max(untergrenze,
                              min(self._int_arg(args, "max_chars", budget_max), budget_max))
                 results: list[dict[str, Any]] = []
-                used = 0
                 for hit in hits:
                     text = (_snippet(hit["content"], snippet_chars, terms)
                             if snippet_chars > 0 else hit["content"])
-                    size = len(text) + 120  # JSON-Rahmen je Treffer
-                    if results and used + size > budget:
-                        break
-                    if not results and size > budget:
-                        # Auch der erste Treffer muss ins Budget: ein 9-kB-Chunk bei
-                        # max_chars=100 war der einzige Weg, das Versprechen "hart
-                        # gedeckelt" zu brechen. Kuerzen statt verwerfen — ein gekuerzter
-                        # Treffer ist besser als keiner, ein Budgetbruch ist es nicht.
-                        platz = budget - 120
-                        if platz <= 0:
-                            break
-                        text = text[:platz - 1] + "…"
-                        size = len(text) + 120
                     results.append({"id": hit["id"], "score": round(hit["score"], 3),
                                     "scope": hit["scope"], "skill": hit.get("skill", ""),
                                     "source": hit["source"], "content": text})
-                    used += size
+                # Gedeckelt wird am FERTIGEN Payload, nicht am einzelnen Treffer: der
+                # Wrapper ({"results":…,"chars":…,"omitted":…}) kostet selbst Zeichen.
+                # Mit der alten Schaetzung "len(text) + 120" lieferte die Antwort 642
+                # Zeichen bei Budget 600 und 523 bei Budget 300, wenn der skill-Name
+                # lang war (R9-3, gemessen).
+                stand = {"n": 0, "chars": 0}
+
+                def bau_search(es: list[dict[str, Any]]) -> str:
+                    stand["n"] = len(es)
+                    stand["chars"] = sum(len(e.get("content", "")) for e in es)
+                    payload: dict[str, Any] = {
+                        "results": es, "chars": stand["chars"],
+                        "omitted": max(0, len(hits) - len(es))}
+                    if store.last_error:
+                        payload["warnung"] = f"SUCHINDEX-FEHLER: {store.last_error}"
+                    return json.dumps(payload, ensure_ascii=False)
+
+                ausgabe = _kuerze_json(results, bau_search, budget, behalte_ersten=True)
                 # Erst hier loggen: gemeint ist, was ausgeliefert wurde, nicht was die Suche
                 # fand. Vorher standen 6 im Log bei 2 Ergebnissen im Kontext (Prefetch macht
                 # das seit 0.1.9 genauso) — das Miss-Log ist die Quelle fuer neue Gold-Fragen.
-                _log(len(results), min((r["score"] for r in results), default=0.0))
-                payload: dict[str, Any] = {"results": results,
-                                           "chars": used,
-                                           "omitted": max(0, len(hits) - len(results))}
-                if store.last_error:
-                    payload["warnung"] = f"SUCHINDEX-FEHLER: {store.last_error}"
-                return json.dumps(payload, ensure_ascii=False)
+                _log(stand["n"],
+                     min((r["score"] for r in results[:stand["n"]]), default=0.0))
+                return ausgabe
 
             if tool_name == "fts5_memory_context":
                 entry_id = self._int_arg(args, "id", 0)
