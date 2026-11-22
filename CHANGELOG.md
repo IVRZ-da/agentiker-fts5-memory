@@ -24,6 +24,15 @@ einen Regressionstest in `tests/test_hunt_r5.py`.
   Prefetch, Tool-Fehler bei reinen Leseanfragen. Rebuild-Fehler werden jetzt als
   `ok=False` + `detail` gemeldet; `OperationalError` (locked/readonly/disk full) gilt
   nicht mehr als Indexkorruption. Neuer Parameter `rank` (1 = Docsize-Pruefung).
+- R5-2 (zweite Stelle): Auch `_init_schema` lief bei JEDEM Oeffnen durch
+  `executescript(SCHEMA)` — schon das Parsen von `CREATE TABLE IF NOT EXISTS` zieht eine
+  Schreibsperre. Lief ein Reindex, scheiterte der Start eines neuen Stores nach dem
+  busy_timeout mit `database is locked`. Jetzt entscheidet ein rein lesender
+  Struktur-Check (`user_version` + Pflichtobjekte + Spalten + Hash-Unique), ob das
+  Schema angelegt werden muss; `_migrate()` laeuft weiterhin (Backfills, Stempel).
+  Sperr-Fehler beim Init werden als `last_error` gemeldet statt zu werfen.
+  `integrity_check()` liefert bei "nicht pruefbar" jetzt `ok=False` + `pruefbar=False`
+  (vorher `ok=True`, was "ungeprueft" als "in Ordnung" ausgab).
 - R5-9: Eine gescheiterte `_init_schema` schrieb beim Aufraeumen den "sauber geprueft"-
   Stempel. Der naechste Start uebersprang `integrity_check` und lief ohne Alarm auf
   einem leeren Index weiter. `close(write_stamp=False)` im Abbruchpfad.

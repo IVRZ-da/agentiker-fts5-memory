@@ -17,6 +17,22 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".hermes", "fts5_memory", "memory.db")
 
+# Wird in PRAGMA user_version geschrieben, nachdem Schema und Migrationen durch sind.
+# Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
+SCHEMA_VERSION = 3
+# Objekte, ohne die der Store nicht arbeiten kann. Fehlt eines, laeuft executescript.
+_PFLICHT_OBJEKTE = ("entries", "entries_fts", "entries_ai", "entries_ad", "entries_au",
+                    "meta", "query_log")
+# Meldungen, bei denen ein Fehlschlag NICHT als Schema-Fehler gilt: die Reparatur war
+# nur gerade nicht moeglich. Alles andere (z.B. "no such column") bleibt ein Fehler.
+_SPERRE_MELDUNGEN = ("locked", "busy", "readonly", "read-only", "read only",
+                     "disk is full", "unable to open")
+
+
+def _ist_sperre(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(meldung in text for meldung in _SPERRE_MELDUNGEN)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -401,13 +417,53 @@ class Store:
         except OSError:
             pass
 
+    def _schema_aktuell(self) -> bool:
+        """True, wenn Schema und Migrationen schon aktuell sind — rein lesend.
+
+        Geprueft wird die Struktur, nicht nur ``user_version``: eine DB aus 0.1.13 hat
+        user_version 0, ist aber vollstaendig. Sie darf ohne Schreibsperre oeffnen.
+        ``user_version`` > SCHEMA_VERSION heisst: neuere Version, nicht anfassen.
+        """
+        conn = self._connect()
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, SCHEMA_VERSION):
+                return False
+            namen = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','trigger')")}
+            if not all(objekt in namen for objekt in _PFLICHT_OBJEKTE):
+                return False
+            spalten = {row[1] for row in conn.execute("PRAGMA table_info(entries)")}
+            if "skill" not in spalten:
+                return False
+            return not self._has_global_hash_unique(conn)
+        except sqlite3.Error:
+            return False
+
     def _init_schema(self) -> None:
         conn = self._connect()
-        conn.executescript(SCHEMA)
-        if not self._migrated:
-            self._migrate(conn)
+        try:
+            if not self._schema_aktuell():
+                # executescript() nur bei Bedarf: schon das Parsen von
+                # "CREATE TABLE IF NOT EXISTS" beginnt eine Write-Transaktion. Lief
+                # gerade ein Reindex, scheiterte der Start eines neuen Stores nach dem
+                # busy_timeout mit "database is locked" (Teil von R5-2).
+                conn.executescript(SCHEMA)
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if not self._migrated:
+                # _migrate() ist NICHT optional: hier laufen die Daten-Backfills und die
+                # Stempel-Reparatur (fehlender .fts-check -> integrity_check + rebuild).
+                self._migrate(conn)
+                self._migrated = True
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if not _ist_sperre(exc):
+                raise
+            # locked/read-only/full: Reparatur jetzt nicht moeglich. Der Store bleibt
+            # offen und meldet den Ausfall, statt den Aufrufer ohne Store zu lassen.
             self._migrated = True
-        conn.commit()
+            self.last_error = f"SUCHINDEX: Schema nicht initialisierbar ({exc})"
+            logger.warning("fts5_memory: Schema-Init blockiert: %s", exc)
         # Hier KEIN _write_stamp(): der Stempel beschreibt den Zustand NACH einem
         # sauberen Schliessen (WAL gecheckpointet). Wuerde er hier nach dem Connect
         # geschrieben, enthielte er die frisch angelegte WAL und der naechste Start
@@ -850,7 +906,9 @@ class Store:
             # galt jeder DatabaseError als Korruption, der Rebuild lief los und riss den
             # Store mit: Store() warf 'attempt to write a readonly database', obwohl der
             # Kommentar oben read-only ausdruecklich unterstuetzt (gemessen).
-            ok, detail, pruefbar = True, f"nicht pruefbar: {type(exc).__name__}: {exc}", False
+            # ok=False, aber pruefbar=False: "nicht geprueft" ist nicht "in Ordnung".
+            # Kein last_error — der Index ist nicht als kaputt befundet, nur unbekannt.
+            ok, detail, pruefbar = False, f"nicht pruefbar: {type(exc).__name__}: {exc}", False
         except sqlite3.DatabaseError as exc:
             ok, detail = False, f"{type(exc).__name__}: {exc}"
             # Auch fuer search() sichtbar machen: ein inkonsistenter Index liefert dort
