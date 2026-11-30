@@ -360,19 +360,25 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
                                             unterbrochen=unlesbar,
                                             home_tag=HOME_TAG)
     else:  # pragma: no cover - nur fuer Altvergleiche
-        result = {"added": store.add_many(items), "removed": 0}
+        result = {"added": store.add_many(items), "removed": 0,
+                  "superseded": 0, "reactivated": 0}
         stale = 0
 
     store.set_meta("last_index_run", time.strftime("%Y-%m-%dT%H:%M:%S"))
     store.set_meta("last_index_added", str(result["added"]))
-    store.set_meta("last_index_removed", str(result["removed"] + stale))
-    geaendert = result["added"] + result["removed"] + stale
+    # "removed" heisst seit 0.1.21: aus dem Index verschwunden — geschlossene Fassungen
+    # (superseded) und verwaiste Origins (stale) gehoeren dazu. Sonst meldet der Lauf
+    # 0 Entfernungen, obwohl 363 Chunks nicht mehr durchsuchbar sind.
+    verschwunden = result["removed"] + result["superseded"] + stale
+    store.set_meta("last_index_removed", str(verschwunden))
+    geaendert = result["added"] + result["reactivated"] + verschwunden
     if geaendert:
         # optimize/VACUUM kosten bei 21.000 Eintraegen ~10 s. Ohne Aenderung gibt es
         # nichts zu verdichten, dann bleibt der Lauf bei unter zwei Sekunden.
         store.optimize()
     return {"dry_run": False, "candidates": len(items), "origins": len(by_origin),
             "added": result["added"], "removed": result["removed"], "stale": stale,
+            "superseded": result["superseded"], "reactivated": result["reactivated"],
             "optimized": bool(geaendert), "stats": store.stats()}
 
 
@@ -397,7 +403,8 @@ def main() -> int:
     try:
         result = import_all(store, verbose=args.verbose)
         stats = result["stats"]
-        print(f"importiert: {result['added']} neu, {result['removed']} ersetzt, "
+        print(f"importiert: {result['added']} neu, {result['removed']} geloescht, "
+              f"{result['superseded']} geschlossen, {result['reactivated']} reaktiviert, "
               f"{result['stale']} verwaist entfernt "
               f"({result['candidates']} Kandidaten aus {result['origins']} Quellen)")
         print(f"Bestand: {stats['entries']} Eintraege, {stats['db_bytes'] / 1024:.0f} KB, "

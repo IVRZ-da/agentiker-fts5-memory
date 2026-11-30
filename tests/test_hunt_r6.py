@@ -378,7 +378,8 @@ class TestR6VersionUndSymlinks:
         store.close()
 
         roh = sqlite3.connect(db)
-        assert roh.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert roh.execute("PRAGMA user_version").fetchone()[0] == 4, \
+            "0.1.21 hat das Schema auf 4 gehoben (valid_until/superseded_by)"
         roh.close()
 
     def test_r6_10_symlink_datei_wird_nicht_indiziert(self, tmp_path):

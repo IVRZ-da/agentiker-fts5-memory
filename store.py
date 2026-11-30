@@ -28,7 +28,7 @@ MIN_BESTAND_FUER_ANTEIL = 20
 
 # Wird in PRAGMA user_version geschrieben, nachdem Schema und Migrationen durch sind.
 # Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # Objekte, ohne die der Store nicht arbeiten kann. Fehlt eines, laeuft executescript.
 _PFLICHT_OBJEKTE = ("entries", "entries_fts", "entries_ai", "entries_ad", "entries_au",
                     "meta", "query_log")
@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS entries (
   position   INTEGER NOT NULL DEFAULT 0,
   content    TEXT    NOT NULL,
   hash       TEXT    NOT NULL,
+  -- Supersession (0.1.21): eine Fassung wird beim Re-Import nicht geloescht, sondern
+  -- mit valid_until geschlossen. Leer = gueltig. Der Suchpfad filtert darauf, die
+  -- Historie bleibt nachschlagbar (seit wann gilt ein Port, was stand vorher da).
+  -- superseded_by zeigt auf die neue Fassung gleicher position, wenn es eine gibt.
+  valid_until   TEXT    NOT NULL DEFAULT '',
+  superseded_by INTEGER NOT NULL DEFAULT 0,
   -- Dedupe gilt pro Quelle, nicht global: derselbe Absatz kann in SKILL.md und in
   -- references/ stehen. Global UNIQUE hiess, dass nur die Erstdatei ihn besitzt —
   -- und beim Loeschen der Erstdatei der Inhalt komplett verschwand.
@@ -63,6 +69,8 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS entries_created_idx ON entries(created_at);
 CREATE INDEX IF NOT EXISTS entries_scope_idx   ON entries(scope);
+-- Index auf valid_until legt _migrate() an: im SCHEMA scheitert er auf einer alten DB,
+-- weil executescript VOR den ALTER TABLE laeuft (no such column: valid_until).
 
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
@@ -586,11 +594,14 @@ class Store:
                 # gerade ein Reindex, scheiterte der Start eines neuen Stores nach dem
                 # busy_timeout mit "database is locked" (Teil von R5-2).
                 conn.executescript(SCHEMA)
-                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             if not self._migrated:
                 # _migrate() ist NICHT optional: hier laufen die Daten-Backfills und die
                 # Stempel-Reparatur (fehlender .fts-check -> integrity_check + rebuild).
                 self._migrate(conn)
+                # Stempel ERST nach erfolgreicher Migration. Vorher stand er davor: brach
+                # _migrate() ab, galt die DB beim naechsten Start als fertig migriert
+                # (0.1.21: halb migriert, user_version 4, Spalten fehlten).
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 self._migrated = True
             if version != SCHEMA_VERSION:
                 # Auch eine vollstaendige Alt-DB (user_version 0, alles bis 0.1.13) bekommt
@@ -740,6 +751,14 @@ class Store:
         if "position" not in columns:
             conn.execute("ALTER TABLE entries ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_pos_idx ON entries(origin, position)")
+        # Supersession (0.1.21): bestehende Zeilen sind gueltig (Default ''), es gibt nichts
+        # zu backfillen. ALTER statt Tabellen-Rebuild, weil der FTS-Index external-content
+        # ist und ein Rebuild bei 24k Zeilen den kompletten Index neu schreiben wuerde.
+        if "valid_until" not in columns:
+            conn.execute("ALTER TABLE entries ADD COLUMN valid_until TEXT NOT NULL DEFAULT ''")
+        if "superseded_by" not in columns:
+            conn.execute("ALTER TABLE entries ADD COLUMN superseded_by INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS entries_valid_idx ON entries(valid_until)")
         # UPDATE-Trigger auf die indexierten Spalten verengen: alte Trigger aus frueheren
         # Versionen kennen das "OF content, scope" nicht und wuerden bei jedem skill-Update
         # den kompletten FTS-Index neu schreiben.
@@ -885,33 +904,58 @@ class Store:
         """
         conn = self._connect()
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
-        added = removed = 0
+        added = removed = superseded = reactivated = 0
         with conn:
             for origin, items in mapping.items():
                 if not origin or origin in self.PROTECTED_ORIGINS:
                     continue
                 rows = self._rows_for(
                     [{**item, "origin": item.get("origin") or origin} for item in items], now)
-                bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "")
+                bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "",
+                                   row[3] or "")
                            for row in conn.execute(
-                               "SELECT hash, position, scope FROM entries WHERE origin=? AND source IN "
+                               "SELECT hash, position, scope, valid_until FROM entries "
+                               "WHERE origin=? AND source IN "
                                "('memory','user','skill','reference')", (origin,))}
                 have = set(bestand)
                 # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
                 # _rows_for(); eine zusaetzliche Spalte (position) hat den festen Index
                 # 6 sonst still auf `content` verschoben.
                 want = {row[-1] for row in rows}
-                weg = have - want
+                # Verschwundene Chunks werden seit 0.1.21 geschlossen statt geloescht:
+                # die Fassung gilt nicht mehr (search filtert valid_until=''), bleibt
+                # aber fuer den Audit und die Frage "seit wann gilt X" erhalten.
+                # Bereits geschlossene Zeilen zaehlen nicht erneut.
+                weg = [h for h in (have - want) if not bestand[h][2]]
                 if weg:
                     conn.executemany(
-                        "DELETE FROM entries WHERE origin=? AND hash=?",
-                        [(origin, h) for h in weg])
-                    removed += len(weg)
+                        "UPDATE entries SET valid_until=? "
+                        "WHERE origin=? AND hash=? AND valid_until=''",
+                        [(now, origin, h) for h in weg])
+                    superseded += len(weg)
+                # Inhalt kommt zurueck (Datei zurueckgerollt, Block wieder eingefuegt):
+                # Zeile wieder oeffnen. Ohne das blockiert UNIQUE(hash, origin) den
+                # Insert, und der Fakt waere fuer immer unsichtbar.
+                zurueck = [h for h in want if h in bestand and bestand[h][2]]
+                if zurueck:
+                    conn.executemany(
+                        "UPDATE entries SET valid_until='', superseded_by=0 "
+                        "WHERE origin=? AND hash=?", [(origin, h) for h in zurueck])
+                    reactivated += len(zurueck)
                 neu = [row for row in rows if row[-1] not in have]
                 if neu:
                     before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
                     self._insert_rows(conn, neu)
                     added += conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - before
+                    # Vorgaengerfassung verlinken: gleiche Dokumentposition ist die einzige
+                    # deterministische Zuordnung (der Hash aendert sich ja gerade).
+                    neue_pos = sorted({row[5] if row[5] is not None else 0 for row in neu})
+                    conn.executemany(
+                        "UPDATE entries SET superseded_by=COALESCE(("
+                        "  SELECT n.id FROM entries n WHERE n.origin=? AND n.position=? "
+                        "  AND n.valid_until='' ORDER BY n.id DESC LIMIT 1), 0) "
+                        "WHERE origin=? AND position=? AND valid_until!='' AND superseded_by=0",
+                        [(origin, pos, origin, pos) for pos in neue_pos])
                 # Position und Scope angleichen.
                 # Position, weil ein neuer Block am Dateianfang sonst auf 0 landet und die
                 # alten Positionen stehen bleiben (gemessen: A,X,B -> 0,0,1; neighbors()
@@ -922,7 +966,10 @@ class Store:
                         for row in rows}
                 verschoben = [(pos, scope, origin, h)
                               for h, (pos, scope) in soll.items()
-                              if h in bestand and bestand[h] != (pos, scope)]
+                              # [:2] weil bestand seit 0.1.21 (position, scope, valid_until)
+                              # traegt; ohne den Schnitt war der Vergleich immer wahr und
+                              # jeder Lauf schrieb alle Zeilen neu.
+                              if h in bestand and bestand[h][:2] != (pos, scope)]
                 if verschoben:
                     conn.executemany(
                         "UPDATE entries SET position=?, scope=? WHERE origin=? AND hash=?",
@@ -936,11 +983,16 @@ class Store:
                 leer = [o for o in set(seen) - set(mapping)
                         if o and o not in self.PROTECTED_ORIGINS]
                 for origin in leer:
+                    # Auch hier schliessen statt loeschen (0.1.21): die Datei ist
+                    # verschwunden, ihre Chunks gelten nicht mehr, bleiben aber als
+                    # Historie. prune_superseded() bzw. purge raeumen endgueltig auf.
                     cur = conn.execute(
-                        "DELETE FROM entries WHERE origin=? AND source IN "
-                        "('memory','user','skill','reference')", (origin,))
-                    removed += cur.rowcount or 0
-        return {"added": added, "removed": removed}
+                        "UPDATE entries SET valid_until=? "
+                        "WHERE origin=? AND source IN ('memory','user','skill','reference') "
+                        "AND valid_until=''", (now, origin))
+                    superseded += cur.rowcount or 0
+        return {"added": added, "removed": removed,
+                "superseded": superseded, "reactivated": reactivated}
 
     def purge_missing_origins(self, keep: set[str],
                               under: str | Iterable[str] = "",
@@ -1039,9 +1091,12 @@ class Store:
             p = _origin_pfad(k, home_tag, basis)
             if p is not None:
                 bekannt.add(p)
+        # Nur gueltige Zeilen zaehlen: die Anteilspruefung soll den DURCHSUCHBAREN Bestand
+        # bewerten. Mit geschlossenen Fassungen (0.1.21) wuerde ein Origin, dessen Datei
+        # verschwunden ist, sonst ewig als "bekannt" gelten und nie aufgeraeumt.
         known = [row[0] for row in conn.execute(
             "SELECT DISTINCT origin FROM entries WHERE source IN "
-            "('memory','user','skill','reference')")]
+            "('memory','user','skill','reference') AND valid_until=''")]
         # Origin -> Vergleichspfad, aber nur fuer Origins des EIGENEN Homes. Fremde Homes
         # (getaggte Profil-Origins in einem Default-Lauf) bekommen None: sie werden
         # weder geloescht noch in der Anteilspruefung mitgezaehlt (R9-1/R9-2).
@@ -1300,7 +1355,7 @@ class Store:
         # hoeheren IDs wieder ein — `id BETWEEN` traefe danach fremde Chunks oder keinen.
         rows = conn.execute(
             "SELECT id, content, origin, source, scope, skill, created_at FROM entries "
-            "WHERE origin=? ORDER BY position, id", (origin,)).fetchall()
+            "WHERE origin=? AND valid_until='' ORDER BY position, id", (origin,)).fetchall()
         index = next((i for i, r in enumerate(rows) if r["id"] == int(entry_id)), None)
         if index is None:  # pragma: no cover - nur bei parallelem Loeschen zwischen den Queries
             return []
@@ -1346,12 +1401,16 @@ class Store:
 
     # ------------------------------------------------------------------ reads
     def search(self, query: str, limit: int = 6, scope: str = "",
-               skill: str = "") -> list[dict[str, Any]]:
+               skill: str = "", include_superseded: bool = False) -> list[dict[str, Any]]:
         """Zweistufige BM25-Suche: AND-Treffer zuerst, dann OR-Treffer als Auffuellung.
 
         Beide Pools werden ausgeschoepft (kein vorzeitiger Abbruch), dedupliziert und nach
         (Prioritaet, bm25) gemischt: ein Chunk, der alle Frageterme enthaelt, steht vor einem
         Chunk, der nur ein haeufiges Wort trifft. Rueckgabe nach bm25 (kleiner = besser).
+
+        ``include_superseded`` nimmt seit 0.1.21 auch geschlossene Fassungen mit auf
+        (Audit: "was stand vorher da"). Der Normalfall sieht nur gueltige Zeilen, damit
+        eine geaenderte Datei nicht zwei widersprechende Antworten liefert.
         """
         limit = max(1, int(limit))
         pool_cap = max(limit * 3, 24)
@@ -1366,7 +1425,7 @@ class Store:
         for prio, match in pools:
             if not match:
                 continue
-            for row in self._run_match(match, pool_cap, scope, skill):
+            for row in self._run_match(match, pool_cap, scope, skill, include_superseded):
                 if row["id"] in seen:
                     continue
                 seen.add(row["id"])
@@ -1378,12 +1437,14 @@ class Store:
         return collected[:limit]
 
     def _run_match(self, match: str, limit: int, scope: str = "",
-                   skill: str = "") -> list[dict[str, Any]]:
+                   skill: str = "", include_superseded: bool = False) -> list[dict[str, Any]]:
         sql = ("SELECT e.id, e.content, e.source, e.origin, e.scope, e.skill, e.created_at, "
-               "       bm25(entries_fts) AS score "
+               "       e.valid_until, e.superseded_by, bm25(entries_fts) AS score "
                "FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid "
                "WHERE entries_fts MATCH ?")
         params: list[Any] = [match]
+        if not include_superseded:
+            sql += " AND e.valid_until=''"
         if scope:
             sql += " AND e.scope = ?"
             params.append(scope)
@@ -1433,8 +1494,9 @@ class Store:
         return rows
 
     def list_recent(self, limit: int = 20, scope: str = "", skill: str = "") -> list[dict[str, Any]]:
-        sql = "SELECT id, content, source, origin, scope, skill, created_at FROM entries"
-        where, params = [], []
+        sql = ("SELECT id, content, source, origin, scope, skill, created_at, valid_until "
+               "FROM entries")
+        where, params = ["valid_until=''"], []
         if scope:
             where.append("scope = ?")
             params.append(scope)
@@ -1449,9 +1511,28 @@ class Store:
 
     def get(self, entry_id: int) -> Optional[dict[str, Any]]:
         row = self._connect().execute(
-            "SELECT id, content, source, origin, scope, skill, created_at FROM entries WHERE id=?",
+            "SELECT id, content, source, origin, scope, skill, created_at, valid_until, "
+            "superseded_by FROM entries WHERE id=?",
             (int(entry_id),)).fetchone()
         return dict(row) if row else None
+
+    def prune_superseded(self, max_days: int = 90) -> int:
+        """Geschlossene Fassungen nach ``max_days`` endgueltig entfernen.
+
+        Ohne Deckel waechst der Store mit jedem Skill-Update um die geaenderten Chunks
+        (gemessen: 363 bei einem Reindex am 30.11.). Der Suchpfad sieht sie ohnehin nicht,
+        sie kosten nur Platz. ``max_days <= 0`` heisst: nie aufraeumen.
+        """
+        if int(max_days) <= 0:
+            return 0
+        grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
+                               time.localtime(time.time() - int(max_days) * 86400))
+        conn = self._connect()
+        cur = conn.execute(
+            "DELETE FROM entries WHERE valid_until<>'' AND valid_until < ?", (grenze,))
+        conn.commit()
+        self._stats_cache = None
+        return cur.rowcount or 0
 
     def stats(self) -> dict[str, Any]:
         """Bestand, Quellen, Scopes, Skills, Frische.
@@ -1468,8 +1549,13 @@ class Store:
 
         conn = self._connect()
         total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+        # Seit 0.1.21 bleiben geschlossene Fassungen im Store (Audit, "seit wann gilt X").
+        # Sie duerfen nicht als Bestand zaehlen: die Suche sieht sie nicht.
+        superseded = conn.execute(
+            "SELECT COUNT(*) FROM entries WHERE valid_until<>''").fetchone()[0]
         by_source = {r[0]: r[1] for r in conn.execute(
-            "SELECT source, COUNT(*) FROM entries GROUP BY source ORDER BY 2 DESC")}
+            "SELECT source, COUNT(*) FROM entries WHERE valid_until='' "
+            "GROUP BY source ORDER BY 2 DESC")}
         by_scope = {r[0]: r[1] for r in conn.execute(
             "SELECT scope, COUNT(*) FROM entries WHERE scope<>'' GROUP BY scope "
             "ORDER BY 2 DESC LIMIT 15")}
@@ -1482,7 +1568,8 @@ class Store:
         # Wer daraus Speicherbedarf oder Backup-Volumen ableitet, lag sonst komplett
         # daneben. stamp = (mtime_db, size_db, mtime_wal, size_wal).
         size = (stamp[1] + stamp[3]) if stamp else 0
-        result = {"entries": total, "by_source": by_source, "by_scope": by_scope,
+        result = {"entries": total, "valid": total - superseded, "superseded": superseded,
+                  "by_source": by_source, "by_scope": by_scope,
                   "by_skill": by_skill, "db_path": self.db_path, "db_bytes": size,
                   "last_indexed": self.get_meta("last_index_run") or newest,
                   "newest_entry": newest}

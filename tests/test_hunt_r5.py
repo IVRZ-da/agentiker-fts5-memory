@@ -205,7 +205,8 @@ class TestPositionUndScope:
         s.replace_origins({"/o/d.md": block(("X", "memory"), ("A", "neu"), ("B", "memory"))})
 
         zeilen = [(r["content"], r["position"], r["scope"]) for r in s._connect().execute(
-            "SELECT content, position, scope FROM entries ORDER BY position")]
+            "SELECT content, position, scope FROM entries WHERE valid_until='' "
+            "ORDER BY position")]
         assert zeilen == [("X", 0, "memory"), ("A", 1, "neu"), ("B", 2, "memory")]
 
         vorher = s._connect().total_changes

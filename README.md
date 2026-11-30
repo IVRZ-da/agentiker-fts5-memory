@@ -84,6 +84,22 @@ Regression gate (15 preamble × position combinations plus four negative control
 python3 tests/bench.py --k 4 --noise all --assert-noise-min 86
 ```
 
+## Supersession
+
+A changed file no longer deletes its previous version — it closes it. `entries` carries
+`valid_until` (empty = valid) and `superseded_by` (the replacement at the same document
+position). The search path only sees valid rows, so a rewritten skill cannot answer with two
+contradicting values; `search(include_superseded=True)` returns the history for auditing
+("since when does this port apply, what was there before").
+
+Deliberately **not** built: merging facts across origins. An inventory of the corpus found no
+fact conflicts at all — `firecrawl` naming 3002 (API), 8081 (MCP server) and 9222 (CDP bridge)
+is three true statements, not a contradiction. Resolving those against each other would
+destroy correct knowledge. See `KONFLIKTE-2026-11-30.md`.
+
+Closed versions are capped by `prune_superseded(max_days=90)`; the nightly reindex calls it
+(`FTS5_PRUNE_DAYS`, `0` disables). Without a cap the store would grow with every skill edit.
+
 ## Tools
 
 | Tool | Purpose |

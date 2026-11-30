@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.1.21] — 2026-11-30
+
+**Supersession: eine geänderte Datei löscht ihre alte Fassung nicht mehr, sie schließt sie.**
+
+### Warum genau das und nicht mehr
+
+Die Inventur vor dem Bau (`KONFLIKTE-2026-11-30.md`) hat die ursprüngliche V9-Idee
+widerlegt: Der Korpus enthält **keine Fakten-Widersprüche**. Was wie einer aussieht, sind
+Attribute verschiedener Komponenten — `firecrawl` nennt 3002 (API), 8081 (MCP-Server),
+9222/9223 (CDP-Bridge), und alle drei sind gleichzeitig wahr. Eine „ein Wert gilt"-
+Supersession hätte korrektes Wissen gelöscht. Beliebige Token-Heuristiken lieferten 3.500
+„Konflikte", davon praktisch alles Artefakt (`bash` „hat" 63 Ports).
+
+Der einzige echte Supersessions-Fall ist die **Datei-Version**: Wird eine SKILL.md
+geändert, wurden die alten Chunks bisher gelöscht (Reindex am 30.11.: −363). Danach war
+nicht mehr nachvollziehbar, was vorher galt.
+
+### Neu
+
+- Spalten `valid_until` (leer = gültig) und `superseded_by` auf `entries`, Schema 3 → 4.
+  Migration additiv per `ALTER TABLE`, kein Tabellen-Rebuild (der FTS-Index ist
+  external-content und hätte 24k Zeilen neu geschrieben).
+- `replace_origins()` **schließt** verschwundene Chunks statt sie zu löschen und verlinkt
+  die Vorgängerfassung über die Dokumentposition (`superseded_by`). Ein wiederkehrender
+  Inhalt wird reaktiviert — ohne diesen Zweig hätte `UNIQUE(hash, origin)` den Insert
+  blockiert und den Fakt dauerhaft unsichtbar gemacht.
+- Suchpfad (`search`, `prefetch`, `fts5_memory_search`, `list_recent`, `neighbors`) liefert
+  nur gültige Zeilen. `search(include_superseded=True)` gibt die Historie für den Audit.
+- `prune_superseded(max_days=90)` als Deckel; der Cron-Reindex ruft ihn auf
+  (`FTS5_PRUNE_DAYS`). Ohne Deckel wächst der Store mit jedem Skill-Update.
+- `stats()` trennt `valid` und `superseded`.
+
+### Behoben (beim Bau gefunden)
+
+- **`PRAGMA user_version` stand VOR der Migration.** Brach `_migrate()` ab, galt die DB
+  beim nächsten Start als fertig migriert. Genau das ist heute passiert: halb migriert,
+  Stempel 4, Spalten fehlten.
+- **`bestand[h] != (pos, scope)`** verglich ein 3-Tupel gegen ein 2-Tupel — jeder
+  Reindex-Lauf hätte alle Positionen neu geschrieben.
+- **`neighbors()`** las geschlossene Fassungen und lieferte sie als Nachbar-Chunk.
+- Der Cron loggte Entfernungen nur über `removed`; geschlossene Fassungen wären unsichtbar
+  geblieben (Warnschwelle hätte nie gefeuert).
+
+### Betriebsvorfall (dokumentiert)
+
+Beim ersten Migrationslauf auf der Live-DB meldete SQLite `database disk image is
+malformed` (Tree 7 = `meta`, Index). Ursache nicht abschließend geklärt; vorausgegangen war
+ein I/O-Fehler (`disk I/O error`) bei einem Schreibvorgang um 19:1x. Die Daten waren
+vollständig lesbar — eine um 19:27 gezogene Kopie war `integrity ok`, sie wurde
+zurückgespielt (24.049 Einträge), die beschädigte Datei liegt als
+`memory.db.kaputt-20261130-192818` daneben. Migration danach sauber: Schema 4,
+`integrity ok`, 24.049 gültig, 0 überholt.
+
 ## [0.1.20] — 2026-11-30
 
 **Query-Normalisierung (V3): System-Bloecke fliegen aus der Suchanfrage, bevor gesucht wird.**

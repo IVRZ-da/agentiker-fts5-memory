@@ -37,7 +37,11 @@ class TestGeschrumpfteQuelle:
         result = importer.import_all(store)
 
         assert store.search("SearXNG") == [], "alter Chunk lebt weiter"
-        assert result["removed"] == 1
+        # Seit 0.1.21 (Supersession) wird die Fassung geschlossen statt geloescht: sie ist
+        # aus der Suche verschwunden, bleibt aber als Historie nachschlagbar.
+        assert result["superseded"] == 1
+        assert result["removed"] == 0
+        assert store.search("SearXNG", include_superseded=True)
 
     def test_unlesbare_datei_behaelt_ihren_anteil_weiter(self, tmp_path, monkeypatch):
         """Der Schutz aus Runde 1 (unlesbare Datei) darf nicht verloren gehen."""

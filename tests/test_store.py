@@ -507,9 +507,9 @@ class TestAndPool:
         gesehen = []
         original = store._run_match
 
-        def spion(match, limit, scope="", skill=""):
+        def spion(match, limit, scope="", skill="", include_superseded=False):
             gesehen.append(match)
-            return original(match, limit, scope, skill)
+            return original(match, limit, scope, skill, include_superseded)
 
         monkeypatch.setattr(store, "_run_match", spion)
         store.add("alpha beta gamma delta epsilon zeta")
@@ -538,7 +538,9 @@ class TestReconciliation:
         result = store.replace_origins({"skills/a/x/SKILL.md": [
             {"content": "neuer Chunk", "origin": "skills/a/x/SKILL.md", "source": "skill",
              "scope": "x"}]})
-        assert result == {"added": 1, "removed": 2}
+        # Seit 0.1.21 werden die zwei alten Chunks geschlossen (superseded) statt
+        # geloescht; list_recent zeigt nur gueltige, der Audit sieht beide.
+        assert result == {"added": 1, "removed": 0, "superseded": 2, "reactivated": 0}
         inhalte = {r["content"] for r in store.list_recent(limit=10)}
         assert inhalte == {"neuer Chunk", "unberuehrt andere Datei"}
 

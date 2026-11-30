@@ -271,7 +271,10 @@ class TestReconcile:
         result = import_all(store)
         inhalte = {r["content"] for r in store.list_recent(limit=10)}
         assert inhalte == {"Block neu"}, "der alte Chunk muss verschwunden sein"
-        assert result["added"] == 1 and result["removed"] == 1
+        assert result["added"] == 1
+        # Seit 0.1.21 wird die alte Fassung geschlossen, nicht geloescht.
+        assert result["superseded"] == 1
+        assert result["removed"] == 0
         store.close()
 
     def test_geloeschte_datei_faellt_aus_dem_index(self, tmp_path, monkeypatch):
