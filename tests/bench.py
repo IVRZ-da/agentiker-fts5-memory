@@ -69,6 +69,89 @@ def always_on_text() -> str:
     return "\n".join(parts)
 
 
+# ---------------------------------------------------------------- Rauschmodus
+# Eine System-Praeambel in der Suchanfrage kostet bis zu 70 pp Recall: der Core stellt
+# Cron-Auftraege, Background-Prozesse und Skill-Aufrufe als eigene Bloecke vor die Frage.
+# Gemessen wird hier jede Praeambel-Art an jeder Position, roh (queryNormalize=false)
+# gegen bereinigt (true). Anlass und Zahlen: ANALYSE-2026-11-30.md, Abschnitte 9-11.
+NOISE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "noise.json")
+POSITIONEN = ("vorn", "hinten", "mittendrin")
+
+
+def load_noise(path: str = NOISE_FILE) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return {k: v for k, v in data.items() if not k.startswith("_")}
+
+
+def mit_position(text: str, position: str, frage: str) -> str:
+    """Praeambel an die genannte Stelle setzen.
+
+    ``mittendrin`` legt sie zwischen zwei identische Fragen — die Praeambel steht dann
+    weder am Anfang noch am Ende, und der Recall wird weiter gegen dieselbe Frage gemessen.
+    """
+    if position == "vorn":
+        return text + frage
+    if position == "hinten":
+        return frage + "\n\n" + text
+    return frage + "\n\n" + text + frage
+
+
+def noise_matrix(ev, questions, plugin, store, k: int, namen: list[str],
+                 positionen: tuple[str, ...], noise: dict) -> list[dict]:
+    """Je Praeambel x Position: Quote roh (ohne Bereinigung) und bereinigt."""
+    def provider(normalize: bool):
+        p = plugin.Fts5MemoryProvider({
+            "enabled": True, "prefetchTokens": 400, "maxHits": k,
+            "snippetChars": int(plugin.DEFAULTS["snippetChars"]), "minScore": 0.0,
+            "includeSources": "", "queryLog": False, "queryNormalize": normalize,
+        })
+        p._store = store
+        return p
+
+    roh, sauber = provider(False), provider(True)
+    zeilen = []
+    for name in namen:
+        pre = noise[name]
+        for pos in positionen:
+            m_roh = measure(ev, questions,
+                            lambda q, pre=pre, pos=pos: roh.prefetch(mit_position(pre, pos, q["question"])))
+            m_sau = measure(ev, questions, lambda q, p=pre, ps=pos:
+                            sauber.prefetch(mit_position(p, ps, q["question"])))
+            zeilen.append({"praeambel": name, "position": pos,
+                           "roh": m_roh["quote"], "bereinigt": m_sau["quote"],
+                           "roh_misses": len(m_roh["misses"]),
+                           "bereinigt_misses": len(m_sau["misses"])})
+    return zeilen
+
+
+def negativkontrollen(plugin, questions: list[dict], noise: dict) -> list[dict]:
+    """Faelle, in denen eine zu gierige Bereinigung Schaden anrichtet.
+
+    (a) kurze Praeambel + lange Frage — die Praeambel fliegt, die lange Frage bleibt
+        vollstaendig stehen. Der "kuerzeste Block"-Ansatz wuerde hier die Praeambel
+        waehlen und die Frage loeschen (gemessen 0,0 % Recall).
+    (b) zwei echte Fragen in zwei Absaetzen duerfen nicht auf eine gekuerzt werden.
+    (c) ein Log-Dump ohne Marker bleibt unangetastet (kein ratender Fallback).
+    (d) jede normale Bench-Frage geht Byte fuer Byte unveraendert durch.
+    """
+    kurz = "[SCOUT] syscheck done\n\n"
+    lang = noise["long_frage"]
+    a, b = questions[0]["question"], questions[1]["question"]
+    dump = noise["log_dump"] + lang
+    unveraendert = sum(1 for q in questions
+                       if plugin.normalize_query(q["question"]) == q["question"].strip())
+    faelle = [
+        ("(a) kurze Praeambel + lange Frage", plugin.normalize_query(kurz + lang) == lang),
+        ("(b) zwei Fragen in zwei Absaetzen", plugin.normalize_query(a + "\n\n" + b) == a + "\n\n" + b),
+        ("(c) Log-Dump ohne Marker unveraendert",
+         plugin.normalize_query(dump) == dump.strip()),
+        (f"(d) Bench-Fragen unveraendert ({unveraendert}/{len(questions)})",
+         unveraendert == len(questions)),
+    ]
+    return [{"fall": name, "ok": ok} for name, ok in faelle]
+
+
 def measure(ev, questions: list[dict], answerer, *, warmup_store: Store | None = None) -> dict:
     scores: list[float] = []
     misses: list[str] = []
@@ -118,6 +201,10 @@ def main() -> int:
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--variants", default="",
                     help="Prefetch-Varianten als hits x snippet, z.B. '6x300,4x400,3x500,2x800'")
+    ap.add_argument("--noise", default="",
+                    help="Rauschmodus: cron,bg,scout,plan,skill (oder all) — Praeambel x Position")
+    ap.add_argument("--assert-noise-min", type=float, default=None,
+                    help="exit 1, wenn eine bereinigte Rausch-Quote oder eine Negativkontrolle scheitert")
     args = ap.parse_args()
 
     ev = _load_module("memory_bench_evaluate", EVALUATE)
@@ -177,6 +264,46 @@ def main() -> int:
             }
             print(f"{spec:>16}  {m['quote']:>6.1f}%  {len(m['misses']):>7}  "
                   f"{out['variants'][spec]['block_chars_avg']:>9.1f}  {max(blocks):>9}")
+
+    if args.noise:
+        noise = load_noise()
+        alle = [n for n in ("cron", "bg", "scout", "plan", "skill") if n in noise]
+        if args.noise.strip().lower() == "all":
+            namen = alle
+        else:
+            namen = [n.strip() for n in args.noise.split(",") if n.strip()]
+            unbekannt = [n for n in namen if n not in noise]
+            if unbekannt or not namen:
+                raise SystemExit(f"unbekannte Praeambel: {unbekannt or args.noise!r} "
+                                 f"(bekannt: {', '.join(alle)})")
+        kk = ks[0]
+        out["noise"] = noise_matrix(ev, questions, plugin, store, kk, namen, POSITIONEN, noise)
+        out["guards"] = negativkontrollen(plugin, questions, noise)
+        if not args.quiet:
+            print(f"\nRauschen (K={kk}): Praeambel x Position, roh gegen bereinigt")
+            print(f"{'Praeambel':>10}  {'Position':>10}  {'roh':>7}  {'bereinigt':>10}")
+            for z in out["noise"]:
+                print(f"{z['praeambel']:>10}  {z['position']:>10}  "
+                      f"{z['roh']:>6.1f}%  {z['bereinigt']:>9.1f}%")
+            print("\nNegativkontrollen:")
+            for g in out["guards"]:
+                print(f"  {'OK  ' if g['ok'] else 'FAIL'} {g['fall']}")
+
+    if args.assert_noise_min is not None:
+        if "noise" not in out:
+            print("FAIL: --assert-noise-min braucht --noise", file=sys.stderr)
+            return 1
+        schlecht = [z for z in out["noise"] if z["bereinigt"] < args.assert_noise_min]
+        kontrollen_rot = [g for g in out["guards"] if not g["ok"]]
+        if schlecht or kontrollen_rot:
+            for z in schlecht:
+                print(f"FAIL: {z['praeambel']}/{z['position']} bereinigt {z['bereinigt']}% "
+                      f"< {args.assert_noise_min}% (roh {z['roh']}%)", file=sys.stderr)
+            for g in kontrollen_rot:
+                print(f"FAIL: Negativkontrolle {g['fall']}", file=sys.stderr)
+            return 1
+        print(f"OK: bereinigt >= {args.assert_noise_min}% in allen {len(out['noise'])} "
+              f"Kombinationen, {len(out['guards'])} Negativkontrollen gruen")
 
     if args.json:
         os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)

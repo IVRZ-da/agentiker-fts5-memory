@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.1.20] — 2026-11-30
+
+**Query-Normalisierung (V3): System-Bloecke fliegen aus der Suchanfrage, bevor gesucht wird.**
+
+### Behoben
+
+- **P1 — System-Praeambeln kosteten bis zu 78 pp Recall.** Der Core stellt der Frage
+  Cron-Auftraege, Background-Notifications, Skill-Aufrufe und Plan-Boxen als eigene Bloecke
+  voran; `prefetch()` reichte sie unveraendert an `store.search()`. Gemessen am Gold-Set
+  (45 Fragen, K=4): **86,7 %** sauber gegen **6,7–26,7 %** mit Praeambel — unabhaengig von
+  der Position (vorn, hinten, mittendrin). Ursache ist die Term-Masse (30 statt 3 Terme):
+  `bm25()` summiert je Term, und ab sechs Termen baut `store.search()` den AND-Pool gar
+  nicht mehr (`AND_MAX_TERMS = 5`).
+  `normalize_query()` entfernt Bloecke mit Core-Marker (14 Praefixe, u.a.
+  `[IMPORTANT: Background process `, `[ASYNC DELEGATION`, `[OUT-OF-BAND`,
+  `[IMPORTANT: The user has invoked the `, `[CONTEXT COMPACTION`, `Cronjob Response:`,
+  `[PLAN]`, `[SCOUT]`, `<memory-context>`) sowie Bloecke mit Tool-Kopf (`Command:`,
+  `Output:`, `exit code`, `review the output above`).
+  Nachmessung: **alle 15** Praeambel-x-Position-Kombinationen wieder **86,7 %**.
+- **Skill-Aufruf ist ein Rahmen, kein Block.** Der Block ist mehrblockig (Abschluss
+  `The full skill content is loaded below.]` laut `skill_commands`); ohne Rahmen-Logik waere
+  nur die Marker-Zeile verschwunden und die komplette SKILL.md als Query geblieben.
+- **`answer_type` kippte auf Praeambel-Woerter.** Stand „systemd unit" im Cron-Text, wurde
+  aus einer Port-Frage eine Unit-Frage (Pool x3, Sortierung nach `.service`). Die
+  Normalisierung laeuft jetzt **vor** `answer_type()`.
+
+### Bewusst nicht gebaut (gemessen und verworfen)
+
+- Laengen-Kappung: kostet bei legitimen Fragen mit 6–8 Termen 2–4 pp und rettet keinen
+  Fall, den der Block-Strip nicht schon rettet.
+- Term-Auswahl (erste/letzte N): je nach Lage der Praeambel **0 %** Recall.
+- „Kuerzester Block"-Fallback: waehlt bei kurzer Praeambel + langer Frage die Praeambel
+  (**0,0 %**) und verliert bei zwei echten Fragen eine davon (**−8,4 pp**).
+
+### Neu
+
+- Setting `queryNormalize` (Default an) — schaltet die Bereinigung im prefetch-Pfad und im
+  `fts5_memory_search`-Tool ab.
+- `tests/bench.py --noise all --assert-noise-min 86`: 5 Praeambel-Arten x 3 Positionen plus
+  4 Negativkontrollen als Regressionsgate.
+- `query_log` schreibt die normalisierte Query und kennzeichnet sie (`prefetch+norm`,
+  `tool+norm`), damit die Statistik vergleichbar bleibt.
+
 ## [0.1.19] — 2026-11-22
 
 Bug-Hunt-Runde 9 (Session `b026dbba-823`): 4 Befunde (1× P1, 1× P2, 2× P3), 1× INFO.

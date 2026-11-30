@@ -1,5 +1,5 @@
 name: fts5_memory
-version: 0.1.19
+version: 0.1.20
 description: "agentiker-fts5-memory — SQLite-FTS5/BM25 memory provider: zero LLM calls on write and read, deterministic exact-string recall for ports, paths and unit names."
 config_keys:
   - memory.fts5Memory

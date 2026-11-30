@@ -57,9 +57,32 @@ memory:
     snippetChars: 300      # truncation per hit
     dbPath: ~/.hermes/fts5_memory/memory.db
     includeSources: ""     # comma list: manual,skill,reference,memory,user
+    queryNormalize: true   # strip system blocks (cron/background/skill) from the query
 ```
 
 Environment overrides: `FTS5_MEMORY_DB`, `FTS5_MEMORY_TOKENS`, `FTS5_MEMORY_MAX_HITS`.
+
+### Query normalisation
+
+The core prepends system blocks to the user's question: cron assignments, background-process
+notifications, skill invocations, plan boxes. Passed straight through they cost most of the
+recall — measured on the 45-question suite, **86.7 % clean against 6.7–26.7 % with a preamble**,
+regardless of whether it sits before, after or inside the question. The cause is term mass
+(30 terms instead of 3): `bm25()` sums per term, and from six terms on `store.search()` can no
+longer build its AND pool (`AND_MAX_TERMS = 5`).
+
+`normalize_query()` drops blocks that start with a core marker (`[IMPORTANT: Background
+process `, `[ASYNC DELEGATION`, `[OUT-OF-BAND`, `[IMPORTANT: The user has invoked the `,
+`[CONTEXT COMPACTION`, `Cronjob Response:`, our own `[PLAN]`/`[SCOUT]`/`<memory-context>`) or
+carry a tool header (`Command:`, `Output:`, `exit code`). Everything else passes byte for byte.
+The normalisation runs **before** `answer_type()`, otherwise a preamble word like "systemd
+unit" turns a port question into a unit question. Set `queryNormalize: false` to disable.
+
+Regression gate (15 preamble × position combinations plus four negative controls):
+
+```bash
+python3 tests/bench.py --k 4 --noise all --assert-noise-min 86
+```
 
 ## Tools
 

@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.19"
+PLUGIN_VERSION = "0.1.20"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -39,6 +39,10 @@ DEFAULTS = {
     "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
     "answerTypeBoost": True,  # Frage nach Port/Unit -> Treffer mit Zahl/.service bevorzugen
+    # System-Bloecke (Cron-Auftrag, Background-Prozess, Skill-Aufruf) vor der Suche aus der
+    # Anfrage entfernen. Gemessen: eine Praeambel senkt den Recall von 86,7 % auf 15,6 %,
+    # die Bereinigung stellt 86,7 % wieder her (ANALYSE-2026-11-30.md, Abschnitt 10/11).
+    "queryNormalize": True,
     # Eigene Store-Datei pro Profil. Default AUS: importer.py und fts5_reindex.py kennen
     # nur den Default-Pfad, eine isolierte DB bliebe leer bzw. wuerde nie nachgezogen.
     "profileIsolation": False,
@@ -80,6 +84,111 @@ def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, 
         ok = bool(_NUMBER.search(text)) if kind == "port" else bool(_UNIT_NAME.search(text))
         (passt if ok else rest).append(h)
     return passt + rest if passt else hits
+
+
+# ---------------------------------------------------------------- Query-Normalisierung
+# Der Core und die Plugins stellen der echten Frage System-Bloecke voran (Cron-Auftrag,
+# Background-Prozess, Skill-Aufruf, Plan-Box). Diese Bloecke gehen sonst als Query in den
+# FTS-MATCH: gemessen 30 statt 3 Terme, und ab sechs Termen baut store.search() den
+# AND-Pool gar nicht mehr (AND_MAX_TERMS=5) — der Recall faellt von 86,7 % auf 15,6 %.
+#
+# Der Katalog stammt aus dem Core, nicht aus Vermutungen: title_generator._MACHINE_PREFIXES,
+# conversation_compression_scaffolding, conversation_compression/prompt_builder,
+# skill_commands, context_compressor._SYNTHETIC_USER_ROW_PREFIXES — plus die Bloecke
+# unserer eigenen Plugins. Ein neuer System-Block entsteht im Core; hier kommt dann ein
+# Praefix dazu, kein Algorithmus.
+SYSTEM_BLOCK_PREFIXES = (
+    # title_generator._MACHINE_PREFIXES / Kompression
+    "[CONTEXT COMPACTION", "[Runtime note:", "[System note:", "[SYSTEM]",
+    "[System: Your previous tool call", "[Your active task list",
+    # Background-Prozess, Delegation, Cron-Antwort
+    "[IMPORTANT: Background process ", "[ASYNC DELEGATION", "Cronjob Response:",
+    # Steer-Nachricht des Nutzers
+    "[OUT-OF-BAND",
+    # Skill-Aufruf: stellt den KOMPLETTEN Skill-Text vor die Frage
+    "[IMPORTANT: The user has invoked the ",
+    # Kompressions- und Planungsstand
+    "[PRIOR CONTEXT", "[Planning state preserved",
+    # eigene Plugins
+    "[PLAN]", "[SCOUT]", "[BUG-HUNT", "<memory-context",
+)
+# Bloecke ohne Marker-Praefix, aber mit Tool-/Prozess-Ausgabe im Kopf.
+SYSTEM_HEAD_HINTS = ("delivery:", "command:", "output:", "exit code",
+                     "review the output above")
+# Rahmen-Bloecke: Sie oeffnen einen mehrblockigen Systemtext, der aus vielen Absaetzen
+# besteht (eine SKILL.md hat 30-60 Leerzeilen-Absaetze). Ohne Rahmen-Logik wuerde nur die
+# Marker-Zeile verschwinden und der komplette Skill-Text als Query bleiben — genau der
+# Fall, der laut Messung 70 pp kostet. Das Ende ist im Core definiert
+# (skill_commands._SINGLE_SKILL_MARKER).
+FRAME_OPEN_PREFIXES = ("[IMPORTANT: The user has invoked the ",)
+FRAME_END_HINTS = ("skill content is loaded below.]",)
+FRAME_MAX_BLOCKS = 200  # Schutz: kein Abschluss gefunden -> nur den Marker-Block verwerfen
+SYSTEM_HEAD_CHARS = 120
+MIN_QUERY_CHARS = 3
+_BLOCK_SPLIT = re.compile(r"\n\s*\n")
+
+
+def _ist_system_block(block: str) -> bool:
+    """True, wenn der Block ein System-/Prozess-Block ist (Marker oder Kopf-Indikator)."""
+    b = block.lstrip()
+    if b.startswith(SYSTEM_BLOCK_PREFIXES):
+        return True
+    head = b[:SYSTEM_HEAD_CHARS].lower()
+    return any(hint in head for hint in SYSTEM_HEAD_HINTS)
+
+
+def _frame_ende(blocks: list[str], start: int) -> Optional[int]:
+    """Index des Blocks, der einen geoeffneten Rahmen schliesst (None = nicht gefunden)."""
+    ende = min(len(blocks), start + FRAME_MAX_BLOCKS)
+    for i in range(start, ende):
+        if any(hint in blocks[i] for hint in FRAME_END_HINTS):
+            return i
+    return None
+
+
+def _ohne_system_bloecke(blocks: list[str]) -> list[str]:
+    """Blockliste ohne System-Bloecke; geoeffnete Rahmen werden bis zum Abschluss uebersprungen."""
+    kept: list[str] = []
+    i = 0
+    while i < len(blocks):
+        block = blocks[i]
+        if not _ist_system_block(block):
+            kept.append(block)
+            i += 1
+            continue
+        if block.lstrip().startswith(FRAME_OPEN_PREFIXES):
+            ende = _frame_ende(blocks, i)
+            i = ende + 1 if ende is not None else i + 1
+            continue
+        i += 1
+    return kept
+
+
+def normalize_query(query: str) -> str:
+    """System-Bloecke aus der Suchanfrage entfernen, wo immer sie stehen.
+
+    Genau eine Transformation: blockweise pruefen, System-Bloecke verwerfen (bei einem
+    geoeffneten Rahmen inklusive Inhalt bis zum definierten Abschluss), Rest unveraendert
+    zurueckgeben. Bewusst **nicht** enthalten (alle drei gemessen und verworfen, siehe
+    ANALYSE-2026-11-30.md):
+
+    - Laengen-Kappung: kostet bei legitimen Fragen mit 6-8 Termen 2-4 pp und rettet
+      keinen Fall, den der Block-Strip nicht schon rettet.
+    - Term-Auswahl (erste/letzte N): je nach Lage der Praeambel 0 % Recall.
+    - "kuerzester Block"-Fallback: waehlt bei kurzer Praeambel + langer Frage die
+      Praeambel (0,0 %) und verliert bei zwei echten Fragen eine davon (-8,4 pp).
+
+    Die Position der Bloecke ist unerheblich: vorn, mittendrin und hinten kostet eine
+    Praeambel identisch. Ein leerer Rest heisst: keine Suche, 0 Tokens.
+    """
+    text = (query or "").strip()
+    if not text:
+        return ""
+    blocks = [b for b in _BLOCK_SPLIT.split(text) if b.strip()]
+    rest = "\n\n".join(_ohne_system_bloecke(blocks)).strip()
+    if len(rest) < MIN_QUERY_CHARS:
+        return ""
+    return rest
 
 
 
@@ -723,6 +832,18 @@ class Fts5MemoryProvider:
             # wird mit einem groesseren Pool beantwortet und dann umsortiert, damit Chunks
             # mit Zahl bzw. `.service` im Block stehen. Kostet 0 Tokens, nur etwas SQLite-
             # Arbeit — gemessen +2 Fragen ohne Verlust (88er-Gold-Set).
+            # Reihenfolge ist bindend: normalisieren VOR answer_type(). Sonst kippt die
+            # Antworttyp-Regel auf Praeambel-Woerter — steht "systemd unit" im Cron-Text,
+            # wird aus einer Port-Frage eine Unit-Frage und der Pool nach .service
+            # umsortiert (gemessen). Ein leerer Rest heisst: reine System-Nachricht.
+            normalisiert = False
+            if self._settings.get("queryNormalize", True):
+                sauber = normalize_query(query)
+                normalisiert = bool(sauber) and sauber != (query or "").strip()
+                if not sauber:
+                    self._last_hits = 0
+                    return ""
+                query = sauber
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
             include = str(self._settings.get("includeSources") or "").strip()
             allowed = {s.strip() for s in include.split(",") if s.strip()}
@@ -811,7 +932,9 @@ class Fts5MemoryProvider:
             try:
                 store.log_query(query, gezeigt,
                                 hits[0]["score"] if gezeigt else 0.0,
-                                channel="prefetch",
+                                # "+norm" trennt bereinigte von rohen Anfragen: sonst ist
+                                # die Statistik ab dem Einbau nicht mehr vergleichbar.
+                                channel="prefetch+norm" if normalisiert else "prefetch",
                                 session_id=session_id or self._session_id)
             except Exception as exc:  # pragma: no cover
                 logger.debug("fts5_memory log_query: %s", exc)
@@ -940,6 +1063,17 @@ class Fts5MemoryProvider:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
                 query = str(args.get("query", ""))
+                # Dieselbe Bereinigung wie im prefetch-Pfad: ein Agent, der einen
+                # System-Block zitiert, sucht sonst mit 30 statt 3 Termen.
+                normalisiert = False
+                if self._settings.get("queryNormalize", True):
+                    sauber = normalize_query(query)
+                    normalisiert = bool(sauber) and sauber != query.strip()
+                    if not sauber:
+                        return json.dumps({"results": [], "hint":
+                                           "Anfrage bestand nur aus einem System-Block"},
+                                          ensure_ascii=False)
+                    query = sauber
                 # Obergrenze: ohne sie zieht limit=100000 den ganzen Index in den Kontext
                 # (gemessen: 300 Eintraege -> 41.715 Zeichen, Default-Budget ist 6000).
                 limit = max(1, min(self._int_arg(
@@ -954,7 +1088,8 @@ class Fts5MemoryProvider:
                         return
                     try:
                         store.log_query(query, n_treffer, score,
-                                        channel="tool", session_id=self._session_id)
+                                        channel="tool+norm" if normalisiert else "tool",
+                                        session_id=self._session_id)
                     except Exception as exc:  # pragma: no cover
                         logger.debug("fts5_memory log_query: %s", exc)
 
