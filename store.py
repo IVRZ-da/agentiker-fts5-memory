@@ -29,6 +29,10 @@ MIN_BESTAND_FUER_ANTEIL = 20
 # Wird in PRAGMA user_version geschrieben, nachdem Schema und Migrationen durch sind.
 # Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
 SCHEMA_VERSION = 4
+# Sicherung vor Schema-Arbeit (executescript/Migration). Der Praefix landet hinter dem
+# DB-Namen, damit die Cron-Rotation die Dateien mitzaehlt: memory.db.bak-migr-<ts>.
+MIGRATION_BACKUP_PREFIX = ".bak-migr-"
+MIGRATION_BACKUP_KEEP = 2      # aeltere Sicherungen werden geloescht (40 MB je Datei)
 # Objekte, ohne die der Store nicht arbeiten kann. Fehlt eines, laeuft executescript.
 _PFLICHT_OBJEKTE = ("entries", "entries_fts", "entries_ai", "entries_ad", "entries_au",
                     "meta", "query_log")
@@ -573,6 +577,58 @@ class Store:
         except sqlite3.Error:
             return False
 
+    def _backup_vor_migration(self, conn: sqlite3.Connection) -> Optional[str]:
+        """Kopie der DB vor ``executescript``/Migration. ``None`` = nichts zu sichern.
+
+        Nutzt die Backup-API von sqlite3 statt eines Datei-cp: sie sieht den committeten
+        WAL-Stand. Am 30.11.2026 brach eine Migration auf einer halb migrierten DB ab
+        (``database disk image is malformed``); die einzige Sicherung war zufaellig die
+        des Cron-Laufs. Ein Migrationslauf darf nie ohne Rueckweg beginnen.
+
+        Wirft bei Fehlschlag — der Aufrufer migriert dann **nicht**. Ein volles
+        Dateisystem soll den Store laut ausfallen lassen, statt still das Schema zu
+        verbiegen.
+        """
+        pfad = self.db_path
+        if pfad == ":memory:" or not os.path.exists(pfad):
+            return None
+        # Nur sichern, wenn es Nutzdaten gibt. Ein frischer Store (Schema, 0 Zeilen) braucht
+        # keine Kopie; eine UNLESBARE DB dagegen erst recht — dort faellt der COUNT aus und
+        # wir sichern trotzdem.
+        try:
+            if conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0:
+                return None
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None          # noch kein Schema angelegt: nichts zu retten
+            # alles andere (malformed, locked) -> sichern ist hier besonders wichtig
+        ziel = f"{pfad}{MIGRATION_BACKUP_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}"
+        sicherung = sqlite3.connect(ziel)
+        try:
+            conn.backup(sicherung)
+        finally:
+            sicherung.close()
+        self._migrations_backups_rotieren()
+        return ziel
+
+    def _migrations_backups_rotieren(self) -> None:
+        """Nur die letzten ``MIGRATION_BACKUP_KEEP`` Sicherungen behalten.
+
+        Ohne Deckel waechst das Verzeichnis bei einem wiederholt abbrechenden
+        Migrationslauf um 40 MB pro Start.
+        """
+        verzeichnis = os.path.dirname(self.db_path) or "."
+        praefix = os.path.basename(self.db_path) + MIGRATION_BACKUP_PREFIX
+        try:
+            vorhanden = sorted(f for f in os.listdir(verzeichnis) if f.startswith(praefix))
+        except OSError:
+            return
+        for datei in vorhanden[:-MIGRATION_BACKUP_KEEP]:
+            try:
+                os.remove(os.path.join(verzeichnis, datei))
+            except OSError:
+                pass
+
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
@@ -588,6 +644,18 @@ class Store:
                     "fts5_memory: DB-Schema v%s ist neuer als dieses Plugin (v%s) — keine "
                     "Migration, kein Schema-Schreiben", version, SCHEMA_VERSION)
                 return
+            # Sicherung VOR jeder Schema-Arbeit (Version-Bump oder fehlende Objekte).
+            # Scheitert sie, wird nicht migriert: lieber ein sichtbar ausgefallener Store
+            # als ein halb verbogenes Schema.
+            if version < SCHEMA_VERSION or not self._schema_aktuell():
+                try:
+                    sicherung = self._backup_vor_migration(conn)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Sicherung vor Migration fehlgeschlagen ({type(exc).__name__}: "
+                        f"{exc}) — DB bleibt unveraendert") from exc
+                if sicherung:
+                    logger.info("fts5_memory: Sicherung vor Migration: %s", sicherung)
             if not self._schema_aktuell():
                 # executescript() nur bei Bedarf: schon das Parsen von
                 # "CREATE TABLE IF NOT EXISTS" beginnt eine Write-Transaktion. Lief

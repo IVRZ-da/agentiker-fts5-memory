@@ -100,6 +100,18 @@ destroy correct knowledge. See `KONFLIKTE-2026-11-30.md`.
 Closed versions are capped by `prune_superseded(max_days=90)`; the nightly reindex calls it
 (`FTS5_PRUNE_DAYS`, `0` disables). Without a cap the store would grow with every skill edit.
 
+## Migrations
+
+Before any schema work (`executescript`, `_migrate`) the store copies itself to
+`<db>.bak-migr-<timestamp>` using SQLite's backup API (which sees the committed WAL state,
+unlike `cp`). If that copy fails, the store does **not** migrate: it refuses to start with a
+`RuntimeError` instead of leaving a half-converted schema behind. A full disk should be
+loud, not dangerous.
+
+Only stores with rows are backed up — a fresh store has nothing to lose, an unreadable one is
+backed up all the more. The two newest `bak-migr` files are kept (`MIGRATION_BACKUP_KEEP`);
+the nightly rotation's glob stays narrow on purpose.
+
 ## Tools
 
 | Tool | Purpose |

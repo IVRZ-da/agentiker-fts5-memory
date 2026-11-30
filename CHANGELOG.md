@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.1.22] — 2026-11-30
+
+**Der Store sichert sich selbst, bevor er das Schema anfasst — und migriert nicht ohne Rückweg.**
+
+### Warum
+
+Der Vorfall von 0.1.21: Die Migration brach auf halb migriertem Schema ab
+(`database disk image is malformed`). Dass es überhaupt einen Rückweg gab, war Zufall —
+das 14:58-Backup des Cron-Laufs plus eine manuell gezogene Kopie. Ein Schema-Wechsel ohne
+eigene Sicherung ist ein Glücksspiel mit 24.000 Fakten.
+
+### Neu
+
+- `_backup_vor_migration()`: vor `executescript`/`_migrate` eine Kopie per
+  `sqlite3.Connection.backup()` (sieht den committeten WAL-Stand, anders als `cp`) nach
+  `<db>.bak-migr-<ts>`.
+- **Fail-safe:** scheitert die Sicherung, wird **nicht** migriert; der Store fällt mit
+  `RuntimeError` und einer klaren Meldung aus, statt still ein halb verbogenes Schema zu
+  hinterlassen. Ein volles Dateisystem wird damit sichtbar, nicht gefährlich.
+- Gesichert wird nur, wenn es etwas zu sichern gibt: ein frischer Store ohne Zeilen zieht
+  keine Kopie, eine **unlesbare** DB dagegen erst recht (der `COUNT` fällt dort aus).
+- Selbstrotation auf `MIGRATION_BACKUP_KEEP = 2`. Der Cron-Glob bleibt bewusst eng
+  (`memory.db.bak-2*`, siehe Vorfall 2026-11-21) und fasst `bak-migr-` nicht an.
+- Trigger: `user_version < SCHEMA_VERSION` oder fehlende Pflicht-Objekte.
+
+### Tests
+
+`tests/test_migration_backup.py` (6 Fälle): Alt-DB bekommt genau eine Sicherung, die
+nachweislich den Stand **vor** der Migration zeigt (3 Zeilen, keine `valid_until`-Spalte,
+`integrity ok`); frischer Store und bereits aktuelle DB ziehen keine; ein Backup-Fehler
+verhindert die Migration und lässt die DB unangetastet; die Rotation behält die zwei
+neuesten.
+
 ## [0.1.21] — 2026-11-30
 
 **Supersession: eine geänderte Datei löscht ihre alte Fassung nicht mehr, sie schließt sie.**
