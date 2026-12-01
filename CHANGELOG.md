@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.1.26] — 2026-12-01
+
+**Die Heilung aus 0.1.24 heilte nicht: ein toter Handle vergiftet den ganzen Prozess.**
+
+### Was am 01.12. gemessen wurde
+
+Nach dem Neustart lief der Store normal, dann kam `disk I/O error` zurück. Das Log zeigte,
+dass der Retry aus 0.1.24 **lief** (`Verbindung verworfen, neuer Versuch (add)`) — und der
+zweite Versuch scheiterte genauso. `/proc/<pid>/fd` des Gateways:
+
+    fd 188  memory.db-wal (deleted)      fd 203  memory.db-wal (deleted)
+    fd 197  memory.db-shm (deleted)      fd 211  memory.db-wal (deleted)
+                                         fd 224  memory.db-wal (deleted)
+
+Fünf tote Handles in fünf Threads. `_verbindung_verwerfen()` hatte nur den Handle des
+aufrufenden Threads geschlossen — die übrigen vier hielten die gelöschte `-shm` weiter
+offen. SQLite kann die Shared-Memory-Datei dann nicht neu aufbauen, und **jede** frische
+Verbindung desselben Prozesses liefert erneut `disk I/O error`. Der Retry war richtig,
+aber unvollständig: Er heilte einen Thread statt den Prozess.
+
+### Behoben
+
+- `_verbindung_verwerfen()` schließt jetzt **alle** Verbindungen des Stores über die
+  vorhandene Registry (`_all_conns`/`_conn_owner`, unter `_conn_lock`) und leert sie.
+- Bewusster Trade-off: Arbeitet ein anderer Thread gerade mit seiner Verbindung, bekommt
+  er einen `ProgrammingError`. Ohne den harten Schnitt bleibt der Prozess dauerhaft blind —
+  ein Fehler in einem Thread ist das kleinere Übel.
+- `_connect()` ersetzt weiterhin geschlossene Thread-Verbindungen selbst (`_conn_usable`),
+  damit der nächste Zugriff eines betroffenen Threads sofort funktioniert.
+- Test `test_verwerfen_schliesst_alle_verbindungen`: zwei Thread-Verbindungen, nach dem
+  Verwerfen ist die Registry leer und die fremde Verbindung wirklich zu (`ProgrammingError`).
+
+### Lehre
+
+Ein Prozess ist die Einheit, nicht der Thread. Solange irgendwo im Prozess ein Handle auf
+eine gelöschte WAL-Datei zeigt, ist der gesamte Store unbrauchbar — auch für Verbindungen,
+die nie mit der kaputten Datei zu tun hatten.
+
 ## [0.1.25] — 2026-12-01
 
 **V11: Der Antworttyp lenkt das Snippet-Fenster. Recall 86,7 % → 91,1 % (39 → 41 von 45).**

@@ -449,14 +449,25 @@ class Store:
 
     # ---------------------------------------------------------------- intern
     def _verbindung_verwerfen(self) -> None:
-        """Die thread-lokale Verbindung schliessen, damit ``_connect()`` sie neu aufbaut.
+        """ALLE Verbindungen dieses Stores schliessen, damit ``_connect()`` frisch oeffnet.
 
-        Wird nur vom IO-Retry benutzt. Andere Threads behalten ihre Verbindung — sie
-        haben ihren eigenen Datei-Handle und damit ihr eigenes Schicksal.
+        Grund (gemessen 01.12.2026): Ein Prozess, der auch nur EINE Verbindung auf eine
+        geloeschte ``-shm`` haelt, vergiftet alle neuen Verbindungen desselben Prozesses —
+        SQLite kann die Shared-Memory-Datei dann nicht neu aufbauen, und auch ein frisch
+        geoeffneter Handle liefert weiter ``disk I/O error``. Deshalb reichte es nicht,
+        nur den Handle des aufrufenden Threads zu schliessen (der Retry lief, half aber
+        nicht: ``_all_conns`` hielt vier weitere tote Handles).
+
+        Der harte Schnitt ist bewusst: Schliesst er eine Verbindung, mit der ein anderer
+        Thread gerade arbeitet, bekommt dieser EINEN ``ProgrammingError`` — aber der
+        Prozess ist ohnehin vergiftet, und ohne den Schnitt bleibt er dauerhaft blind.
         """
-        conn = getattr(self._local, "conn", None)
+        with self._conn_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+            self._conn_owner.clear()
         self._local.conn = None
-        if conn is not None:
+        for conn in conns:
             try:
                 conn.close()
             except sqlite3.Error:

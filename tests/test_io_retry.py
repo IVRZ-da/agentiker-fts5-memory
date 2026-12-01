@@ -99,3 +99,39 @@ def test_schreibpfad_heilt_ebenfalls(tmp_path):
     assert neue_id is not None
     assert st.search("8081")
     st.close()
+
+
+def test_verwerfen_schliesst_alle_verbindungen(tmp_path):
+    """Ein toter Handle vergiftet den ganzen Prozess — also alle schliessen, nicht einen.
+
+    Gemessen 01.12.2026: Der Retry lief (Log "Verbindung verworfen"), half aber nicht,
+    weil vier weitere Thread-Handles auf die geloeschte -shm zeigten und SQLite die
+    Shared-Memory-Datei nicht neu aufbauen konnte.
+    """
+    import threading
+
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("erster")
+
+    fremd: dict = {}
+
+    def andere_thread():
+        fremd["conn"] = st._connect()
+
+    t = threading.Thread(target=andere_thread)
+    t.start()
+    t.join()
+    assert fremd["conn"] is not None
+    assert len(st._all_conns) >= 1, "beide Verbindungen sind registriert"
+
+    st._verbindung_verwerfen()
+
+    assert st._all_conns == [], "Registry ist leer"
+    assert st._conn_owner == {}
+    # Die fremde Verbindung ist wirklich zu — nicht nur aus der Liste entfernt.
+    with pytest.raises(sqlite3.ProgrammingError):
+        fremd["conn"].execute("SELECT 1")
+    # Und der Store arbeitet sofort wieder.
+    assert st.search("erster")
+    st.close()
