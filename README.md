@@ -51,10 +51,10 @@ memory:
   provider: fts5_memory
   fts5Memory:
     enabled: true
-    prefetchTokens: 400    # hard budget for the injected block
-    maxHits: 6             # hits per turn
+    prefetchTokens: 350    # hard budget for the injected block
+    maxHits: 4             # hits per turn
     minScore: 0.0          # bm25 cutoff (bm25 is negative; 0 = accept all matches)
-    snippetChars: 300      # truncation per hit
+    snippetChars: 250      # truncation per hit
     dbPath: ~/.hermes/fts5_memory/memory.db
     includeSources: ""     # comma list: manual,skill,reference,memory,user
     queryNormalize: true   # strip system blocks (cron/background/skill) from the query
@@ -111,6 +111,20 @@ loud, not dangerous.
 Only stores with rows are backed up — a fresh store has nothing to lose, an unreadable one is
 backed up all the more. The two newest `bak-migr` files are kept (`MIGRATION_BACKUP_KEEP`);
 the nightly rotation's glob stays narrow on purpose.
+
+## Context budget
+
+The injected block is capped at `prefetchTokens` (350 by default). That value is measured, not
+guessed: over 40 positive gold questions, 400 tokens with 400-char snippets scored 85.0 % at
+342 tokens per turn; **350 tokens with 250-char snippets score the same 85.0 % at 259 tokens**
+(−24 % context). Below 350 the recall drops (300 → 82.5 %), above 250 the snippet length
+stops mattering.
+
+A per-turn gate ("only inject when there is a fact demand") was measured and rejected: BM25
+scores do **not** separate questions from noise (AUC 0.652 — long cron preambles score
+*higher* than short real questions), term coverage does not separate at all (AUC 0.525), and
+0 of 45 top hits duplicate the always-on block. See `ANALYSE-2026-11-30.md`, section 11, and
+`tools/gate_messung.py`.
 
 ## Tools
 

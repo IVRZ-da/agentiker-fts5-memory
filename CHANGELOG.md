@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.1.23] — 2026-12-01
+
+**V10: Der Prefetch-Block wird 24 % kleiner — bei identischem Recall. Demand-Gating wurde gemessen und verworfen.**
+
+### Die Idee, die es nicht wurde
+
+Geplant war „Demand-Gating": den Block nur einblenden, wenn ein Faktenbedarf besteht. Vor
+dem Bau gemessen (`tools/gate_messung.py`, 45 Gold-Fragen gegen 23 Rausch-Anfragen):
+
+| Signal | AUC | Befund |
+|---|---|---|
+| BM25-Score des Top-Treffers | 0,652 | Rauschen erreicht **höhere** Werte (p90 60,2 gegen Gold 29,6) |
+| Term-Coverage | 0,525 | trennt nicht (Münzwurf) |
+
+Ursache: BM25 summiert über alle Terme — lange Cron-/Background-Präambeln erzeugen also
+höhere Scores als kurze echte Fragen. Ein Score-Gate hätte genau die falschen Turns
+durchgelassen. Zusätzlich: **0 von 45** Top-Treffern stehen wortgleich im always-on-Block,
+es gibt also auch keinen Redundanzhebel. Und in 70 `query_log`-Zeilen fand sich kein
+einziger Turn mit System-Präambel, der ein Prompt-Typ-Gate gerechtfertigt hätte.
+
+Stand der Technik prüft das nicht weg: Adaptive-RAG (Jeong et al.) nutzt einen trainierten
+Classifier, Self-RAG (Asai et al.) Reflection-Tokens — beides setzt ein Modell im
+Entscheidungspfad voraus und ist mit 0 LLM-Calls ausgeschlossen.
+
+### Was stattdessen gebaut wurde
+
+Budgetkurve über 40 positive Gold-Fragen (maxHits = 4):
+
+| Tokens | Snippet | Quote | Tokens/Turn |
+|---|---|---|---|
+| 400 | 400 | 85,0 % | 342 |
+| **350** | **250** | **85,0 %** | **259** |
+| 300 | 400 | 82,5 % | 236 |
+| 500 | 400 | 87,5 % | 386 |
+
+`prefetchTokens` 400 → **350**, `snippetChars` 400 → **250**: gleicher Recall, **−24 %
+Kontext pro Turn**. Unter 350 kippt der Recall, größere Snippets bringen nichts.
+
+Der Bench liest das Budget jetzt aus `DEFAULTS` — vorher war `prefetchTokens: 400` an zwei
+Stellen hart verdrahtet, der Bench hätte eine Konfiguration gemessen, die nie ausgeliefert
+wird.
+
+### Verifikation
+
+Bench K = 4: **86,7 %** (Gate 86, identisch zum 400er-Stand), Rauschmatrix 15/15 plus vier
+Negativkontrollen grün, volle Suite grün, ruff clean.
+
 ## [0.1.22] — 2026-11-30
 
 **Der Store sichert sich selbst, bevor er das Schema anfasst — und migriert nicht ohne Rückweg.**

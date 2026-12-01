@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.22"
+PLUGIN_VERSION = "0.1.23"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -31,11 +31,15 @@ TOOL_ORIGIN = "memory-tool"
 
 DEFAULTS = {
     "enabled": True,
-    "prefetchTokens": 400,
+    # Gemessen am 01.12.2026 (tools/gate_messung.py, 40 positive Gold-Fragen):
+    # 400 Tokens / 400 Zeichen Snippet = 85,0 % Recall bei 342 Tokens/Turn.
+    # 350 / 250 = 85,0 % bei 259 Tokens/Turn — gleicher Recall, 24 % weniger Kontext.
+    # Unter 350 faellt der Recall (300 = 82,5 %), ueber 250 bringt das Snippet nichts.
+    "prefetchTokens": 350,
     "maxHits": 4,
     "minScore": 0.0,
     "dbPath": DEFAULT_DB,
-    "snippetChars": 400,
+    "snippetChars": 250,
     "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
     "answerTypeBoost": True,  # Frage nach Port/Unit -> Treffer mit Zahl/.service bevorzugen

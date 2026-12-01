@@ -102,7 +102,8 @@ def noise_matrix(ev, questions, plugin, store, k: int, namen: list[str],
     """Je Praeambel x Position: Quote roh (ohne Bereinigung) und bereinigt."""
     def provider(normalize: bool):
         p = plugin.Fts5MemoryProvider({
-            "enabled": True, "prefetchTokens": 400, "maxHits": k,
+            "enabled": True, "prefetchTokens": int(plugin.DEFAULTS["prefetchTokens"]),
+            "maxHits": k,
             "snippetChars": int(plugin.DEFAULTS["snippetChars"]), "minScore": 0.0,
             "includeSources": "", "queryLog": False, "queryNormalize": normalize,
         })
@@ -220,8 +221,11 @@ def main() -> int:
     def topk_answerer(k: int):
         return lambda q: "\n".join(h["content"] for h in store.search(q["question"], limit=k))
 
-    def prefetch_answerer(k: int, snippet: Optional[int] = None, tokens: int = 400):
+    def prefetch_answerer(k: int, snippet: Optional[int] = None, tokens: Optional[int] = None):
         snippet = int(plugin.DEFAULTS["snippetChars"]) if snippet is None else snippet
+        # Budget immer aus DEFAULTS: sonst misst der Bench eine Konfiguration, die so
+        # nicht ausgeliefert wird (der 400er-Wert war hier hart verdrahtet).
+        tokens = int(plugin.DEFAULTS["prefetchTokens"]) if tokens is None else tokens
         provider = plugin.Fts5MemoryProvider({
             "enabled": True, "prefetchTokens": tokens, "maxHits": k,
             "snippetChars": snippet, "minScore": 0.0, "includeSources": "",
@@ -245,7 +249,8 @@ def main() -> int:
 
     if args.variants:
         out["variants"] = {}
-        print("\nPrefetch-Varianten (Budget 400 Tokens, harte Obergrenze 1600 Zeichen):")
+        print(f"\nPrefetch-Varianten (Budget {plugin.DEFAULTS['prefetchTokens']} Tokens, "
+              f"harte Obergrenze {plugin.DEFAULTS['prefetchTokens'] * 4} Zeichen):")
         print(f"{'hits x snippet':>16}  {'quote':>7}  {'misses':>7}  {'chars avg':>9}  {'chars max':>9}")
         for spec in args.variants.split(","):
             spec = spec.strip()
