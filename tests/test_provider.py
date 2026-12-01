@@ -300,9 +300,15 @@ class TestAnswerTypeBoost:
         assert plugin.answer_type("Wie heisst die systemd-Unit fuer Dovecot?") == "unit"
         assert plugin.answer_type("Welche .service betreibt IMAP?") == "unit"
 
-    def test_datei_fragen_bekommen_keinen_filter(self):
-        # Die Datei-Regel hat im Bench 2 Fragen gekostet — bewusst nicht implementiert.
-        assert plugin.answer_type("Wo liegt die Honcho-Config?") == ""
+    def test_pfad_fragen_bekommen_typen(self):
+        # Historie: eine breite Datei-Regel kostete im 88er-Set 2 Fragen und wurde
+        # deshalb NICHT umgesetzt. V11 (01.12.2026) hat sie neu gebaut — zusammen mit
+        # dem Fenster-Anker: der Typ sortiert nicht nur um, er zentriert das Snippet
+        # auf den Pfad. Gemessen: 39/45 (86,7 %) -> 41/45 (91,1 %), Rauschen
+        # 15/15 Kombinationen unveraendert >= 86 %. Ohne Anker kostete dieselbe Regel
+        # F07/U04 — die Umsortierung allein war das Problem, nicht der Typ.
+        assert plugin.answer_type("Wo liegt die Honcho-Config?") == "pfad"
+        assert plugin.answer_type("In welcher Datei steht das Passwort?") == "pfad"
         assert plugin.answer_type("") == ""
 
     def test_unit_treffer_werden_nach_vorn_sortiert(self):

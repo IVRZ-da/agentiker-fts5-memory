@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.1.25] — 2026-12-01
+
+**V11: Der Antworttyp lenkt das Snippet-Fenster. Recall 86,7 % → 91,1 % (39 → 41 von 45).**
+
+### Diagnose statt Vermutung
+
+`tools/v11_diagnose.py` misst je Frage drei Dinge: Rang des erwarteten Treffers im
+Volltext (limit 200), ob der Term im gekürzten Snippet liegt, und die Term-Abdeckung.
+Ergebnis für die sechs stabilen Misses:
+
+| Frage | Rang | Ursache |
+|-------|------|---------|
+| U03 | **1** | Term an Position 47, Fenster sprang zu „Modell ist Reasoning-Modell" weiter hinten |
+| C01 | 4 | `.hermes/.env` an Position 345 — außerhalb des 250er-Fensters |
+| F10 | 5 | einen Platz zu weit |
+| K03 | 9 | Antwortwort („niemals") an Position 478 |
+| U08 | 30 | Ranking: zwei `email-processor.service`-Chunks vor `dovecot.service` |
+| K07 | — | „2 Minuten" in keinem der Top-200-Chunks: Fragewort existiert im Text nicht |
+
+Zwei Fragen waren also **auf Rang 1 bzw. 4** und wurden trotzdem nicht beantwortet — das
+Problem war nie die Suche, sondern der Ausschnitt.
+
+### Behoben
+
+- `answer_type()` kennt jetzt `pfad` („Wo liegt …", „In welcher Datei …") und prüft
+  `unit` vor `pfad` vor `port`.
+- `_snippet(..., anchor_re=)`: Die Antwortform (`\.service`, Pfad, Zahl) **schränkt die
+  Kandidaten-Positionen ein**, der Term-Score wählt darunter. Blind das erste Match zu
+  nehmen kostete F07 und U04 (gemessen) — deshalb einschränken, nicht ersetzen.
+- `prefer_answer_type()` sortiert auch `pfad`-Treffer nach vorn.
+- `term_seltenheit()` + `snippetAnchor: "seltenheit"`: Gewichtung nach Seltenheit im
+  Kandidaten-Set, standardmäßig aus (`coverage`). Allein gemessen: **keine Änderung**
+  (86,7 % → 86,7 %), weil die Kandidaten thematisch homogen sind — Gewichte 0,125–0,333.
+  Bleibt als Option, nicht als Default.
+
+### Messung
+
+    39/45  86,7 %  vorher
+    41/45  91,1 %  nachher   (+4,4 pp, +2 Fragen)
+    Rauschen: 15/15 Kombinationen >= 86 %, 4 Negativkontrollen grün
+    Suite grün, ruff clean
+
+Die Historie „Datei-Regel kostet 2 Fragen" (0.1.6) ist damit überholt: sie war ohne
+Fenster-Anker richtig, mit Anker ist sie ein Gewinn. Der Test trägt jetzt den Grund.
+
+### Offen (0.1.26)
+
+F10 (Rang 5), U08 (Rang 30), K03 (Rang 9), K07 (Fragewort fehlt im Text) — alle vier
+brauchen einen Ranking-Hebel, keinen Fenster-Hebel.
+
 ## [0.1.24] — 2026-12-01
 
 **Selbstheilung bei `disk I/O error`: der Store verwirft die Verbindung und versucht es genau einmal neu.**

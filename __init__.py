@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.24"
+PLUGIN_VERSION = "0.1.25"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -59,18 +59,40 @@ DEFAULTS = {
 # (gemessen: 2 Fragen verloren), Port und Unit kosten nichts.
 _PORT_Q = re.compile(r"\bport(s|nummer)?\b|\bauf welchem port\b", re.I)
 _UNIT_Q = re.compile(r"systemd[- ]unit|\bunit\b|\.service\b", re.I)
+# Fragen nach dem ORT eines Dings: "Wo liegt der Key?" "In welcher Datei steht ...?"
+# Gemessen 01.12.2026: genau diese Fragen scheiterten, weil die Antwort ein Pfad ist
+# (".hermes/.env") und die Frage kein Pfad-Term enthaelt — das Fenster sah woanders hin.
+_PATH_Q = re.compile(
+    r"\bwo\s+(liegt|liegen|steht|stehen|ist|sind|finde|finden)\b"
+    r"|welcher\s+pfad|welches\s+verzeichnis|in\s+welcher\s+(datei|dateien)"
+    r"|\bpfad\b|\bverzeichnis\b", re.I)
 _NUMBER = re.compile(r"\b\d{2,5}\b")
 _UNIT_NAME = re.compile(r"\b[a-z0-9][a-z0-9._-]*\.service\b", re.I)
+# Pfad oder Dateiname — bewusst ohne Pflicht-Praefix, damit auch "`.env`" trifft.
+_PATH_NAME = re.compile(
+    r"(?:~|\.{0,2})/[\w.@+-]+(?:/[\w.@+-]+)+"
+    r"|\b[\w-]*\.(?:env|json|ya?ml|toml|md|db|log|conf|service|sh|py|ts|tsx)\b", re.I)
 
 
 def answer_type(query: str) -> str:
-    """'port' | 'unit' | '' — was fuer eine Antwort verlangt die Frage?"""
+    """'port' | 'unit' | 'pfad' | '' — was fuer eine Antwort verlangt die Frage?
+
+    Reihenfolge ist bindend: ``unit`` vor ``pfad`` vor ``port``. Eine Frage nach der
+    systemd-Unit ist eine Unit-Frage, auch wenn sie mit "Wo liegt" beginnt.
+    """
     q = query or ""
     if _UNIT_Q.search(q):
         return "unit"
+    if _PATH_Q.search(q):
+        return "pfad"
     if _PORT_Q.search(q):
         return "port"
     return ""
+
+
+def _antwort_muster(kind: str):
+    """Regex, auf den das Snippet-Fenster bei diesem Antworttyp zentriert."""
+    return {"unit": _UNIT_NAME, "pfad": _PATH_NAME, "port": _NUMBER}.get(kind)
 
 
 def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -80,12 +102,17 @@ def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, 
     Filter alles wegnehmen (kein Treffer enthaelt die Antwortform), bleibt die Liste
     unveraendert — der Filter darf nie einen Treffer kosten, nur umsortieren.
     """
-    if not hits or kind not in ("port", "unit"):
+    if not hits or kind not in ("port", "unit", "pfad"):
         return hits
     passt, rest = [], []
     for h in hits:
         text = h.get("content") or ""
-        ok = bool(_NUMBER.search(text)) if kind == "port" else bool(_UNIT_NAME.search(text))
+        if kind == "port":
+            ok = bool(_NUMBER.search(text))
+        elif kind == "unit":
+            ok = bool(_UNIT_NAME.search(text))
+        else:
+            ok = bool(_PATH_NAME.search(text))
         (passt if ok else rest).append(h)
     return passt + rest if passt else hits
 
@@ -488,13 +515,38 @@ def _kuerze_json(ausgabe: list[dict[str, Any]],
     return minimal
 
 
-def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
-    """Fenster-Ausschnitt statt Kopf-Abschnitt: das Fenster, das die meisten Frageterme zeigt.
+def term_seltenheit(hits: list[dict[str, Any]], terms: list[str]) -> dict[str, float]:
+    """Gewicht je Frageterm: 1 / Anzahl der Kandidaten, die ihn enthalten.
+
+    Ohne DB-Zugriff, nur aus der Trefferliste. Hintergrund (gemessen 01.12.2026):
+    Das Fenster-Scoring zaehlte bisher nur, WIEYIELE Terme ein Fenster zeigt — damit
+    gewann das Fenster mit vielen haeufigen Woertern gegen das mit dem einen seltenen
+    Bezeichner. Bei "Wie heisst die systemd-Unit fuer das lokale uncensored Modell?"
+    lag ``llama-uncensored.service`` an Position 47, das Fenster sprang aber zu
+    "Modell ist Reasoning-Modell" — der Treffer war da, das Fenster sah woanders hin.
+    Ein Term, der nur in 2 von 12 Kandidaten steht, unterscheidet; einer in 10 nicht.
+    """
+    if not hits or not terms:
+        return {}
+    gew: dict[str, float] = {}
+    for term in terms:
+        n = sum(1 for h in hits if term in str(h.get("content", "")).lower())
+        gew[term] = 1.0 / max(1, n)
+    return gew
+
+
+def _snippet(text: str, limit: int, terms: Optional[list[str]] = None,
+             weights: Optional[dict[str, float]] = None, anchor_re=None) -> str:
+    """Fenster-Ausschnitt statt Kopf-Abschnitt: das Fenster mit der besten Term-Abdeckung.
 
     Der Kopf eines Chunks enthaelt oft nur die Überschrift; der gesuchte Port, Pfad oder
     Unit-Name steht weiter unten. Deshalb gleitet ein Fenster der Breite `limit` über den
     Text und die Stelle mit der besten Term-Abdeckung gewinnt. Gleichstand -> frueheste
     Stelle, damit das Verhalten deterministisch bleibt.
+
+    ``weights`` gewichtet Terme nach Seltenheit (siehe :func:`term_seltenheit`): dann
+    gewinnt das Fenster mit dem unterscheidungskraeftigen Bezeichner statt das mit den
+    meisten Fuellwoertern. Ohne ``weights`` zaehlt jeder Term gleich (altes Verhalten).
     """
     flat = " ".join((text or "").split())
     if limit <= 0:
@@ -517,10 +569,20 @@ def _snippet(text: str, limit: int, terms: Optional[list[str]] = None) -> str:
                 break
             positions.add(max(0, p - limit // 4))
             start = p + 1
-    best, best_hits = 0, -1
+    # Antwortform-Positionen einschraenken (nicht ersetzen): mehrere Kandidaten, dann
+    # entscheidet der Term-Score. Blind das ERSTE Match zu nehmen kostete zwei Fragen
+    # (gemessen: F07/U04 verloren, weil der erste .service-Name nicht der gesuchte war).
+    if anchor_re is not None:
+        anker = [max(0, m.start() - limit // 8) for m in anchor_re.finditer(flat)][:8]
+        if anker:
+            positions = set(anker)
+    best, best_hits = 0, -1.0
     for pos in sorted(positions):
         window = low[pos: pos + limit]
-        hits = sum(1 for term in terms if term in window)
+        if weights:
+            hits = sum(weights.get(term, 0.0) for term in terms if term in window)
+        else:
+            hits = sum(1 for term in terms if term in window)
         if hits > best_hits:
             best, best_hits = pos, hits
     # Die Fensterbreite bleibt volle ``limit`` Zeichen: ein um 2 verkleinertes Fenster
@@ -908,6 +970,15 @@ class Fts5MemoryProvider:
             terms = query_terms(query)
         except Exception:  # pragma: no cover - defensiv
             terms = []
+        # Fenster-Anker: "coverage" zaehlt Terme (alt), "seltenheit" gewichtet nach
+        # Seltenheit im Kandidaten-Set — dann gewinnt der Bezeichner gegen Fuellwoerter.
+        anchor = str(self._settings.get("snippetAnchor")
+                     or os.environ.get("FTS5_SNIPPET_ANCHOR") or "coverage")
+        gewichte = term_seltenheit(hits, terms) if anchor == "seltenheit" else {}
+        # Der Antworttyp lenkt das Fenster: bei einer Unit-Frage muss das Snippet den
+        # .service-Namen zeigen, nicht die Stelle mit den meisten Fuellwoertern.
+        muster = (_antwort_muster(kind)
+                  if self._settings.get("answerTypeAnchor", True) else None)
         lines, gezeigt = ["<fts5-memory>"], 0
         used = len("<fts5-memory>") + 1
         for hit in hits:
@@ -915,7 +986,7 @@ class Fts5MemoryProvider:
             # ("ivory-green" statt "references") und kostet im 400-Token-Budget messbar
             # Recall (86,7 % -> 84,4 %). Im Tool-Output steht skill weiterhin drin.
             label = hit.get("scope") or hit.get("source") or "memory"
-            line = f"- [{label}] {_snippet(hit['content'], snippet, terms)}"
+            line = f"- [{label}] {_snippet(hit['content'], snippet, terms, gewichte or None, muster)}"
             rest = budget_chars - used - 1
             if len(line) > rest:
                 # Der erste Treffer wird gekuerzt statt verworfen: sonst ist die Antwort

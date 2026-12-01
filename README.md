@@ -126,6 +126,16 @@ scores do **not** separate questions from noise (AUC 0.652 — long cron preambl
 0 of 45 top hits duplicate the always-on block. See `ANALYSE-2026-11-30.md`, section 11, and
 `tools/gate_messung.py`.
 
+## Answer-type anchored windows (0.1.25)
+
+The question's *answer type* steers the snippet window: a unit question shows the
+`.service` name, a location question shows the path, a port question shows the number.
+`answer_type()` returns `unit | pfad | port | ""`; the matching regex narrows the
+candidate window positions and the term score picks among them (taking the first match
+alone cost two questions). Measured on the 45-question set: 39/45 (86.7 %) → 41/45
+(91.1 %), noise unchanged. Diagnose with `tools/v11_diagnose.py` — it reports rank,
+snippet position and term coverage per question instead of guessing why a hit is missing.
+
 ## Resilience
 
 A `disk I/O error` from SQLite is retried **once** with a fresh connection
