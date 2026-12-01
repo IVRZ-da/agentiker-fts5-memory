@@ -16,6 +16,20 @@ from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
+# Trace fuer die WAL-Fehlersuche (01.12.2026): Jede Verbindung, die geoeffnet oder
+# verworfen wird, landet mit Thread, Anzahl und WAL-Inode im Log. Ohne
+# FTS5_MEMORY_TRACE=1 kostet das nichts. Gedacht fuer den naechsten Ausfall: dann steht
+# die Reihenfolge im Log, statt dass man sie aus /proc raten muss.
+_TRACE = os.environ.get("FTS5_MEMORY_TRACE", "") not in ("", "0", "false", "False")
+
+
+def _wal_inode(db_path: str) -> Optional[int]:
+    """Inode der WAL-Datei, oder None wenn sie fehlt. Nur fuer den Trace."""
+    try:
+        return os.stat(db_path + "-wal").st_ino
+    except OSError:
+        return None
+
 DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".hermes", "fts5_memory", "memory.db")
 
 # Schutz gegen Massenloeschung durch einen Lauf mit falschen Quellen (fremdes
@@ -467,6 +481,10 @@ class Store:
             self._all_conns.clear()
             self._conn_owner.clear()
         self._local.conn = None
+        if _TRACE:
+            logger.info("fts5 trace: verwerfen n=%d thread=%s wal_inode_vorher=%s",
+                        len(conns), threading.current_thread().name,
+                        _wal_inode(self.db_path))
         for conn in conns:
             try:
                 conn.close()
@@ -511,6 +529,10 @@ class Store:
             with self._conn_lock:
                 self._all_conns.append(conn)
                 self._conn_owner[id(conn)] = threading.current_thread()
+            if _TRACE:
+                logger.info("fts5 trace: connect thread=%s total=%d wal_inode=%s",
+                            threading.current_thread().name, len(self._all_conns),
+                            _wal_inode(self.db_path))
         return conn
 
     def _reap_dead_threads(self) -> None:
@@ -1319,6 +1341,44 @@ class Store:
         self._stats_cache = None
         return {"busy": busy, "log_frames": log_frames, "checkpointed": checkpointed,
                 "freelist_pages": free, "vacuumed": vacuumed, "optimized": True}
+
+    def doctor(self) -> dict[str, Any]:
+        """Selbstdiagnose im laufenden Prozess: tote Handles, Verbindungen, WAL-Zustand.
+
+        Von aussen sieht man nur ``/proc/<pid>/fd``; von innen sieht man zusaetzlich, wie
+        viele Verbindungen der Store registriert hat und ob die WAL-Datei auf der Platte
+        noch existiert. Genau diese Differenz erklaerte den Zustand vom 01.12.2026:
+        7 Handles auf die DB, davon 4 auf einer geloeschten ``-wal``, waehrend die Datei
+        auf der Platte neu angelegt war.
+        """
+        eigene: dict[str, str] = {}
+        try:
+            for eintrag in os.listdir("/proc/self/fd"):
+                try:
+                    ziel = os.readlink(f"/proc/self/fd/{eintrag}")
+                except OSError:
+                    continue
+                if os.path.basename(self.db_path) in os.path.basename(ziel):
+                    eigene[eintrag] = ziel
+        except OSError:
+            pass
+        wal = self.db_path + "-wal"
+        try:
+            wal_inode: int | None = os.stat(wal).st_ino
+        except OSError:
+            wal_inode = None
+        tote = sorted({z for z in eigene.values() if "(deleted)" in z})
+        return {
+            "db": self.db_path,
+            "conns_registriert": len(self._all_conns),
+            "threads_registriert": len(self._conn_owner),
+            "fds_auf_db": len(eigene),
+            "fds_tot": sum(1 for z in eigene.values() if "(deleted)" in z),
+            "tote_pfade": tote,
+            "wal_vorhanden": wal_inode is not None,
+            "wal_inode": wal_inode,
+            "last_error": self.last_error,
+        }
 
     def integrity_check(self, rebuild_on_failure: bool = False,
                         rank: bool = True) -> dict[str, Any]:

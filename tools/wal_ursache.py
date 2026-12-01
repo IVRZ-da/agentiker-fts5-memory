@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Wer loescht memory.db-wal unter einem laufenden Prozess? Labor statt Vermutung.
+
+Verfahren je Kandidat:
+
+1. Eine **Kopie** der DB wird angelegt (die Live-DB wird nie angefasst).
+2. Kindprozess A oeffnet den Store, haelt ihn und schreibt alle 0,3 s ``stats()``.
+3. Der Elternprozess fuehrt EINEN Kandidaten aus (checkpoint, journal_mode-Wechsel,
+   Fremd-Store, VACUUM, unlink).
+4. A protokolliert jeden Fehler. Tritt nach dem Kandidaten ``disk I/O error`` auf, ist
+   der Kandidat bestaetigt — und nur dann.
+
+Aufruf:  python3 tools/wal_ursache.py --labor [--keep]
+         python3 tools/wal_ursache.py --inventur
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLUGIN_DIR = os.path.dirname(HERE)
+LIVE_DB = os.path.expanduser("~/.hermes/fts5_memory/memory.db")
+
+KANDIDATEN = [
+    "connect_close",
+    "checkpoint_truncate",
+    "journal_delete_und_zurueck",
+    "fremder_store_oeffnen_schliessen",
+    "vacuum",
+    "wal_datei_unlink",
+]
+
+
+def _halter(db: str, dauer: float, logpfad: str) -> None:
+    """Kindprozess: haelt eine Verbindung und schreibt, was passiert."""
+    sys.path.insert(0, PLUGIN_DIR)
+    from store import Store
+
+    st = Store(db)
+    ende = time.time() + dauer
+    with open(logpfad, "w", encoding="utf-8") as fh:
+        fh.write("START\n")
+        fh.flush()
+        while time.time() < ende:
+            try:
+                n = st.stats()["entries"]
+                fh.write(f"OK {n}\n")
+            except Exception as exc:  # noqa: BLE001 - alles soll sichtbar werden
+                fh.write(f"FEHLER {type(exc).__name__}: {exc}\n")
+            fh.flush()
+            time.sleep(0.3)
+
+
+def _kandidat(name: str, db: str) -> str:
+    """Fuehrt die Operation aus, die angeblich die WAL entfernt."""
+    if name == "connect_close":
+        sqlite3.connect(db).close()
+        return "connect+close als Fremdprozess"
+    if name == "checkpoint_truncate":
+        c = sqlite3.connect(db)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        c.close()
+        return "PRAGMA wal_checkpoint(TRUNCATE)"
+    if name == "journal_delete_und_zurueck":
+        c = sqlite3.connect(db)
+        c.execute("PRAGMA journal_mode=DELETE").fetchone()
+        c.execute("PRAGMA journal_mode=WAL").fetchone()
+        c.close()
+        return "journal_mode DELETE -> WAL"
+    if name == "fremder_store_oeffnen_schliessen":
+        sys.path.insert(0, PLUGIN_DIR)
+        from store import Store
+        st = Store(db)
+        st.stats()
+        st._verbindung_verwerfen()
+        return "Store oeffnen + alle Verbindungen verwerfen"
+    if name == "vacuum":
+        c = sqlite3.connect(db)
+        c.execute("VACUUM")
+        c.close()
+        return "VACUUM"
+    if name == "wal_datei_unlink":
+        p = db + "-wal"
+        if os.path.exists(p):
+            os.remove(p)
+        return "os.remove(-wal) — der harte Fall"
+    raise SystemExit(f"unbekannter Kandidat {name}")
+
+
+def labor(keep: bool = False) -> int:
+    tmp = tempfile.mkdtemp(prefix="wal-lab-")
+    db = os.path.join(tmp, "m.db")
+    # Kopie ueber die Backup-API: sieht den committeten WAL-Stand der Live-DB.
+    quelle = sqlite3.connect(LIVE_DB)
+    ziel = sqlite3.connect(db)
+    quelle.backup(ziel)
+    ziel.close()
+    quelle.close()
+    if os.path.exists(db + "-wal"):
+        os.remove(db + "-wal")
+    if os.path.exists(db + "-shm"):
+        os.remove(db + "-shm")
+    print(f"Labor-DB: {db} ({os.path.getsize(db)} Bytes)\n")
+
+    ergebnis = {}
+    for name in KANDIDATEN:
+        log = os.path.join(tmp, f"halter-{name}.log")
+        proc = subprocess.Popen([sys.executable, __file__, "--_halter", db, "7", log])
+        time.sleep(2.0)                       # Halter muss stehen und schreiben
+        try:
+            beschreibung = _kandidat(name, db)
+        except Exception as exc:  # noqa: BLE001
+            beschreibung = f"Kandidat selbst scheiterte: {type(exc).__name__}: {exc}"
+        time.sleep(2.5)                       # Vorfall beobachten
+        proc.terminate()
+        proc.wait(timeout=10)
+        zeilen = open(log, encoding="utf-8").read().splitlines()
+        fehler = [z for z in zeilen if z.startswith("FEHLER")]
+        ok_vorher = any(z.startswith("OK") for z in zeilen)
+        bestaetigt = bool(fehler) and ok_vorher
+        ergebnis[name] = {"beschreibung": beschreibung, "fehler": fehler[:2],
+                          "bestaetigt": bestaetigt}
+        print(f"{'KANDIDAT BESTAETIGT' if bestaetigt else 'KANDIDAT widerlegt  '}  {name}")
+        print(f"    {beschreibung}")
+        if fehler:
+            print(f"    Halter: {fehler[0][:110]}")
+
+    print()
+    treffer = [k for k, v in ergebnis.items() if v["bestaetigt"]]
+    print("Bestaetigt:", treffer or "keiner — die WAL-Loeschung kommt nicht aus diesen Operationen")
+    if keep:
+        print("Labor-Verzeichnis behalten:", tmp)
+    else:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
+def inventur() -> int:
+    """Wer greift auf die DB zu? Aus Dateien und laufenden Prozessen, nicht aus dem Kopf."""
+    print("== Zugreifer auf memory.db ==")
+    try:
+        out = subprocess.run(["fuser", "-v", LIVE_DB], capture_output=True, text=True).stdout
+        print(out.strip() or "(fuser ohne Ergebnis)")
+    except FileNotFoundError:
+        print("(fuser fehlt)")
+    print("\n== Prozesse mit offener memory.db ==")
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    ziel = os.readlink(f"{fd_dir}/{fd}")
+                except OSError:
+                    continue
+                if "fts5_memory/memory.db" in ziel:
+                    cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(
+                        "utf-8", "replace")[:90]
+                    print(f"  PID {pid:<8} {ziel.replace('/home/jo/.hermes/fts5_memory/', '')}  <- {cmd}")
+        except (PermissionError, FileNotFoundError):
+            continue
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--labor", action="store_true")
+    ap.add_argument("--inventur", action="store_true")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--_halter", nargs=3, metavar=("DB", "DAUER", "LOGFILE"))
+    args = ap.parse_args()
+    if args._halter:
+        _halter(args._halter[0], float(args._halter[1]), args._halter[2])
+        return 0
+    if args.inventur:
+        return inventur()
+    if args.labor:
+        return labor(args.keep)
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -71,7 +71,7 @@ class TestAbcVertrag:
     def test_tool_schemas(self, provider):
         names = {s["name"] for s in provider.get_tool_schemas()}
         assert names == {"fts5_memory_search", "fts5_memory_add", "fts5_memory_list",
-                         "fts5_memory_forget", "fts5_memory_stats",
+                         "fts5_memory_forget", "fts5_memory_stats", "fts5_memory_doctor",
                          "fts5_memory_context"}
         for schema in provider.get_tool_schemas():
             assert schema["parameters"]["type"] == "object"

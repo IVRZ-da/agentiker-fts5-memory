@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.26"
+PLUGIN_VERSION = "0.1.27"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -1121,6 +1121,10 @@ class Fts5MemoryProvider:
                    {"id": {"type": "integer"}}, ["id"]),
             schema("fts5_memory_stats",
                    "Zeigt Anzahl, Quellen, Scopes und Dateigroesse des FTS5-Memory.", {}),
+            schema("fts5_memory_doctor",
+                   "Selbstdiagnose im laufenden Prozess: tote Datei-Handles auf memory.db*, "
+                   "registrierte Verbindungen, WAL-Zustand. Fuer Fehlersuche bei "
+                   "'disk I/O error'.", {}),
         ]
 
     @staticmethod
@@ -1303,6 +1307,9 @@ class Fts5MemoryProvider:
 
             if tool_name == "fts5_memory_stats":
                 return json.dumps(store.stats(), ensure_ascii=False)
+
+            if tool_name == "fts5_memory_doctor":
+                return json.dumps(store.doctor(), ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps({"error": f"unbekanntes Tool: {tool_name}"}, ensure_ascii=False)

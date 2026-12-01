@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.27] — 2026-12-01
+
+**Diagnose in den Prozess geholt: `fts5_memory_doctor` + optionaler Trace.**
+
+### Warum
+
+Die Fehlersuche am 01.12. lief von außen — `/proc/<pid>/fd` zeigte tote Handles, aber
+nicht, zu welcher Verbindung sie gehören. Der Versuch, sie über `/proc/<pid>/task/<tid>/fd`
+zuzuordnen, war wertlos: Linux-Threads teilen den FD-Tisch, jede TID zeigt dieselben 14
+Deskriptoren. Von innen sieht man mehr als von außen.
+
+### Neu
+
+- `Store.doctor()` und Tool `fts5_memory_doctor`: meldet registrierte Verbindungen,
+  Thread-Zahl, Handles auf `memory.db*`, **tote** Handles (`(deleted)`) mit Pfad,
+  WAL-Vorhandensein und WAL-Inode, `last_error`. Läuft im aufrufenden Prozess — also
+  genau dort, wo der Fehler sitzt.
+- Trace per `FTS5_MEMORY_TRACE=1`: jede Verbindung (open) und jedes Verwerfen landet mit
+  Thread-Name, Anzahl und WAL-Inode im Log. Ohne die Variable kostet es nichts.
+  Zweck: Beim nächsten Ausfall steht die Reihenfolge im Log, statt sie aus `/proc` zu raten.
+- Gemessen und dokumentiert: `wal_ursache.py --inventur` zeigt, dass **nur der Gateway**
+  die DB hält (7 Handles, 4 auf toter WAL) — die Annahme „ein Cron-Skript löscht die WAL"
+  ist damit widerlegt.
+
+### Tests
+
+`tests/test_doctor.py` (4 Fälle): gesunder Zustand (kein toter Handle, WAL-Inode stimmt),
+Zustand nach dem Verwerfen, fehlende WAL-Datei, Erkennen einer entfernten WAL.
+
 ## [0.1.26] — 2026-12-01
 
 **Die Heilung aus 0.1.24 heilte nicht: ein toter Handle vergiftet den ganzen Prozess.**
