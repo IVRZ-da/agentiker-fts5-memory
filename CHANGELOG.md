@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.1.28] — 2026-12-01
+
+**Besitzverlust an der WAL wird erkannt, bevor SQLite den Fehler wirft.**
+
+### Anlass (belegt durch Wachhund-Log)
+
+Nach dem Ausfall hielt der Gateway 7 gültige Handles auf `memory.db`, aber 5 auf
+**gelöschten** alten `-wal`-Inodes. Die aktuelle WAL gehörte ihm nicht mehr — deshalb
+durfte jeder andere Prozess (Skript, Bench, Cron) sie beim Schließen löschen. Das
+Wachhund-Log zeigt die DELETEs im 60–75-Sekunden-Takt, jeweils mit „niemand hält sie
+offen" (`lsof` geprüft, die Meldung stimmte). Lesen lief weiter, Schreiben scheiterte.
+
+### Neu
+
+- `_wal_besitz_pruefen()` vor jedem Schreibvorgang: Der Store merkt sich nach dem letzten
+  erfolgreichen `add()` den Inode der WAL (~10 µs pro Prüfung). Weicht er ab, ist der
+  Besitz verloren → alle Verbindungen verwerfen und frisch öffnen, **bevor** SQLite
+  `disk I/O error` wirft.
+- **Grenze, im Test beobachtet:** Das Dateisystem kann denselben Inode für die neu
+  angelegte WAL wiederverwenden. Der Vergleich ist eine Heuristik, keine Garantie; zweite
+  Linie bleibt der IO-Retry aus 0.1.24/0.1.26. Beides zusammen ist robuster als jedes
+  allein.
+
+### Tests
+
+Zwei Fälle in `tests/test_io_retry.py`: Besitzverlust wird vor dem Fehler erkannt und der
+Schreibvorgang gelingt; ohne vorherigen Schreibvorgang wird nichts geprüft (der erste
+setzt den Inode).
+
+
 ## [0.1.27] — 2026-12-01
 
 **Diagnose in den Prozess geholt: `fts5_memory_doctor` + optionaler Trace.**

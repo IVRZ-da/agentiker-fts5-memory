@@ -424,6 +424,9 @@ class Store:
         if self.db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         self._local = threading.local()
+        # Inode der WAL nach dem letzten erfolgreichen Schreibvorgang. Weicht er ab, hat
+        # der Prozess den Besitz an der WAL verloren (siehe _wal_besitz_pruefen).
+        self._wal_inode_erwartet: Optional[int] = None
         # Registrierte Verbindungen aller Threads: ohne diese Liste koennte close() nur
         # die eigene Verbindung schliessen und die uebrigen Handles blieben offen.
         self._all_conns: list[sqlite3.Connection] = []
@@ -490,6 +493,25 @@ class Store:
                 conn.close()
             except sqlite3.Error:
                 pass
+
+    def _wal_besitz_pruefen(self) -> None:
+        """Besitz an der aktuellen WAL verloren? Dann alle Verbindungen neu aufbauen.
+
+        Gemessen 01.12.2026: Nach einem Restore hielten die Verbindungen geloeschte
+        ``-wal``-Inodes; die *aktuelle* WAL gehoerte dem Prozess nicht mehr. Jeder andere
+        Prozess (Skript, Bench, Cron), der die DB schloss, loeschte sie. Lesen lief
+        weiter (Hauptdatei), Schreiben scheiterte. Der Inode-Vergleich kostet ~10 us und
+        erkennt den Verlust, BEVOR SQLite ``disk I/O error`` wirft.
+        """
+        erwartet = self._wal_inode_erwartet
+        if erwartet is None:
+            return
+        jetzt = _wal_inode(self.db_path)
+        if jetzt != erwartet:
+            logger.warning("fts5_memory: WAL-Inode gewechselt (%s -> %s) — Verbindungen "
+                           "werden neu aufgebaut", erwartet, jetzt)
+            self._verbindung_verwerfen()
+            self._wal_inode_erwartet = None
 
     def _connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -1007,6 +1029,7 @@ class Store:
         if not text:
             return None
         h = _norm_hash(text)
+        self._wal_besitz_pruefen()
         conn = self._connect()
         cur = conn.execute(
             "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, content, hash) "
@@ -1014,6 +1037,7 @@ class Store:
             (time.strftime("%Y-%m-%dT%H:%M:%S"), source, origin, scope,
              skill or skill_from_origin(origin), text, h))
         conn.commit()
+        self._wal_inode_erwartet = _wal_inode(self.db_path)
         return cur.lastrowid if cur.rowcount else None
 
     def add_many(self, items: Iterable[dict[str, Any]]) -> int:

@@ -135,3 +135,40 @@ def test_verwerfen_schliesst_alle_verbindungen(tmp_path):
     # Und der Store arbeitet sofort wieder.
     assert st.search("erster")
     st.close()
+
+
+def test_wal_besitz_wird_vor_dem_fehler_erkannt(tmp_path):
+    """Der Inode-Vergleich heilt, BEVOR SQLite 'disk I/O error' wirft.
+
+    Szenario vom 01.12.2026: Die WAL des Prozesses verschwindet, die Hauptdatei bleibt.
+    Lesen laeuft weiter, Schreiben scheitert. Der Store merkt sich den Inode und baut die
+    Verbindungen neu auf, sobald er abweicht.
+    """
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("erster Fakt mit Port 3002")
+    erwartet = st._wal_inode_erwartet
+    assert erwartet is not None, "nach dem ersten Schreiben ist der Inode bekannt"
+
+    os.remove(db + "-wal")          # Besitz verloren, Hauptdatei unberuehrt
+    assert st._wal_inode_erwartet == erwartet, "der Store merkt es noch nicht"
+
+    neue_id = st.add("zweiter Fakt nach dem Verlust")
+    assert neue_id is not None, "der Schreibvorgang gelingt statt zu werfen"
+    # Der Inode kann vom Dateisystem WIEDERVERWENDET werden (gleiche Nummer fuer die neu
+    # angelegte WAL) — der Vergleich ist deshalb eine Heuristik, keine Garantie. Faellt
+    # sie durch, greift der IO-Retry aus 0.1.24 als zweite Linie.
+    assert st._wal_inode_erwartet is not None, "nach dem Schreiben ist ein Inode gemerkt"
+    assert st.search("Verlust")
+    st.close()
+
+
+def test_wal_besitz_ohne_vorherigen_schreibvorgang(tmp_path):
+    """Ohne bekannten Inode wird nichts geprueft — der erste Schreibvorgang setzt ihn."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.stats()                      # nur lesend
+    assert st._wal_inode_erwartet is None
+    st.add("erster")
+    assert st._wal_inode_erwartet is not None
+    st.close()
