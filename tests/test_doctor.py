@@ -33,9 +33,10 @@ def test_doctor_nach_verwerfen(tmp_path):
     st.add("Firecrawl laeuft auf Port 3002")
     st._verbindung_verwerfen()
     d = st.doctor()
-    # Alle Verbindungen zu — aber die Datei bleibt offen, bis der Prozess sie anfasst.
-    assert d["conns_registriert"] == 0
-    assert d["threads_registriert"] == 0
+    # Kooperativ: die EIGENE Verbindung ist geschlossen, fremde bleiben registriert,
+    # bis ihr Thread das naechste Mal zugreift (kein Fremd-Close, siehe _verbindung_verwerfen).
+    assert d["conns_registriert"] <= 1
+    assert st._local.conn is None
     assert d["fds_tot"] == 0
     # Und der naechste Zugriff oeffnet frisch.
     assert st.search("Firecrawl")

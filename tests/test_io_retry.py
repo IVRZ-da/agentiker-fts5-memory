@@ -101,39 +101,28 @@ def test_schreibpfad_heilt_ebenfalls(tmp_path):
     st.close()
 
 
-def test_verwerfen_schliesst_alle_verbindungen(tmp_path):
-    """Ein toter Handle vergiftet den ganzen Prozess — also alle schliessen, nicht einen.
+def test_verwerfen_ist_kooperativ(tmp_path):
+    """Verwerfen erhoeht die Generation und schliesst nur die EIGENE Verbindung.
 
-    Gemessen 01.12.2026: Der Retry lief (Log "Verbindung verworfen"), half aber nicht,
-    weil vier weitere Thread-Handles auf die geloeschte -shm zeigten und SQLite die
-    Shared-Memory-Datei nicht neu aufbauen konnte.
+    Historie: 0.1.26 schloss alle Verbindungen aller Threads. Griff der Verwerfer eine
+    Verbindung ab, mit der ein anderer Thread mitten in execute() stand, beendete CPython
+    den Prozess mit SIGSEGV (gemessen 01.12.2026: 3/3 und 5/5 Laeufe exit 139).
     """
-    import threading
-
     db = os.path.join(str(tmp_path), "m.db")
     st = Store(db)
-    st.add("erster")
+    st.add("Firecrawl laeuft auf Port 3002")
 
-    fremd: dict = {}
-
-    def andere_thread():
-        fremd["conn"] = st._connect()
-
-    t = threading.Thread(target=andere_thread)
-    t.start()
-    t.join()
-    assert fremd["conn"] is not None
-    assert len(st._all_conns) >= 1, "beide Verbindungen sind registriert"
+    eigene = st._connect()
+    gen_vorher = st._generation
 
     st._verbindung_verwerfen()
 
-    assert st._all_conns == [], "Registry ist leer"
-    assert st._conn_owner == {}
-    # Die fremde Verbindung ist wirklich zu — nicht nur aus der Liste entfernt.
+    assert st._generation == gen_vorher + 1, "Generation hochgezaehlt"
+    assert st._local.conn is None, "eigene Verbindung geschlossen"
     with pytest.raises(sqlite3.ProgrammingError):
-        fremd["conn"].execute("SELECT 1")
-    # Und der Store arbeitet sofort wieder.
-    assert st.search("erster")
+        eigene.execute("SELECT 1")
+    # Naechster Zugriff oeffnet frisch und findet wieder etwas.
+    assert st.search("Firecrawl")
     st.close()
 
 

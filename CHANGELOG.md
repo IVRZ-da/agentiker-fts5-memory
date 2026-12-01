@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.1.29] — 2026-12-01
+
+**Bug-Hunt Runde 10: drei Fehler in den eigenen 0.1.24–0.1.28 behoben.**
+
+### 🔴 P0 — `_verbindung_verwerfen()` tötete den Prozess
+
+0.1.26 schloss hier alle Verbindungen **aller** Threads. Griff der Verwerfer eine
+Verbindung ab, mit der ein anderer Thread mitten in `execute()` stand, beendete CPython
+den Prozess mit SIGSEGV. Gemessen: **3/3 und 5/5 Läufe exit 139**, faulthandler zeigte
+`add` und `_conn_usable`. Der Docstring versprach „einen ProgrammingError" — es gab
+keinen. Die Regression war eindeutig 0.1.26 (0.1.25 schloss nur den eigenen Handle).
+
+**Fix:** Verwerfen ist jetzt kooperativ. `_verbindung_verwerfen()` erhöht eine Generation
+und schließt nur die eigene Verbindung; jeder Thread erkennt beim nächsten `_connect()`,
+dass seine Generation veraltet ist, und erneuert seine eigene. Gleiches Ergebnis, ohne
+Zugriff auf fremde Objekte.
+Nachher: `tests/stress_verwerfen.py` 3/3 exit 0, **5,5 Mio Verwerfen-Aufrufe** ohne eine
+einzige Exception.
+
+### 🟠 P1 — Migrationssicherung war wertlos
+
+Die Sicherung wurde direkt unter dem offiziellen Namen angelegt. Brach der Lauf ab, blieb
+eine **0-Byte-Datei**, die bei der Rotation eine intakte ältere verdrängte (Rotation
+sortierte nach Namen). Im Live-Verzeichnis lagen **fünf `.bak-migr`-Dateien, alle 0 Bytes**
+— es gab keine brauchbare Sicherung.
+
+**Fix:** Sicherung in eine Temp-Datei, danach `integrity_check` + Zeilenzahl-Vergleich,
+erst dann `os.replace()` (atomar). Bei Fehler: Temp löschen, `RuntimeError` — es entsteht
+nie eine halbe Datei unter dem offiziellen Namen. Rotation sortiert nach **mtime** und
+löscht 0-Byte-Reste, statt sie als Sicherung zu zählen.
+
+### 🟠 P1 — V11 machte „Wo liegt der Port?" zur Pfad-Frage
+
+`_PATH_Q` (Ortsverben) stand vor `_PORT_Q`, also wurde aus „Wo liegt der Port von X?" der
+Typ `pfad` und der Anker suchte Dateinamen statt Portnummern. Der Subagent maß 80 % statt
+100 % auf der Port-Familie.
+
+**Fix:** Zwei Muster — explizite Pfad-**Nomen** („Pfad", „Verzeichnis", „in welcher
+Datei") vor `port`, das bloße Ortsverb dahinter. Bench: **91,1 % gehalten, ports 10/10**.
+
+### 🟡 P2 — Snippet-Deckel `[:8]` warf die Antwort weg
+
+Bei vielen Ankern (Port-Tabelle mit 20 Zeilen) nahm `_snippet` die ersten acht Positionen
+und **ersetzte** die Term-Positionen. Die Antwort fiel aus dem Fenster (betraf 725 Chunks
+mit >8 Zahlen-Ankern).
+
+**Fix:** Bei ≤8 Ankern ersetzen (gemessen besser als mergen), bei mehr Ankern Term- und
+Ankerpositionen vereinigen.
+
+### Offen (Runde 11)
+
+`_heilt_io_fehler` auf `search()` ist toter Code (`_run_match` fängt den Fehler und gibt
+`[]` zurück); neun Schreib-/Lesepfade haben gar keine Heilung (`add_many`,
+`replace_origins`, `forget*`, `neighbors`, `log_query`, `get`, `set_meta`);
+zwei gleichzeitige Reindexe können zwei gültige Fassungen derselben Datei erzeugen
+(`replace_origins` ohne `BEGIN IMMEDIATE`, `importer.main()` ohne flock).
+
+
 ## [0.1.28] — 2026-12-01
 
 **Besitzverlust an der WAL wird erkannt, bevor SQLite den Fehler wirft.**

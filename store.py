@@ -427,6 +427,10 @@ class Store:
         # Inode der WAL nach dem letzten erfolgreichen Schreibvorgang. Weicht er ab, hat
         # der Prozess den Besitz an der WAL verloren (siehe _wal_besitz_pruefen).
         self._wal_inode_erwartet: Optional[int] = None
+        # Verwerfen ist kooperativ: _verbindung_verwerfen() erhoeht die Generation, jeder
+        # Thread erneuert beim naechsten _connect() seine EIGENE Verbindung. Fremde
+        # Verbindungen zu schliessen war ein Use-after-free (SIGSEGV in 0.1.26).
+        self._generation = 0
         # Registrierte Verbindungen aller Threads: ohne diese Liste koennte close() nur
         # die eigene Verbindung schliessen und die uebrigen Handles blieben offen.
         self._all_conns: list[sqlite3.Connection] = []
@@ -466,29 +470,26 @@ class Store:
 
     # ---------------------------------------------------------------- intern
     def _verbindung_verwerfen(self) -> None:
-        """ALLE Verbindungen dieses Stores schliessen, damit ``_connect()`` frisch oeffnet.
+        """Verbindungen erneuern — kooperativ, ohne fremde Threads zu schliessen.
 
-        Grund (gemessen 01.12.2026): Ein Prozess, der auch nur EINE Verbindung auf eine
-        geloeschte ``-shm`` haelt, vergiftet alle neuen Verbindungen desselben Prozesses —
-        SQLite kann die Shared-Memory-Datei dann nicht neu aufbauen, und auch ein frisch
-        geoeffneter Handle liefert weiter ``disk I/O error``. Deshalb reichte es nicht,
-        nur den Handle des aufrufenden Threads zu schliessen (der Retry lief, half aber
-        nicht: ``_all_conns`` hielt vier weitere tote Handles).
+        Historie: 0.1.26 schloss hier ALLE Verbindungen aller Threads. Das war ein
+        Use-after-free: Griff der Verwerfer eine Verbindung ab, mit der ein anderer
+        Thread mitten in ``execute()`` stand, beendete CPython den Prozess mit SIGSEGV
+        (gemessen 01.12.2026: 3/3 und 5/5 Laeufe exit 139) — der Docstring versprach
+        "einen ProgrammingError", es gab keinen.
 
-        Der harte Schnitt ist bewusst: Schliesst er eine Verbindung, mit der ein anderer
-        Thread gerade arbeitet, bekommt dieser EINEN ``ProgrammingError`` — aber der
-        Prozess ist ohnehin vergiftet, und ohne den Schnitt bleibt er dauerhaft blind.
+        Jetzt erhoeht die Methode nur eine Generation und schliesst die EIGENE
+        Verbindung. Jeder Thread merkt beim naechsten ``_connect()``, dass seine
+        Generation veraltet ist, und erneuert seine Verbindung selbst. Ergebnis ist
+        dasselbe (nach dem Verwerfen arbeitet jeder Thread auf einem frischen Handle),
+        nur ohne Zugriff auf fremde Objekte.
         """
         with self._conn_lock:
-            conns = list(self._all_conns)
-            self._all_conns.clear()
-            self._conn_owner.clear()
+            self._generation += 1
+        conn = getattr(self._local, "conn", None)
         self._local.conn = None
-        if _TRACE:
-            logger.info("fts5 trace: verwerfen n=%d thread=%s wal_inode_vorher=%s",
-                        len(conns), threading.current_thread().name,
-                        _wal_inode(self.db_path))
-        for conn in conns:
+        self._local.generation = None
+        if conn is not None:
             try:
                 conn.close()
             except sqlite3.Error:
@@ -515,6 +516,17 @@ class Store:
 
     def _connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
+        if (conn is not None
+                and getattr(self._local, "generation", None) != self._generation):
+            # Ein anderes Verwerfen hat die Generation erhoeht: dieser Thread erneuert
+            # seine EIGENE Verbindung (kooperativ, kein Zugriff auf fremde Objekte).
+            logger.debug("fts5_memory: Generation veraltet — eigene Verbindung wird erneuert")
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            conn = None
+            self._local.conn = None
         if conn is not None and not self._conn_usable(conn):
             # close() hat diese Verbindung geschlossen, konnte aber nur das thread-local
             # des Aufrufers leeren. Ohne diese Pruefung gaebe dieser Thread die
@@ -545,8 +557,7 @@ class Store:
                 # WAL-Modus braucht schon das Oeffnen Schreibzugriff auf die -shm.
                 logger.debug("fts5_memory: synchronous nicht setzbar (read-only?)")
             self._local.conn = conn
-            # Erst aufraeumen, dann registrieren: dieser Thread lebt per Definition und
-            # wird von _reap_dead_threads() nicht selbst eingesammelt.
+            self._local.generation = self._generation
             self._reap_dead_threads()
             with self._conn_lock:
                 self._all_conns.append(conn)
@@ -709,11 +720,39 @@ class Store:
                 return None          # noch kein Schema angelegt: nichts zu retten
             # alles andere (malformed, locked) -> sichern ist hier besonders wichtig
         ziel = f"{pfad}{MIGRATION_BACKUP_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}"
-        sicherung = sqlite3.connect(ziel)
+        # In eine TEMP-Datei sichern und erst nach erfolgreicher Pruefung umbenennen.
+        # Vorher entstand die Datei sofort unter dem offiziellen Namen; brach der Lauf ab
+        # (SIGKILL, volles FS, Backup-Fehler), blieb eine 0-Byte-"Sicherung" stehen, die
+        # bei der Rotation eine intakte aeltere verdraengte. Gemessen 01.12.2026: fuenf
+        # .bak-migr-Dateien im Live-Verzeichnis, ALLE 0 Bytes.
+        temp = f"{ziel}.tmp-{os.getpid()}"
+        sicherung = sqlite3.connect(temp)
         try:
             conn.backup(sicherung)
-        finally:
-            sicherung.close()
+            # Pruefen statt hoffen: Integritaet und Zeilenzahl der Kopie.
+            try:
+                erwartet = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+            except sqlite3.OperationalError:
+                erwartet = None       # unlesbare Quelle: Inhalt nicht vergleichbar
+            zustand = sicherung.execute("PRAGMA integrity_check").fetchone()[0]
+            if zustand != "ok":
+                raise RuntimeError(f"Migrationssicherung nicht integer: {zustand}")
+            if erwartet is not None:
+                kopiert = sicherung.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+                if kopiert != erwartet:
+                    raise RuntimeError("Migrationssicherung unvollstaendig: "
+                                       f"{kopiert} von {erwartet} Zeilen")
+        except Exception:
+            try:
+                sicherung.close()
+            finally:
+                try:
+                    os.remove(temp)
+                except OSError:
+                    pass
+            raise
+        sicherung.close()
+        os.replace(temp, ziel)        # atomar: vollstaendig oder gar keine Datei
         self._migrations_backups_rotieren()
         return ziel
 
@@ -726,10 +765,26 @@ class Store:
         verzeichnis = os.path.dirname(self.db_path) or "."
         praefix = os.path.basename(self.db_path) + MIGRATION_BACKUP_PREFIX
         try:
-            vorhanden = sorted(f for f in os.listdir(verzeichnis) if f.startswith(praefix))
+            vorhanden = [f for f in os.listdir(verzeichnis)
+                         if f.startswith(praefix) and ".tmp-" not in f]
         except OSError:
             return
-        for datei in vorhanden[:-MIGRATION_BACKUP_KEEP]:
+        # 0-Byte-Reste alter Laeufe werden geloescht, nicht als "Sicherung" gezaehlt:
+        # sie wuerden bei der Auswahl nach Alter eine intakte Datei verdraengen
+        # (gemessen 01.12.2026: fuenf 0-Byte-Dateien, keine brauchbare Sicherung).
+        brauchbar: list[tuple[float, str]] = []
+        for datei in vorhanden:
+            pfad = os.path.join(verzeichnis, datei)
+            try:
+                if os.path.getsize(pfad) > 0:
+                    brauchbar.append((os.path.getmtime(pfad), datei))
+                else:
+                    os.remove(pfad)
+            except OSError:
+                continue
+        # Nach ALTER sortieren, nicht nach Namen: Zeitstempel koennen bei gleicher
+        # Sekunde kollidieren, und ein Name sagt nichts ueber die Vollstaendigkeit.
+        for _, datei in sorted(brauchbar)[:-MIGRATION_BACKUP_KEEP]:
             try:
                 os.remove(os.path.join(verzeichnis, datei))
             except OSError:

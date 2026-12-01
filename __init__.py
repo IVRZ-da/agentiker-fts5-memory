@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.28"
+PLUGIN_VERSION = "0.1.29"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -62,10 +62,16 @@ _UNIT_Q = re.compile(r"systemd[- ]unit|\bunit\b|\.service\b", re.I)
 # Fragen nach dem ORT eines Dings: "Wo liegt der Key?" "In welcher Datei steht ...?"
 # Gemessen 01.12.2026: genau diese Fragen scheiterten, weil die Antwort ein Pfad ist
 # (".hermes/.env") und die Frage kein Pfad-Term enthaelt — das Fenster sah woanders hin.
-_PATH_Q = re.compile(
-    r"\bwo\s+(liegt|liegen|steht|stehen|ist|sind|finde|finden)\b"
-    r"|welcher\s+pfad|welches\s+verzeichnis|in\s+welcher\s+(datei|dateien)"
+# Zwei Muster, weil die Reihenfolge zaehlt: Ein explizites Pfad-NOMEN ("Pfad",
+# "Verzeichnis", "in welcher Datei") schlaegt alles; das blosse Ortsverb ("wo liegt")
+# steht HINTER dem Port, sonst wird aus "Wo liegt der Port von Firecrawl?" eine
+# Pfad-Frage und der Anker sucht Dateinamen statt Portnummern (gemessen: 8/10 statt
+# 10/10 Port-Fragen).
+_PATH_NOUN = re.compile(
+    r"welcher\s+pfad|welches\s+verzeichnis|in\s+welcher\s+(datei|dateien)"
     r"|\bpfad\b|\bverzeichnis\b", re.I)
+_ORT_VERB = re.compile(
+    r"\bwo\s+(liegt|liegen|steht|stehen|ist|sind|finde|finden)\b", re.I)
 _NUMBER = re.compile(r"\b\d{2,5}\b")
 _UNIT_NAME = re.compile(r"\b[a-z0-9][a-z0-9._-]*\.service\b", re.I)
 # Pfad oder Dateiname — bewusst ohne Pflicht-Praefix, damit auch "`.env`" trifft.
@@ -83,10 +89,12 @@ def answer_type(query: str) -> str:
     q = query or ""
     if _UNIT_Q.search(q):
         return "unit"
-    if _PATH_Q.search(q):
+    if _PATH_NOUN.search(q):
         return "pfad"
     if _PORT_Q.search(q):
         return "port"
+    if _ORT_VERB.search(q):
+        return "pfad"
     return ""
 
 
@@ -572,10 +580,20 @@ def _snippet(text: str, limit: int, terms: Optional[list[str]] = None,
     # Antwortform-Positionen einschraenken (nicht ersetzen): mehrere Kandidaten, dann
     # entscheidet der Term-Score. Blind das ERSTE Match zu nehmen kostete zwei Fragen
     # (gemessen: F07/U04 verloren, weil der erste .service-Name nicht der gesuchte war).
+    # ABER: Bei sehr vielen Ankern (Port-Tabelle, 20 Zeilen) waeren die ersten acht
+    # willkuerlich — dort bleiben die Term-Positionen erhalten und die Anker kommen dazu
+    # (gemessen: Antwort fiel sonst aus dem Fenster, 725 Chunks mit >8 Zahlen-Ankern).
     if anchor_re is not None:
-        anker = [max(0, m.start() - limit // 8) for m in anchor_re.finditer(flat)][:8]
-        if anker:
-            positions = set(anker)
+        gesehen = []
+        for treffer in anchor_re.finditer(flat):
+            gesehen.append(max(0, treffer.start() - limit // 8))
+            if len(gesehen) > 8:
+                break
+        if gesehen:
+            if len(gesehen) <= 8:
+                positions = set(gesehen)
+            else:
+                positions = set(positions) | set(gesehen[:8])
     best, best_hits = 0, -1.0
     for pos in sorted(positions):
         window = low[pos: pos + limit]

@@ -121,8 +121,12 @@ def test_rotation_behaelt_nur_die_letzten_zwei(tmp_path):
     st = Store(pfad)
     st.add("Fakt")
     for i in range(4):
-        with open(pfad + MIGRATION_BACKUP_PREFIX + f"2026010{i}-000000", "wb"):
-            pass
+        # Echte Sicherung: hat Inhalt und ein gestaffeltes Alter. Die Rotation sortiert
+        # nach mtime, nicht nach Namen (0-Byte-Reste werden geloescht, siehe unten).
+        datei = pfad + MIGRATION_BACKUP_PREFIX + f"2026010{i}-000000"
+        with open(datei, "wb") as fh:
+            fh.write(b"x" * 1024)
+        os.utime(datei, (1_000_000 + i, 1_000_000 + i))
 
     st._migrations_backups_rotieren()
     st.close()
@@ -130,6 +134,29 @@ def test_rotation_behaelt_nur_die_letzten_zwei(tmp_path):
     rest = _backups(tmp_path)
     assert len(rest) == MIGRATION_BACKUP_KEEP
     assert rest[-1].endswith("20260103-000000"), "die neueste bleibt"
+
+
+def test_rotation_loescht_nullbyte_reste(tmp_path):
+    """0-Byte-"Sicherungen" duerfen keine intakte verdraengen (Vorfall 01.12.2026)."""
+    pfad = os.path.join(str(tmp_path), "z.db")
+    st = Store(pfad)
+    st.add("Fakt")
+    gut = pfad + MIGRATION_BACKUP_PREFIX + "20260101-000000"
+    with open(gut, "wb") as fh:
+        fh.write(b"x" * 4096)
+    os.utime(gut, (1_000_000, 1_000_000))
+    # Fuenf 0-Byte-Reste, wie sie im Live-Verzeichnis lagen — alle juenger als die gute.
+    for i in range(5):
+        rest = pfad + MIGRATION_BACKUP_PREFIX + f"2026019{i}-000000"
+        open(rest, "wb").close()
+        os.utime(rest, (2_000_000 + i, 2_000_000 + i))
+
+    st._migrations_backups_rotieren()
+    st.close()
+
+    uebrig = _backups(tmp_path)
+    assert uebrig == [os.path.basename(gut)], f"nur die intakte bleibt, war: {uebrig}"
+    assert os.path.getsize(gut) > 0
 
 
 def test_migration_backup_ist_kein_verzeichnis_und_kein_duplikat(tmp_path):

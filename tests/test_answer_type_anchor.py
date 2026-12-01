@@ -34,6 +34,18 @@ def test_answer_type(frage, erwartet):
     assert answer_type(frage) == erwartet
 
 
+def test_port_schlaegt_ortsverb():
+    """'Wo liegt der Port' ist eine PORT-Frage. Vorher gewann das Ortsverb und der
+    Pfad-Anker suchte Dateinamen statt Portnummern (gemessen: 8/10 Port-Fragen)."""
+    assert answer_type("Wo liegt der Port von Firecrawl?") == "port"
+    assert answer_type("Wo ist der Port der Honcho-API?") == "port"
+
+
+def test_pfad_nomen_schlaegt_port():
+    """Explizites Pfad-Nomen bleibt Pfad, auch wenn 'Port' im Satz steht."""
+    assert answer_type("In welcher Datei steht der Port von Firecrawl?") == "pfad"
+
+
 def test_unit_schlaegt_pfad():
     """Eine Unit-Frage, die mit 'Wo liegt' beginnt, bleibt eine Unit-Frage."""
     assert answer_type("Wo liegt die systemd-Unit fuer Ollama?") == "unit"
