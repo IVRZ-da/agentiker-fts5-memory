@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.24] — 2026-12-01
+
+**Selbstheilung bei `disk I/O error`: der Store verwirft die Verbindung und versucht es genau einmal neu.**
+
+### Anlass
+
+Beim Restore am 30.11. wurde `memory.db-shm` gelöscht, während Prozesse sie offen hatten.
+Danach lieferte **jeder** Zugriff dieses Prozesses `disk I/O error` — auch reine SELECTs
+(`stats`), nicht nur MATCH-Queries. Die Datei selbst war vollständig gesund: ein frischer
+Prozess las und schrieb normal, `integrity_check` war `ok`. Nachgewiesen über
+`/proc/<pid>/fd` → `memory.db-shm (deleted)`: die Verbindung zeigte auf einen toten Inode
+und blieb es, bis zum Prozess-Neustart.
+
+### Behoben
+
+- `_heilt_io_fehler`-Dekorator auf `add`, `search`, `list_recent`, `stats`: bei
+  `OperationalError` mit `disk I/O` wird die thread-lokale Verbindung geschlossen
+  (`_verbindung_verwerfen`) und der Aufruf **einmal** wiederholt.
+- **Kein Loop:** wirft der zweite Versuch erneut, propagiert der Fehler.
+- **Keine Verschleierung:** `database disk image is malformed`, `no such table` und alles
+  andere werden NICHT wiederholt — echte Korruption bleibt ein Alarm, nur ein
+  Verbindungsproblem wird geheilt. `_ist_io_fehler()` prüft Typ und Text.
+
+### Was das gekostet hat
+
+Der Zustand war selbstheilbar, wir haben es nur nicht versucht: ein Reconnect hätte den
+Ausfall sofort beendet. Stattdessen blieb der Store bis zum Neustart blind — bei einem
+Agenten, dessen Gedächtnis davon abhängt, ist das der teuerste denkbare Zustand.
+
+### Tests
+
+`tests/test_io_retry.py` (6 Fälle): IO erkannt / Korruption nicht, Heilung beim zweiten
+Versuch mit genau einem verworfenen Handle, kein Loop beim zweiten IO-Fehler, `malformed`
+propagiert ohne Retry, echter Fall mit gelöschter `-shm` (Suche und `stats` liefern wieder),
+Schreibpfad `add()` heilt ebenfalls.
+
 ## [0.1.23] — 2026-12-01
 
 **V10: Der Prefetch-Block wird 24 % kleiner — bei identischem Recall. Demand-Gating wurde gemessen und verworfen.**

@@ -126,6 +126,15 @@ scores do **not** separate questions from noise (AUC 0.652 — long cron preambl
 0 of 45 top hits duplicate the always-on block. See `ANALYSE-2026-11-30.md`, section 11, and
 `tools/gate_messung.py`.
 
+## Resilience
+
+A `disk I/O error` from SQLite is retried **once** with a fresh connection
+(`_heilt_io_fehler` on `add`, `search`, `list_recent`, `stats`). This covers the case where
+the WAL side files are replaced or deleted under a running process: the connection points at
+a dead inode and every query fails, although the database is healthy. A second failure
+propagates — and `malformed` or `no such table` are never retried, so real corruption stays
+visible instead of being papered over.
+
 ## Tools
 
 | Tool | Purpose |

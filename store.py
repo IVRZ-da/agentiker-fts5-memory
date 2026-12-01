@@ -5,6 +5,7 @@ Alle Operationen sind deterministisch; BM25 liefert die Rangfolge.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import os
@@ -352,6 +353,42 @@ def build_and_query(query: str) -> str:
     return " AND ".join(f'"{t}"*' for t in terms)
 
 
+def _ist_io_fehler(exc: BaseException) -> bool:
+    """Nur Fehler, die eine kaputte VERBINDUNG anzeigen — nicht kaputte Daten.
+
+    ``disk I/O error`` (SQLITE_IOERR) entsteht zum Beispiel, wenn die WAL-Datei
+    (``-shm``/``-wal``) unter einem laufenden Prozess geloescht oder ersetzt wird: die
+    offene Verbindung zeigt dann auf einen toten Inode. Neu oeffnen heilt das.
+    ``malformed`` oder ``no such table`` heilen NICHT — die bleiben Alarm, sonst
+    verschleiert ein Retry eine echte Korruption.
+    """
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    return "disk i/o" in str(exc).lower()
+
+
+def _heilt_io_fehler(methode):
+    """Einmaliger Reconnect bei SQLITE_IOERR; der zweite Fehler propagiert.
+
+    Ohne diesen Zweig blieb ein Store nach einem einzigen IO-Fehler dauerhaft kaputt,
+    obwohl die Datei in Ordnung war (01.12.2026: geloeschte ``-shm`` unter laufendem
+    Prozess -> jeder Zugriff ``disk I/O error``, auch reine SELECTs auf ``stats``).
+    """
+    @functools.wraps(methode)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return methode(self, *args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if not _ist_io_fehler(exc):
+                raise
+            logger.warning("fts5_memory: %s — Verbindung verworfen, neuer Versuch (%s)",
+                           exc, methode.__name__)
+            self._verbindung_verwerfen()
+            return methode(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Store:
     """FTS5-Store mit thread-lokalen Verbindungen.
 
@@ -411,6 +448,20 @@ class Store:
             raise
 
     # ---------------------------------------------------------------- intern
+    def _verbindung_verwerfen(self) -> None:
+        """Die thread-lokale Verbindung schliessen, damit ``_connect()`` sie neu aufbaut.
+
+        Wird nur vom IO-Retry benutzt. Andere Threads behalten ihre Verbindung — sie
+        haben ihren eigenen Datei-Handle und damit ihr eigenes Schicksal.
+        """
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def _connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is not None and not self._conn_usable(conn):
@@ -912,6 +963,7 @@ class Store:
                 "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
                 "position, content, hash) VALUES(?,?,?,?,?,?,?,?)", rows)
 
+    @_heilt_io_fehler
     def add(self, content: str, source: str = "manual", origin: str = "",
             scope: str = "", skill: str = "") -> Optional[int]:
         """Fuegt einen Eintrag hinzu. Idempotent ueber sha1(content).
@@ -1468,6 +1520,7 @@ class Store:
         return cur.rowcount
 
     # ------------------------------------------------------------------ reads
+    @_heilt_io_fehler
     def search(self, query: str, limit: int = 6, scope: str = "",
                skill: str = "", include_superseded: bool = False) -> list[dict[str, Any]]:
         """Zweistufige BM25-Suche: AND-Treffer zuerst, dann OR-Treffer als Auffuellung.
@@ -1561,6 +1614,7 @@ class Store:
             self._init_alarm = False
         return rows
 
+    @_heilt_io_fehler
     def list_recent(self, limit: int = 20, scope: str = "", skill: str = "") -> list[dict[str, Any]]:
         sql = ("SELECT id, content, source, origin, scope, skill, created_at, valid_until "
                "FROM entries")
@@ -1602,6 +1656,7 @@ class Store:
         self._stats_cache = None
         return cur.rowcount or 0
 
+    @_heilt_io_fehler
     def stats(self) -> dict[str, Any]:
         """Bestand, Quellen, Scopes, Skills, Frische.
 

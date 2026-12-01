@@ -1,0 +1,101 @@
+"""Selbstheilung bei SQLITE_IOERR (0.1.24).
+
+Anlass: Am 01.12.2026 wurde die WAL-Shared-Memory-Datei unter einem laufenden Prozess
+geloescht (Restore). Die offene Verbindung zeigte auf einen toten Inode und lieferte
+danach fuer JEDEN Zugriff ``disk I/O error`` — auch fuer reine SELECTs. Die Datei selbst
+war gesund. Ein Reconnect haette das sofort behoben.
+"""
+import os
+import sqlite3
+
+import pytest
+
+from store import Store, _heilt_io_fehler, _ist_io_fehler
+
+
+class Dummy:
+    def __init__(self):
+        self.verworfen = 0
+
+    def _verbindung_verwerfen(self):
+        self.verworfen += 1
+
+
+def test_ist_io_fehler_erkennt_nur_io():
+    assert _ist_io_fehler(sqlite3.OperationalError("disk I/O error"))
+    assert _ist_io_fehler(sqlite3.OperationalError("DISK I/O ERROR (522)"))
+    assert not _ist_io_fehler(sqlite3.OperationalError("no such table: entries"))
+    assert not _ist_io_fehler(sqlite3.DatabaseError("database disk image is malformed"))
+    assert not _ist_io_fehler(ValueError("disk I/O error"))   # falscher Typ
+
+
+def test_retry_heilt_beim_zweiten_versuch():
+    stand = {"aufrufe": 0}
+
+    class Ziel(Dummy):
+        @_heilt_io_fehler
+        def lies(self):
+            stand["aufrufe"] += 1
+            if stand["aufrufe"] == 1:
+                raise sqlite3.OperationalError("disk I/O error")
+            return "inhalt"
+
+    z = Ziel()
+    assert z.lies() == "inhalt"
+    assert z.verworfen == 1, "genau eine Verbindung verworfen"
+    assert stand["aufrufe"] == 2
+
+
+def test_retry_wiederholt_nur_einmal():
+    """Kein Loop: der zweite IO-Fehler propagiert."""
+    class Ziel(Dummy):
+        @_heilt_io_fehler
+        def lies(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    z = Ziel()
+    with pytest.raises(sqlite3.OperationalError):
+        z.lies()
+    assert z.verworfen == 1
+
+
+def test_korruption_wird_nicht_geheilt():
+    """malformed ist kein Verbindungsproblem — ein Retry wuerde es verschleiern."""
+    class Ziel(Dummy):
+        @_heilt_io_fehler
+        def lies(self):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+    z = Ziel()
+    with pytest.raises(sqlite3.DatabaseError):
+        z.lies()
+    assert z.verworfen == 0
+
+
+def test_heilung_nach_geloeschter_shm(tmp_path):
+    """Der echte Fall: -shm unter laufendem Store entfernen, dann weiterarbeiten."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("Firecrawl laeuft auf Port 3002")
+    assert st.search("Firecrawl")
+
+    shm = db + "-shm"
+    if os.path.exists(shm):
+        os.remove(shm)
+    # Ohne den Retry wuerde hier (je nach Plattform) ein OperationalError fliegen.
+    treffer = st.search("Firecrawl")
+    assert treffer, "Suche muss nach dem Reconnect wieder liefern"
+    assert st.stats()["valid"] >= 1
+    st.close()
+
+
+def test_schreibpfad_heilt_ebenfalls(tmp_path):
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("erster Eintrag")
+    if os.path.exists(db + "-shm"):
+        os.remove(db + "-shm")
+    neue_id = st.add("zweiter Eintrag mit Port 8081")
+    assert neue_id is not None
+    assert st.search("8081")
+    st.close()
