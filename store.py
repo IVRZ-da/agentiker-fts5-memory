@@ -1139,18 +1139,36 @@ class Store:
         conn = self._connect()
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
         added = removed = superseded = reactivated = 0
-        with conn:
+        # BEGIN IMMEDIATE statt der impliziten DEFERRED-Transaktion von `with conn:`.
+        # DEFERRED nimmt beim Lesen nur eine SHARED-Sperre; zwei Prozesse (Importer und
+        # Cron, oder zwei direkte Aufrufe am flock vorbei) koennen beide den Bestand
+        # lesen und danach schreiben — Ergebnis sind ZWEI gueltige Fassungen derselben
+        # Datei (gemessen 01.12.2026: search('FASSUNG B') lieferte 2 Treffer).
+        # IMMEDIATE holt die Schreibsperre sofort; der zweite Laeufer wartet (timeout=10).
+        if conn.in_transaction:
+            conn.commit()          # offene Vorarbeit dieses Threads zuerst sichern
+        conn.execute("BEGIN IMMEDIATE")
+        try:
             for origin, items in mapping.items():
                 if not origin or origin in self.PROTECTED_ORIGINS:
                     continue
                 rows = self._rows_for(
                     [{**item, "origin": item.get("origin") or origin} for item in items], now)
+                # Quellen aus dem, was dieser Lauf schreibt — nicht aus einer festen
+                # Liste. `_rows_for` setzt ohne Angabe source="manual"; die feste Liste
+                # ('memory','user','skill','reference') sah solche Zeilen nie, also
+                # schloss der Lauf seinen EIGENEN Bestand nicht und legte bei jedem
+                # Aufruf eine zweite gueltige Fassung an (gemessen 01.12.2026: zwei
+                # gueltige Zeilen fuer denselben origin, selbst bei sequenziellen Laeufen).
+                quellen = sorted({row[1] for row in rows}) or [
+                    "memory", "user", "skill", "reference"]
+                platzhalter = ",".join("?" * len(quellen))
                 bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "",
                                    row[3] or "")
                            for row in conn.execute(
                                "SELECT hash, position, scope, valid_until FROM entries "
-                               "WHERE origin=? AND source IN "
-                               "('memory','user','skill','reference')", (origin,))}
+                               "WHERE origin=? AND source IN (" + platzhalter + ")",
+                               (origin, *quellen))}
                 have = set(bestand)
                 # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
                 # _rows_for(); eine zusaetzliche Spalte (position) hat den festen Index
@@ -1225,6 +1243,10 @@ class Store:
                         "WHERE origin=? AND source IN ('memory','user','skill','reference') "
                         "AND valid_until=''", (now, origin))
                     superseded += cur.rowcount or 0
+        except BaseException:
+            conn.rollback()
+            raise
+        conn.commit()
         return {"added": added, "removed": removed,
                 "superseded": superseded, "reactivated": reactivated}
 
@@ -1439,7 +1461,11 @@ class Store:
                     ziel = os.readlink(f"/proc/self/fd/{eintrag}")
                 except OSError:
                     continue
-                if os.path.basename(self.db_path) in os.path.basename(ziel):
+                # Exakter Vergleich statt Teilstring: `in` matchte auch
+                # "memory.db.bak-migr-..." und meldete 6 FDs, wo 3 real sind (gemessen
+                # 01.12.2026). -wal und -shm gehoeren dazu, alles andere nicht.
+                eigen = os.path.basename(self.db_path)
+                if os.path.basename(ziel) in (eigen, eigen + "-wal", eigen + "-shm"):
                     eigene[eintrag] = ziel
         except OSError:
             pass
@@ -1673,8 +1699,30 @@ class Store:
             cur = conn.execute("DELETE FROM entries WHERE hash=?", (h,))
         else:
             cur = conn.execute("DELETE FROM entries WHERE hash=? AND origin=?", (h, origin))
+        geloescht = cur.rowcount
+        if not geloescht:
+            # Hash-genau hat nicht gepasst (Whitespace, Zeilenumbrueche, Formatierung).
+            # Dann bleibt der alte Eintrag stehen und on_memory_write spiegelt die neue
+            # Fassung daneben — das Gedaechtnis liefert zwei widersprechende Fakten
+            # (gemessen 01.12.2026: 2 gueltige Zeilen nach einem replace, nur debug-Log).
+            # Geloescht wird nur, wenn GENAU EIN Kandidat normalisiert gleich ist; bei
+            # mehreren waere die Wahl geraten, bei keinem gibt es nichts zu loeschen.
+            zusammen = " ".join(text.split())
+            sql = ("SELECT id, content FROM entries "
+                   "WHERE length(content) BETWEEN ? AND ?")
+            params: list[Any] = [max(0, len(text) - 24), len(text) + 24]
+            if origin is not None:
+                sql += " AND origin=?"
+                params.append(origin)
+            treffer = [r[0] for r in conn.execute(sql, params)
+                       if " ".join((r[1] or "").split()) == zusammen]
+            if len(treffer) == 1:
+                conn.execute("DELETE FROM entries WHERE id=?", (treffer[0],))
+                geloescht = 1
+                logger.debug("fts5_memory: forget_content unscharf getroffen (id=%s)",
+                             treffer[0])
         conn.commit()
-        return cur.rowcount
+        return geloescht
 
     # ------------------------------------------------------------------ reads
     @_heilt_io_fehler
@@ -1848,8 +1896,10 @@ class Store:
             "SELECT scope, COUNT(*) FROM entries WHERE scope<>'' GROUP BY scope "
             "ORDER BY 2 DESC LIMIT 15")}
         by_skill = {r[0]: r[1] for r in conn.execute(
-            "SELECT skill, COUNT(*) FROM entries WHERE skill<>'' GROUP BY skill "
-            "ORDER BY 2 DESC LIMIT 15")}
+            # valid_until='' wie bei by_source: geschlossene Fassungen sind Historie,
+            # keine gueltigen Eintraege (vorher 24.401 statt 24.241 gezaehlt).
+            "SELECT skill, COUNT(*) FROM entries WHERE skill<>'' AND valid_until='' "
+            "GROUP BY skill ORDER BY 2 DESC LIMIT 15")}
         newest = conn.execute("SELECT MAX(created_at) FROM entries").fetchone()[0] or ""
         # db_bytes = Hauptdatei + WAL. Im WAL-Modus liegt der aktuelle Bestand dort:
         # die Hauptdatei kann 4 KB zeigen, waehrend 1 MB im -wal steht (gemessen).

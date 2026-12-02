@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.1.31] — 2026-12-02
+
+**Bug-Hunt Runde 12: Integrität, Diagnose, Gedächtnis-Konsistenz.**
+
+### 🔴 P1 — `replace_origins` schloss seinen eigenen Bestand nicht
+
+`_rows_for` schreibt ohne Angabe `source="manual"`. Der Bestands-SELECT kannte aber nur
+`source IN ('memory','user','skill','reference')` — er sah solche Zeilen **nie** und legte
+bei jedem Aufruf eine zweite gültige Fassung an. Das war **kein** Race, sondern Logik:
+es passierte auch bei streng sequenziellen Läufen.
+
+**Fix:** Die Quellen kommen jetzt aus den Zeilen, die dieser Lauf schreibt
+(`{row[1] for row in rows}`), mit der alten Liste als Rückfall für leere Fassungen.
+Zusätzlich `BEGIN IMMEDIATE` statt der impliziten DEFERRED-Transaktion, damit zwei
+Prozesse sich serialisieren (`conn.in_transaction` wird vorher committet).
+
+Gemessen vorher/nachher, zwei Prozesse gleichzeitig auf demselben Origin:
+
+    vorher:  3/3 Läufe → 2 gültige Fassungen (FASSUNG-B + FASSUNG-C)
+    nachher: 3/3 Läufe → genau 1 gültige Fassung
+
+### 🟠 P2 — `stats.by_skill` zählte geschlossene Fassungen mit
+
+24.401 statt 24.241 gültige Einträge. `by_source` filterte längst `valid_until=''`,
+`by_skill` nicht. Jetzt konsistent.
+
+### 🟠 P2 — `doctor()` meldete zu viele FDs
+
+Der Filter verglich Basenames per Teilstring: `"memory.db" in "memory.db.bak-migr-…"`
+ist wahr, also zählten offene Backup-Handles als DB-Verbindungen (gemessen: 6 gemeldet,
+3 real). Jetzt exakter Vergleich auf `db`, `db-wal`, `db-shm` — nicht mehr, nicht weniger.
+
+### 🟠 P2 — `replace` mit abweichender Formatierung ließ beide Fassungen stehen
+
+`forget_content` verglich nur den Hash. Passte `previous_content` nicht byte-genau
+(Whitespace, Zeilenumbruch), blieb der alte Eintrag stehen und die neue Fassung kam daneben
+— das Gedächtnis lieferte zwei widersprechende „exakte Fakten", sichtbar nur im Debug-Log.
+
+**Fix:** Fallback über den whitespace-normalisierten Inhalt, begrenzt über die Länge
+(±24 Zeichen) und den Origin. Gelöscht wird nur bei **genau einem** Kandidaten; bei
+mehreren wäre die Wahl geraten, dann bleibt alles stehen.
+
+### Messung
+
+Suite grün, ruff clean. Race-Nachweis: 3/3 genau eine gültige Fassung.
+
+
 ## [0.1.30] — 2026-12-02
 
 **Bug-Hunt Runde 11: die drei offenen P1 aus Runde 10 behoben.**

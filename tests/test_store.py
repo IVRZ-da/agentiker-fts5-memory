@@ -1077,3 +1077,79 @@ class TestStatsDbBytes:
             store.add(f"Fakt {i} " + "y" * 400, source="manual", origin=f"stats2-{i}")
 
         assert store.stats()["db_bytes"] > vorher
+
+
+def test_replace_origins_schliesst_auch_default_quelle(tmp_path):
+    """Ein zweiter Lauf mit Default-source darf keine zweite gueltige Fassung anlegen.
+
+    `_rows_for` schreibt ohne Angabe source="manual"; der Bestands-SELECT kannte nur
+    ('memory','user','skill','reference') und sah die eigenen Zeilen deshalb nie
+    (gemessen 01.12.2026: zwei gueltige Zeilen fuer denselben origin, auch sequenziell).
+    """
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.replace_origins({"skills/x.md": [{"content": "FASSUNG A mit Inhalt", "position": 0}]})
+    st.replace_origins({"skills/x.md": [{"content": "FASSUNG B mit Inhalt", "position": 0}]})
+
+    conn = st._connect()
+    gueltig = conn.execute(
+        "SELECT COUNT(*), GROUP_CONCAT(substr(content,1,9)) FROM entries "
+        "WHERE origin='skills/x.md' AND valid_until=''").fetchone()
+    gesamt = conn.execute(
+        "SELECT COUNT(*) FROM entries WHERE origin='skills/x.md'").fetchone()[0]
+    st.close()
+
+    assert gueltig[0] == 1, f"genau eine gueltige Fassung, war: {gueltig}"
+    assert "FASSUNG B" in (gueltig[1] or ""), "die neue Fassung ist die gueltige"
+    assert gesamt == 2, "die alte Fassung bleibt als Historie erhalten"
+
+
+def test_replace_origins_ist_idempotent(tmp_path):
+    """Derselbe Inhalt zweimal: keine neue Zeile, keine Schliessung."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    items = {"skills/y.md": [{"content": "unveraenderter Inhalt", "position": 0}]}
+    st.replace_origins(items)
+    st.replace_origins(items)
+    conn = st._connect()
+    n = conn.execute("SELECT COUNT(*) FROM entries WHERE origin='skills/y.md'").fetchone()[0]
+    offen = conn.execute("SELECT COUNT(*) FROM entries WHERE origin='skills/y.md' "
+                         "AND valid_until=''").fetchone()[0]
+    st.close()
+    assert (n, offen) == (1, 1)
+
+
+def test_stats_by_skill_zaehlt_nur_gueltige(tmp_path):
+    """Geschlossene Fassungen sind Historie, nicht Bestand (24.401 vs 24.241 gemessen)."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.replace_origins({"skills/a.md": [{"content": "alte Fassung", "position": 0,
+                                         "skill": "a-skill"}]})
+    st.replace_origins({"skills/a.md": [{"content": "neue Fassung", "position": 0,
+                                         "skill": "a-skill"}]})
+    s = st.stats()
+    st.close()
+    assert s["by_skill"]["a-skill"] == 1, s["by_skill"]
+    assert s["superseded"] == 1
+
+
+def test_forget_content_findet_whitespace_variante(tmp_path):
+    """Ein replace mit abweichender Formatierung darf keine zweite Fassung stehen lassen."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("Firecrawl laeuft auf Port 3002", source="memory", origin="memory-tool")
+    # Dieselbe Aussage, andere Formatierung: Hash passt nicht, Inhalt schon.
+    n = st.forget_content("Firecrawl laeuft\nauf  Port 3002", origin="memory-tool")
+    st.close()
+    assert n == 1, "die alte Fassung muss verschwinden"
+
+
+def test_forget_content_loescht_bei_mehrdeutigkeit_nicht(tmp_path):
+    """Zwei normalisiert gleiche Kandidaten: keine Wahl raten."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("Fakt mit   zwei Leerzeichen", source="memory", origin="memory-tool")
+    st.add("Fakt mit zwei  Leerzeichen", source="memory", origin="memory-tool")
+    n = st.forget_content("Fakt mit zwei Leerzeichen", origin="memory-tool")
+    st.close()
+    assert n == 0, "bei zwei Kandidaten wird nicht geloescht"

@@ -61,3 +61,25 @@ def test_doctor_erkennt_toten_handle(tmp_path):
     assert d["wal_inode"] is None
     assert isinstance(d["fds_tot"], int)
     st.close()
+
+
+def test_doctor_zaehlt_keine_backup_fds(tmp_path):
+    """Eine offene .bak-migr-Datei ist kein Handle auf die DB.
+
+    Der Filter verglich Basenames per Teilstring; "memory.db.bak-migr-..." enthaelt
+    "memory.db" und wurde mitgezaehlt (gemessen 01.12.2026: 6 gemeldet, 3 real).
+    """
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("Fakt fuer den FD-Test")
+    vorher = st.doctor()["fds_auf_db"]
+
+    bak = db + ".bak-migr-20260101-000000"
+    with open(bak, "wb") as fh:
+        fh.write(b"x")
+    offen = open(bak, "rb")          # Handle bewusst halten
+    try:
+        assert st.doctor()["fds_auf_db"] == vorher
+    finally:
+        offen.close()
+        st.close()
