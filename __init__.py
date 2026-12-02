@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.32"
+PLUGIN_VERSION = "0.1.33"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -1128,12 +1128,20 @@ class Fts5MemoryProvider:
             schema("fts5_memory_add",
                    "Speichert einen Fakt idempotent im FTS5-Memory (Dedupe ueber Inhalts-Hash).",
                    {"content": {"type": "string", "description": "Der Fakt, ein bis drei Saetze"},
-                    "scope": {"type": "string", "description": "optional: Thema/Skill"},
+                    "scope": {"type": "string", "description": "optional: Thema/Skill (exakter Filter)"},
+                    "skill": {"type": "string",
+                              "description": "optional: Skill-Name; skill=... findet den Fakt "
+                                             "auch aus references (scope filtert exakt)"},
                     "source": {"type": "string", "description": "manual|skill|reference|memory"}},
                    ["content"]),
             schema("fts5_memory_list",
                    "Listet die zuletzt gespeicherten Eintraege (chronologisch).",
-                   {"limit": {"type": "integer"}, "scope": {"type": "string"}}),
+                   {"limit": {"type": "integer",
+                              "description": f"Anzahl (default 20, max {TOOL_LIMIT_MAX}; "
+                                             f"0 = default)"},
+                    "scope": {"type": "string", "description": "optional: nur ein Scope"},
+                    "skill": {"type": "string",
+                              "description": "optional: nur ein Skill (auch dessen references)"}}),
             schema("fts5_memory_forget",
                    "Loescht einen Eintrag per ID (siehe fts5_memory_search/list).",
                    {"id": {"type": "integer"}}, ["id"]),
@@ -1151,15 +1159,25 @@ class Fts5MemoryProvider:
         wert = args.get(key)
         if wert is None:
             return default
-        # Absichtlich ohne try: ein kaputter Typ ("keine-zahl") ist ein Fehler und
-        # soll als solcher beim Aufrufer ankommen, kein stiller Default werden.
-        return int(wert)
+        # Ein kaputter Typ ("keine-zahl") ist ein Fehler und soll als solcher ankommen,
+        # kein stiller Default werden. Aber mit Parameter-Namen: vorher las der Aufrufer
+        # "invalid literal for int() with base 10: 'abc'" (R13-05).
+        try:
+            return int(wert)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from None
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
-                query = str(args.get("query", ""))
+                roh = args.get("query")
+                # R13-03: str(None) == "None" suchte nach dem Wort "None" und lieferte
+                # plausible falsche Treffer. Bei content wird derselbe Fall abgefangen.
+                if not isinstance(roh, str):
+                    return json.dumps({"results": [], "error": "query muss ein String sein"},
+                                      ensure_ascii=False)
+                query = roh
                 # Dieselbe Bereinigung wie im prefetch-Pfad: ein Agent, der einen
                 # System-Block zitiert, sucht sonst mit 30 statt 3 Termen.
                 normalisiert = False
@@ -1167,14 +1185,18 @@ class Fts5MemoryProvider:
                     sauber = normalize_query(query)
                     normalisiert = bool(sauber) and sauber != query.strip()
                     if not sauber:
-                        return json.dumps({"results": [], "hint":
-                                           "Anfrage bestand nur aus einem System-Block"},
+                        # Leere Anfrage und System-Block sind zwei verschiedene Ursachen.
+                        hinweis = ("query ist leer" if not query.strip()
+                                   else "Anfrage bestand nur aus einem System-Block")
+                        return json.dumps({"results": [], "hint": hinweis},
                                           ensure_ascii=False)
                     query = sauber
                 # Obergrenze: ohne sie zieht limit=100000 den ganzen Index in den Kontext
                 # (gemessen: 300 Eintraege -> 41.715 Zeichen, Default-Budget ist 6000).
-                limit = max(1, min(self._int_arg(
-                    args, "limit", int(self._settings.get("maxHits", 4) or 4)), TOOL_LIMIT_MAX))
+                standard_limit = int(self._settings.get("maxHits", 4) or 4)
+                limit = self._int_arg(args, "limit", standard_limit)
+                # R13-07: limit=0 meint "Default", nicht "genau ein Treffer".
+                limit = standard_limit if limit <= 0 else min(limit, TOOL_LIMIT_MAX)
                 hits = store.search(query,
                                     limit=limit,
                                     scope=str(args.get("scope", "") or ""),
@@ -1201,8 +1223,9 @@ class Fts5MemoryProvider:
                 # zehn Treffer waeren ~2.400 Tokens. Default: 400 Zeichen pro Treffer (Fenster
                 # an der term-dichtesten Stelle) und 6.000 Zeichen fuer die ganze Antwort.
                 terms = query_terms(query)
-                snippet_chars = self._int_arg(
-                    args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
+                # R13-07: negativ ist kein eigener Modus — dokumentiert ist "0 = voller Chunk".
+                snippet_chars = max(0, self._int_arg(
+                    args, "snippet", int(self._settings.get("snippetChars", 400) or 400)))
                 budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
                 # max_chars ist eine Obergrenze, keine Freikarte: gemessen lieferte
                 # max_chars=1e9 den kompletten Index in einem Ergebnis.
@@ -1295,7 +1318,12 @@ class Fts5MemoryProvider:
                     return json.dumps({"added": False,
                                        "error": "content muss ein String sein"},
                                       ensure_ascii=False)
-                new_id = store.add(inhalt or "",
+                if not inhalt.strip():
+                    # R13-08: vorher identisch zu "schon vorhanden" ({"added": false,
+                    # "id": null}) — "verworfen" und "war schon da" waren nicht trennbar.
+                    return json.dumps({"added": False, "id": None, "reason": "empty"},
+                                      ensure_ascii=False)
+                new_id = store.add(inhalt,
                                    source=str(args.get("source") or "manual"),
                                    scope=str(args.get("scope") or ""), origin="tool",
                                    skill=str(args.get("skill") or ""))
@@ -1305,7 +1333,9 @@ class Fts5MemoryProvider:
                 # Kein Cap war hier der Fehler: limit=100000 lieferte 33.595 Zeichen in
                 # einem Ergebnis, waehrend search() gedeckelt war (R6-9).
                 budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
-                limit = max(1, min(self._int_arg(args, "limit", 20), TOOL_LIMIT_MAX))
+                limit = self._int_arg(args, "limit", 20)
+                # R13-07: 0 heisst Default, nicht "genau ein Eintrag".
+                limit = 20 if limit <= 0 else min(limit, TOOL_LIMIT_MAX)
                 rows = store.list_recent(limit=limit,
                                          scope=str(args.get("scope", "") or ""),
                                          skill=str(args.get("skill", "") or ""))

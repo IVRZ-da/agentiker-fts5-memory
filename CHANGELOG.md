@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.1.33] — 2026-12-02
+
+**Bug-Hunt Runde 13: alle acht Befunde behoben.**
+
+### 🔴 P1 — Acht Schreibpfade prüften den WAL-Besitz nicht
+
+Der Eintrag zu 0.1.28 versprach `_wal_besitz_pruefen()` „vor jedem Schreibvorgang". Im Code
+stand genau **ein** Aufruf: in `add()`. Verschwand die `-wal` unter dem Prozess (Restore,
+fremder Checkpoint), schrieben die übrigen Pfade in den gelöschten Inode — das Commit
+gelang. `forget_content` (DELETE auf `entries`, FTS-Trigger) meldete dabei Erfolg und
+hinterließ eine DB, in der jede **neue** Verbindung `disk I/O error` bekam (gemessen 2/2,
+`tests/test_runde13.py`). Cron-Importer, `verify.sh` und `hermes doctor` wären blind gewesen.
+
+**Fix:** Die Prüfung sitzt jetzt in `_connect()`, also vor jedem Zugriff, und merkt sich
+nach dem Aufbau den Inode der eigenen WAL. Alle Schreibpfade erben sie damit — ein neuer
+Pfad kann sie nicht mehr vergessen.
+
+### 🟠 P2 — `add` und `list` lasen `skill`, das Schema kannte es nicht
+
+Ein Fakt ließ sich per Tool keinem Skill zuordnen. `scope` ist kein Ersatz: der
+`skill`-Filter der Suche schließt `references` ein, `scope` filtert exakt. `skill` steht
+jetzt in beiden Schemas; der Handler-Code dafür war bereits vorhanden.
+
+### 🟠 P2 — `search` mit `query: null` suchte nach dem Wort „None"
+
+`str(None)` lieferte zwei echte Treffer. Die Typprüfung, die bei `content` längst existiert,
+fehlte hier. Eine leere Anfrage meldet jetzt „query ist leer" statt „System-Block".
+
+### 🟡 P3 — vier weitere
+
+- `stats.by_scope` zählt keine geschlossenen Fassungen mehr (live: `references` 17.444
+  statt 17.367; `by_source`/`by_skill` filterten längst).
+- Fehlertexte nennen den Parameter (`limit muss eine ganze Zahl sein`) statt Python-Interna
+  (`invalid literal for int() with base 10`).
+- `replace_origins`: `seen`-Zweig und leeres Mapping supersedieren jetzt auch
+  `source='manual'`-Zeilen. Vorher blieben sie gültig und lieferten Fakten einer
+  geschrumpften Datei weiter — dieselbe Klasse wie der 0.1.31-P1, zwei Pfade weiter.
+- `limit=0` heißt Default (nicht 1), `snippet<0` wirkt wie `0` (voller Chunk),
+  `add` mit leerem Content meldet `reason: "empty"` statt eines falschen „Duplikat".
+
+### Messung
+
+`tests/test_runde13.py` (23 Tests): alle acht Schreibpfade nach WAL-Verlust mit
+Fremdzugriff auf die Datei, Schema-Deklaration und `skill`-Filter, `query`-Typen,
+Grenzargumente, `by_scope`, `seen` und leeres Mapping. Suite und Ruff grün,
+Coverage-Gate ≥ 90 %.
+
+
 ## [0.1.32] — 2026-12-02
 
 **Die drei verbliebenen P3 aus Runde 12.**

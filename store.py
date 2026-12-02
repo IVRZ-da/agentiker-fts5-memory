@@ -535,6 +535,15 @@ class Store:
             logger.debug("fts5_memory: geschlossene Verbindung ersetzt (Thread-Wiederverwendung)")
             conn = None
             self._local.conn = None
+        if conn is not None:
+            # Besitz an der WAL verloren? Die Datei kann unter dem laufenden Prozess
+            # verschwinden (Restore, fremder Checkpoint, journal_mode-Wechsel). Ohne
+            # diese Pruefung schreiben alle Pfade in den geloeschten Inode: das Commit
+            # gelingt, eine NEUE Verbindung bekommt danach "disk I/O error"
+            # (R13-01, gemessen 2/2). Zentral hier statt je Pfad: von neun Schreibpfaden
+            # rief bisher nur add() die Pruefung, der CHANGELOG versprach sie fuer alle.
+            self._wal_besitz_pruefen()
+            conn = getattr(self._local, "conn", None)
         if conn is None:
             # check_same_thread=False, damit close() beim Shutdown auch die Verbindungen
             # der anderen Threads einsammeln kann. Benutzt wird jede Connection weiterhin
@@ -566,6 +575,9 @@ class Store:
                 logger.info("fts5 trace: connect thread=%s total=%d wal_inode=%s",
                             threading.current_thread().name, len(self._all_conns),
                             _wal_inode(self.db_path))
+            # Der Inode, den DIESE Verbindung kennt. Der naechste _connect() vergleicht
+            # ihn; nur so faellt ein Besitzverlust auf, bevor geschrieben wird (R13-01).
+            self._wal_inode_erwartet = _wal_inode(self.db_path)
         return conn
 
     def _reap_dead_threads(self) -> None:
@@ -1160,8 +1172,11 @@ class Store:
                 # schloss der Lauf seinen EIGENEN Bestand nicht und legte bei jedem
                 # Aufruf eine zweite gueltige Fassung an (gemessen 01.12.2026: zwei
                 # gueltige Zeilen fuer denselben origin, selbst bei sequenziellen Laeufen).
-                quellen = sorted({row[1] for row in rows}) or [
-                    "memory", "user", "skill", "reference"]
+                # R13-06: der Rueckfall muss dieselben Quellen kennen wie der Bestand.
+                # Ohne "manual" fand ein Lauf mit leerer Chunk-Liste seinen eigenen
+                # Bestand nicht (Quelle von _rows_for) und schloss gar nichts.
+                quellen = sorted({row[1] for row in rows}) or sorted(
+                    self.IMPORT_SOURCES | {"manual"})
                 platzhalter = ",".join("?" * len(quellen))
                 bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "",
                                    row[3] or "")
@@ -1238,10 +1253,14 @@ class Store:
                     # Auch hier schliessen statt loeschen (0.1.21): die Datei ist
                     # verschwunden, ihre Chunks gelten nicht mehr, bleiben aber als
                     # Historie. prune_superseded() bzw. purge raeumen endgueltig auf.
+                    # R13-06: OHNE Quellenfilter. Der Origin ist eine Datei; liefert sie
+                    # keine Chunks mehr, ist JEDE ihrer Zeilen veraltet — auch eine mit
+                    # source='manual'. Die feste Liste hier liess genau solche Zeilen
+                    # gueltig und lieferte Fakten einer geschrumpften Datei weiter
+                    # (dieselbe Klasse wie der 0.1.31-P1, zwei Pfade weiter).
                     cur = conn.execute(
                         "UPDATE entries SET valid_until=? "
-                        "WHERE origin=? AND source IN ('memory','user','skill','reference') "
-                        "AND valid_until=''", (now, origin))
+                        "WHERE origin=? AND valid_until=''", (now, origin))
                     superseded += cur.rowcount or 0
         except BaseException:
             conn.rollback()
@@ -1922,8 +1941,10 @@ class Store:
             "SELECT source, COUNT(*) FROM entries WHERE valid_until='' "
             "GROUP BY source ORDER BY 2 DESC")}
         by_scope = {r[0]: r[1] for r in conn.execute(
-            "SELECT scope, COUNT(*) FROM entries WHERE scope<>'' GROUP BY scope "
-            "ORDER BY 2 DESC LIMIT 15")}
+            # valid_until='' wie bei by_source/by_skill: geschlossene Fassungen sind
+            # Historie, keine gueltigen Eintraege (R13-04: references 17444 statt 17367).
+            "SELECT scope, COUNT(*) FROM entries WHERE scope<>'' AND valid_until='' "
+            "GROUP BY scope ORDER BY 2 DESC LIMIT 15")}
         by_skill = {r[0]: r[1] for r in conn.execute(
             # valid_until='' wie bei by_source: geschlossene Fassungen sind Historie,
             # keine gueltigen Eintraege (vorher 24.401 statt 24.241 gezaehlt).
