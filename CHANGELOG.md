@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.1.34] — 2026-12-02
+
+**R13-09 (P1, live aufgetreten): ein zweiter Store auf der Live-DB macht den laufenden
+Gateway blind.**
+
+Beim Abschluss von 0.1.33 fiel der Memory-Provider im laufenden Hermes-Gateway aus:
+`fts5_memory_search`, `_stats` und `_list` lieferten `disk I/O error`, der Suchindex-Block
+meldete „SUCHINDEX-FEHLER". Die Datei selbst war gesund (`integrity_check` ok, 24.569
+Zeilen, neue Verbindungen lasen und suchten normal).
+
+Ursache: SQLite löscht die `-wal` beim Schließen der letzten Verbindung. Ein kurzlebiger
+Zweitprozess (Test, `verify.sh`, Sonde) öffnet die Live-Datei, schließt sie — und der
+Gateway behält Handles auf den gelöschten Inode. `wal_watch.log` zeigt das Muster
+minutengenau (`DELETE memory.db-wal`, „niemand hält sie offen", während PID 3423821 die
+DB offen hielt). 0.1.33 erkennt den Inode-Wechsel und heilt beim nächsten `_connect()` —
+im Prozess von 0.1.32 griff das nicht, nur ein Neustart half.
+
+**Fix (zwei Stellen):**
+- `Store.__init__` verweigert unter pytest den Default-Pfad. Kein Test kann die
+  Produktions-DB mehr öffnen; tmp_path und `:memory:` bleiben erlaubt.
+- `verify.sh` arbeitet auf einer Kopie (`sqlite3.backup`, Quelle read-only) und reicht
+  sie per `FTS5_VERIFY_DB` an Abschnitt 3 weiter. Vorher öffnete es die Live-DB zweimal
+  (Store + `create_provider`).
+
+**Messung:** `verify.sh` erzeugt im `wal_watch`-Log danach nur noch lesende
+`-shm`-Zugriffe, kein `DELETE` auf `-wal`. Suite grün, Guard-Test deckt den
+pytest-Fall ab.
+
+**Betrieb:** Der laufende Gateway muss neu starten, um 0.1.33/0.1.34 zu laden —
+bis dahin bleibt die bestehende tote Verbindung bestehen.
+
+
 ## [0.1.33] — 2026-12-02
 
 **Bug-Hunt Runde 13: alle acht Befunde behoben.**

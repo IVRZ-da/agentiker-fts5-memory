@@ -13,6 +13,26 @@ PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DB="${HOME}/.hermes/fts5_memory/memory.db"
 PY=/usr/bin/python3
 
+# R13-09: Nur auf einer KOPIE arbeiten. Ein zweiter Store auf der Live-Datei loescht
+# beim Schliessen der letzten Verbindung die -wal; ein laufender Gateway haelt danach
+# tote Handles und jede Suche endet mit "disk I/O error" (gemessen 02.12.2026:
+# verify.sh/labore oeffnen die Live-DB, danach war der Memory-Provider blind).
+KOPIE_DIR="$(mktemp -d)"
+KOPIE="${KOPIE_DIR}/memory.db"
+trap 'rm -rf "$KOPIE_DIR"' EXIT
+if [ -f "$DB" ]; then
+  "$PY" - "$DB" "$KOPIE" <<'PY'
+import sqlite3, sys
+src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst)
+dst.close(); src.close()
+PY
+  export FTS5_VERIFY_DB="$KOPIE"
+  QUELLE="$DB"
+  DB="$KOPIE"
+fi
+
 echo "== 1. Konfiguration =="
 printf '   memory.provider : %s\n' "$(hermes config get memory.provider 2>/dev/null || echo '?')"
 printf '   Plugin          : %s\n' "$(hermes plugins list 2>/dev/null | grep -o 'fts5_memory  *│ [a-z]*' | head -1 || echo '?')"
@@ -54,7 +74,9 @@ echo "== 3. Echte Suche, skill-Filter und Budget =="
 import json, os, sys
 sys.path.insert(0, os.path.expanduser("~/.hermes/plugins"))
 from fts5_memory import create_provider
-prov = create_provider({})
+# R13-09: gegen die Kopie aus Abschnitt 0, nie gegen die Live-Datei.
+db = os.environ.get("FTS5_VERIFY_DB") or ""
+prov = create_provider({"dbPath": db} if db else {})
 prov.initialize("verify")
 for query in ("Port 3002", "honcho-api.service", "vodafone.htpasswd"):
     data = json.loads(prov.handle_tool_call("fts5_memory_search", {"query": query, "limit": 1}))

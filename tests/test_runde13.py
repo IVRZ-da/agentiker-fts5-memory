@@ -224,3 +224,17 @@ def test_r13_06_leeres_mapping_schliesst_manual_zeilen(tmp_path):
     res = st.replace_origins({"skills/b.md": []})
     assert res["superseded"] == 1, res
     st.close()
+
+
+def test_r13_09_test_darf_die_produktions_db_nicht_oeffnen(tmp_path):
+    """Ein Test-Store auf der Live-Datei loescht beim Schliessen die -wal.
+
+    Ein laufender Gateway haelt danach tote Handles, jede Suche endet mit
+    "disk I/O error" (gemessen 02.12.2026). Der Guard greift nur unter pytest.
+    """
+    from store import DEFAULT_DB
+    with pytest.raises(RuntimeError, match="Produktions-DB"):
+        Store(DEFAULT_DB)
+    # tmp_path und :memory: bleiben erlaubt
+    Store(os.path.join(str(tmp_path), "ok.db")).close()
+    Store(":memory:").close()

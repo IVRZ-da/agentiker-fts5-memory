@@ -418,6 +418,18 @@ class Store:
         # sonst als Verzeichnis "~" unter dem Arbeitsverzeichnis (gemessen), waehrend
         # backup_paths() den expandierten Pfad nannte.
         self.db_path = roh if roh == ":memory:" else os.path.expanduser(str(roh))
+        # R13-09: Kein Test darf die Produktions-DB oeffnen. Schliesst der letzte
+        # Fremdprozess seine Verbindung, loescht SQLite die -wal; ein laufender Gateway
+        # haelt danach tote Handles und jede Suche endet mit "disk I/O error" (gemessen
+        # 02.12.2026: zwei Test-Oeffnungen waehrend der Suite, 28 Datei-Events,
+        # Memory-Provider blind). Der Guard greift nur unter pytest — Produktion und
+        # die Werkzeuge in tools/ bleiben unberuehrt.
+        if (os.environ.get("PYTEST_CURRENT_TEST")
+                and self.db_path != ":memory:"
+                and os.path.abspath(self.db_path) == os.path.abspath(DEFAULT_DB)):
+            raise RuntimeError(
+                "Tests duerfen die Produktions-DB nicht oeffnen "
+                f"({self.db_path}). Setze dbPath auf tmp_path oder monkeypatche DEFAULT_DB.")
         # Letzter Infrastrukturfehler der Suche (None = alles gut). Ein kaputter Index
         # sieht sonst fuer den Aufrufer genauso aus wie "keine Treffer".
         self.last_error: Optional[str] = None
