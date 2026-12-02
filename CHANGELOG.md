@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.1.36] — 2026-12-02
+
+**Welle 1 aus Bug-Hunt Runde 14: WAL-Schutz und ehrliche Exit-Codes.**
+
+- **R14-01 (P1): Der WAL-Schutz war im Normalfall wirkungslos.** `_wal_besitz_pruefen()`
+  stieg bei `erwartet is None` aus — und `None` ist bei jeder frisch geoeffneten DB der
+  Ausgangszustand, weil die `-wal` beim ersten `_connect()` noch nicht existiert. Den
+  Stempel setzte danach nur `add()`. Gemessen: nach einem WAL-Verlust machten `set_meta`,
+  `log_query`, `forget_content` und `forget` die DB fuer fremde Prozesse unlesbar
+  (`disk I/O error`) und meldeten dabei „ok". Jetzt adoptiert die Pruefung eine neu
+  entstandene WAL, und `_heilt_io_fehler` setzt den Stempel zentral nach jedem
+  erfolgreichen Lauf — ein Ort fuer alle neun Pfade. Gegenprobe: 4/4 kaputt -> 10/10 lesbar.
+- **R14-02 (P1): `verify.sh` endete immer mit Exit 0.** `set -uo pipefail` ohne `-e` und
+  ein `echo` als letzte Anweisung: „FEHLT: DB" plus ein Traceback in Abschnitt 3 galten
+  als Erfolg. Jetzt zaehlt ein `fehler`-Zaehler jede Abweichung, das Skript endet mit 1.
+- **R14-03 (P2): Abschnitt 3 fiel ohne Kopie auf die Produktions-DB zurueck.** Jetzt ist
+  `FTS5_VERIFY_DB` Pflicht; scheitert die Kopie, bricht der Lauf mit 2 ab, statt
+  `create_provider({})` gegen `DEFAULTS["dbPath"]` laufen zu lassen.
+- **R14-04/10/14 (P2): Lesende Werkzeuge oeffneten die Produktions-DB read-write.**
+  `Store(..., read_only=True)` ist neu: `mode=ro`, keine Schema-Init, keine Migration,
+  kein Stempel, kein WAL-Besitz-Check. `wal_ursache.py` (Docstring behauptete „die Live-DB
+  wird nie angefasst"), `gate_messung.py` (zweite Verbindung blieb offen), `v11_diagnose.py`
+  (Store nie geschlossen) und `miss_report.py` nutzen ihn jetzt; `provider` kennt
+  `readOnly`.
+- **R14-11/12/13 (P2): Betriebsskripte meldeten falsches Gruen.**
+  `restart-and-verify.sh` prueft `PROBLEM=` und fehlende `id=` (vorher nur `tail -3`),
+  `fts5_reindex.py` endet bei kaputtem Index ohne erfolgreichen Rebuild mit 1, das
+  Coverage-Gate im Pre-Commit blockiert statt zu warnen.
+
+Tests: 38 neue (`test_runde14_wal.py`, `test_werkzeuge_ro.py`, `test_betrieb_exitcodes.py`);
+`test_wal_besitz_ohne_vorherigen_schreibvorgang` beschreibt jetzt die neue Semantik.
+
+
 ## [0.1.35] — 2026-12-02
 
 **Diagnose: `tools/wal_ursache.py --labor` misst wieder den Auslöser.**

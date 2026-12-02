@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.35"
+PLUGIN_VERSION = "0.1.36"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -1377,7 +1377,8 @@ class Fts5MemoryProvider:
         with self._store_lock:
             if self._store is None:
                 try:
-                    self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB))
+                    self._store = Store(str(self._settings.get("dbPath") or DEFAULT_DB),
+                                        read_only=bool(self._settings.get("readOnly")))
                 except Exception as exc:
                     # Der Banner laeuft in JEDEM Turn mit und traegt den Fehlertext mit.
                     # Ein voller DB-Pfad blaehte ihn auf das Dreifache (gemessen: 501

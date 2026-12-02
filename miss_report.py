@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.exists(pfad):
         print(f"keine DB unter {pfad}", file=sys.stderr)
         return 2
-    store = Store(pfad)
+    store = Store(pfad, read_only=True)
     try:
         daten = report(store, days=args.days, limit=args.limit)
     finally:

@@ -391,14 +391,25 @@ def _heilt_io_fehler(methode):
     @functools.wraps(methode)
     def wrapper(self, *args, **kwargs):
         try:
-            return methode(self, *args, **kwargs)
+            ergebnis = methode(self, *args, **kwargs)
         except sqlite3.OperationalError as exc:
             if not _ist_io_fehler(exc):
                 raise
             logger.warning("fts5_memory: %s — Verbindung verworfen, neuer Versuch (%s)",
                            exc, methode.__name__)
             self._verbindung_verwerfen()
-            return methode(self, *args, **kwargs)
+            ergebnis = methode(self, *args, **kwargs)
+        # R14-01: Den WAL-Inode merkte sich bisher nur add(). Damit hing der Schutz an
+        # der Aufrufreihenfolge: ein Store, dessen erster Schreibvorgang add_many,
+        # set_meta, log_query oder forget war, hatte gar keinen Stempel. Zentral nach
+        # jedem erfolgreichen Lauf (auch lesend — dann ist der aktuelle Inode der
+        # richtige) statt in jedem der neun Pfade einzeln.
+        # getattr statt self.db_path: der Decorator wird in Tests auf einen Dummy
+        # angewendet, der nur das Retry-Verhalten prueft. Ohne Pfad gibt es keinen Stempel.
+        pfad = getattr(self, "db_path", None)
+        if pfad is not None:
+            self._wal_inode_erwartet = _wal_inode(pfad)
+        return ergebnis
 
     return wrapper
 
@@ -412,12 +423,18 @@ class Store:
     Schreibzugriffe; die Datei bleibt eine einzige.
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, read_only: bool = False):
         roh = db_path or DEFAULT_DB
         # expanduser hier, nicht beim Aufrufer: "~/mymem/memory.db" aus der Config landete
         # sonst als Verzeichnis "~" unter dem Arbeitsverzeichnis (gemessen), waehrend
         # backup_paths() den expandierten Pfad nannte.
         self.db_path = roh if roh == ":memory:" else os.path.expanduser(str(roh))
+        # R14-04: Lesende Werkzeuge (Konflikt-Inventur, Diagnose, Gate-Messung) duerfen
+        # die Produktions-DB nicht wie ihre eigene oeffnen. Ein RW-Open checkpointet beim
+        # Schliessen die WAL des laufenden Gateways (R13-09); hier wird die Verbindung
+        # stattdessen mit mode=ro aufgebaut und die Schema-Init uebersprungen — ein Leser
+        # legt nichts an und migriert nichts.
+        self.read_only = bool(read_only)
         # R13-09: Kein Test darf die Produktions-DB oeffnen. Schliesst der letzte
         # Fremdprozess seine Verbindung, loescht SQLite die -wal; ein laufender Gateway
         # haelt danach tote Handles und jede Suche endet mit "disk I/O error" (gemessen
@@ -433,7 +450,7 @@ class Store:
         # Letzter Infrastrukturfehler der Suche (None = alles gut). Ein kaputter Index
         # sieht sonst fuer den Aufrufer genauso aus wie "keine Treffer".
         self.last_error: Optional[str] = None
-        if self.db_path != ":memory:":
+        if not self.read_only and self.db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         self._local = threading.local()
         # Inode der WAL nach dem letzten erfolgreichen Schreibvorgang. Weicht er ab, hat
@@ -470,6 +487,11 @@ class Store:
         # Fingerabdruck VOR dem Oeffnen: nach dem Connect existiert die WAL bereits und
         # ihre Groesse waere nicht mehr mit "sauber beendet" vergleichbar.
         self._open_stamp = self._stamp_token()
+        if self.read_only:
+            # Kein Schema, keine Migration, kein Backup, kein Stempel: ein Leser aendert
+            # nichts. Fehlt die DB oder das Schema, scheitert die erste Query — das ist
+            # die ehrliche Antwort und kein stiller Neuaufbau.
+            return
         try:
             self._init_schema()
         except Exception:
@@ -516,10 +538,24 @@ class Store:
         weiter (Hauptdatei), Schreiben scheiterte. Der Inode-Vergleich kostet ~10 us und
         erkennt den Verlust, BEVOR SQLite ``disk I/O error`` wirft.
         """
-        erwartet = self._wal_inode_erwartet
-        if erwartet is None:
+        if self.read_only:
+            # Ein Leser besitzt keine WAL und hat nichts neu aufzubauen; ein Verwurf
+            # wuerde nur sinnlos Verbindungen schliessen.
             return
+        erwartet = self._wal_inode_erwartet
         jetzt = _wal_inode(self.db_path)
+        if erwartet is None:
+            # R14-01: Bisher stieg die Pruefung hier aus. Der Stempel entsteht beim
+            # Verbindungsaufbau — zu einem Zeitpunkt, an dem die -wal einer frisch
+            # angelegten DB noch gar nicht existiert; gesetzt hat ihn danach nur add().
+            # Bei jedem frisch geoeffneten Store (Gateway-Start, importer-Lauf) war der
+            # Schutz damit fuer die gesamte Lebensdauer aus, und nach einem WAL-Verlust
+            # schrieben set_meta/log_query/forget/forget_content in den geloeschten
+            # Inode: die Methode meldete "ok", eine fremde Verbindung bekam
+            # "disk I/O error" (gemessen 02.12.2026, vier von vier Pfaden).
+            # Also: die JETZT vorhandene WAL adoptieren, statt gar nichts zu pruefen.
+            self._wal_inode_erwartet = jetzt
+            return
         if jetzt != erwartet:
             logger.warning("fts5_memory: WAL-Inode gewechselt (%s -> %s) — Verbindungen "
                            "werden neu aufgebaut", erwartet, jetzt)
@@ -561,22 +597,31 @@ class Store:
             # der anderen Threads einsammeln kann. Benutzt wird jede Connection weiterhin
             # ausschliesslich von dem Thread, der sie angelegt hat (thread-local) — das
             # flag erlaubt nur das Schliessen, nicht paralleles Arbeiten.
-            conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+            if self.read_only:
+                # R14-04: mode=ro statt RW. Ein RW-Open checkpointet beim Schliessen die
+                # WAL des laufenden Gateways (R13-09); ein Leser braucht das nicht und
+                # darf es nicht ausloesen. Kein PRAGMA journal_mode/synchronous: beide
+                # fassen die Datei an.
+                conn = sqlite3.connect("file:" + os.path.abspath(self.db_path) + "?mode=ro",
+                                       uri=True, timeout=10.0, check_same_thread=False)
+            else:
+                conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
-            if self.db_path != ":memory:":
+            if not self.read_only:
+                if self.db_path != ":memory:":
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    except sqlite3.OperationalError:
+                        # read-only DB (Restore, Verify, Read-Replica): im vorhandenen
+                        # Journal-Modus weiterarbeiten, statt den Store zu verweigern.
+                        logger.debug("fts5_memory: journal_mode nicht aenderbar (read-only?)")
                 try:
-                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
                 except sqlite3.OperationalError:
-                    # read-only DB (Restore, Verify, Read-Replica): im vorhandenen
-                    # Journal-Modus weiterarbeiten, statt den Store zu verweigern.
-                    logger.debug("fts5_memory: journal_mode nicht aenderbar (read-only?)")
-            try:
-                conn.execute("PRAGMA synchronous=NORMAL")
-            except sqlite3.OperationalError:
-                # Ein nicht setzbares Tuning-Pragma darf den Store nicht verweigern.
-                # Achtung: das macht die Datei noch nicht read-only-tauglich — im
-                # WAL-Modus braucht schon das Oeffnen Schreibzugriff auf die -shm.
-                logger.debug("fts5_memory: synchronous nicht setzbar (read-only?)")
+                    # Ein nicht setzbares Tuning-Pragma darf den Store nicht verweigern.
+                    # Achtung: das macht die Datei noch nicht read-only-tauglich — im
+                    # WAL-Modus braucht schon das Oeffnen Schreibzugriff auf die -shm.
+                    logger.debug("fts5_memory: synchronous nicht setzbar (read-only?)")
             self._local.conn = conn
             self._local.generation = self._generation
             self._reap_dead_threads()
@@ -1116,7 +1161,8 @@ class Store:
             (time.strftime("%Y-%m-%dT%H:%M:%S"), source, origin, scope,
              skill or skill_from_origin(origin), text, h))
         conn.commit()
-        self._wal_inode_erwartet = _wal_inode(self.db_path)
+        # Der WAL-Stempel wird seit R14-01 zentral im _heilt_io_fehler-Decorator gesetzt;
+        # eine zweite Messung hier kostete nur einen zusaetzlichen stat() pro add().
         return cur.lastrowid if cur.rowcount else None
 
     @_heilt_io_fehler
@@ -2021,5 +2067,5 @@ class Store:
         # Nur stempeln, wenn der Index in diesem Prozess tatsaechlich geprueft wurde
         # (Stempel des Vorlaufs passte oder integrity_check() bestand). Eine
         # uebersprungene Pruefung darf nicht als bestanden gelten (R6-3).
-        if write_stamp and self._index_geprueft:
+        if write_stamp and not self.read_only and self._index_geprueft:
             self._write_stamp()

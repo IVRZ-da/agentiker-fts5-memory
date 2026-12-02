@@ -117,7 +117,14 @@ def budget_kurve(mod, store, gold):
 
 
 def main():
-    store = Store(DB)
+    # R14-10: Der Docstring sagt "Keine Schreibvorgaenge", der Code oeffnete die
+    # Produktions-DB aber RW (Schema-Init, Stempel, Checkpoint beim Schliessen). Jetzt
+    # read-only und mit --db auf eine Kopie umlenkbar.
+    import argparse
+    ap = argparse.ArgumentParser(description="Gate-Messung (nur lesend)")
+    ap.add_argument("--db", default=DB, help="Pfad zur DB (Standard: Produktions-DB, read-only)")
+    args = ap.parse_args()
+    store = Store(args.db, read_only=True)
     gold = json.load(open(GOLD, encoding="utf-8"))["questions"]
     fragen = [g["question"] for g in gold]
 
@@ -173,8 +180,15 @@ def main():
         sys.modules["fts5mod"] = mod
         spec.loader.exec_module(mod)
         budget_kurve(mod, store, gold)
-        provider = mod.Fts5MemoryProvider({"queryLog": False})
-        always_on = (provider.system_prompt_block() or "").lower()
+        # R14-10: der Provider oeffnete mit {"queryLog": False} einen zweiten Store auf
+        # DEFAULT_DB (RW) und schloss ihn nie. Jetzt auf dieselbe DB, read-only, und
+        # danach sauber heruntergefahren.
+        provider = mod.Fts5MemoryProvider({"dbPath": args.db, "queryLog": False,
+                                           "readOnly": True})
+        try:
+            always_on = (provider.system_prompt_block() or "").lower()
+        finally:
+            provider.shutdown()
     except Exception as exc:                       # pragma: no cover
         print(f"\n(always-on nicht ladbar: {exc})")
 

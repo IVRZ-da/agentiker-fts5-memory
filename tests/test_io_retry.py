@@ -10,7 +10,7 @@ import sqlite3
 
 import pytest
 
-from store import Store, _heilt_io_fehler, _ist_io_fehler
+from store import Store, _heilt_io_fehler, _ist_io_fehler, _wal_inode
 
 
 class Dummy:
@@ -153,13 +153,20 @@ def test_wal_besitz_wird_vor_dem_fehler_erkannt(tmp_path):
 
 
 def test_wal_besitz_ohne_vorherigen_schreibvorgang(tmp_path):
-    """Ohne bekannten Inode wird nichts geprueft — der erste Schreibvorgang setzt ihn."""
+    """Auch ohne add() ist der Inode bekannt (R14-01).
+
+    Frueher stieg _wal_besitz_pruefen bei ``erwartet is None`` aus und nur add() setzte
+    den Stempel — ein frisch geoeffneter Store war damit fuer seine ganze Lebensdauer
+    ungeschuetzt, und nach einem WAL-Verlust machten set_meta/log_query/forget die DB
+    fuer fremde Prozesse unlesbar.
+    """
     db = os.path.join(str(tmp_path), "m.db")
     st = Store(db)
-    st.stats()                      # nur lesend
-    assert st._wal_inode_erwartet is None
+    st.stats()                      # nur lesend — darf den Stempel trotzdem setzen
+    assert st._wal_inode_erwartet is not None, "ohne add() kein Stempel"
+    assert st._wal_inode_erwartet == _wal_inode(db)
     st.add("erster")
-    assert st._wal_inode_erwartet is not None
+    assert st._wal_inode_erwartet == _wal_inode(db)
     st.close()
 
 

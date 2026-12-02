@@ -290,12 +290,14 @@ def check_tests_and_coverage(errors: list[str], warnings: list[str]) -> None:
                           f"(exit {code}):\n{out[-800:]}")
             return
         if not (ziel / "tests").is_dir():
-            warnings.append("tests/ liegt nicht im Index — Teststufe uebersprungen")
+            # R14-13: Das Gate war als blockierend dokumentiert, fiel aber offen aus
+            # (nur Warnung). Ein fehlender Testbaum heisst: hier wurde nichts geprueft.
+            errors.append("tests/ liegt nicht im Index — Teststufe kann nicht laufen")
             return
         code, _ = run([sys.executable, "-c", "import pytest_cov"], cwd=ziel)
         if code != 0:
-            warnings.append("pytest-cov fehlt — Coverage-Gate uebersprungen "
-                            "(pip install pytest-cov)")
+            errors.append("pytest-cov fehlt — Coverage-Gate kann nicht laufen "
+                          "(pip install pytest-cov)")
             code, out = run([sys.executable, "-m", "pytest", "tests", "-q", "-x",
                              "--no-header", "-p", "no:warnings"],
                             timeout=PYTEST_TIMEOUT, cwd=ziel)

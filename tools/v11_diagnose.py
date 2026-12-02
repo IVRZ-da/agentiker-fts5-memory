@@ -124,7 +124,9 @@ def main() -> int:
     args = ap.parse_args()
 
     plugin = _load_plugin()
-    store = Store(args.db)
+    # R14-14: nur lesend — ein RW-Open checkpointet beim Schliessen die WAL des
+    # laufenden Gateways (R13-09), obwohl die Diagnose nichts schreibt.
+    store = Store(args.db, read_only=True)
     fragen = json.load(open(args.questions, encoding="utf-8"))["questions"]
     nur = {i.strip() for i in args.ids.split(",") if i.strip()}
     zeilen = diagnose(store, plugin, fragen, nur)
@@ -147,6 +149,9 @@ def main() -> int:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(zeilen, fh, ensure_ascii=False, indent=1)
         print(f"\nJSON -> {args.json}")
+    # R14-14: der Store wurde nie geschlossen — die Verbindung (und im RW-Modus die
+    # WAL-Spur) blieb bis zum Prozessende offen.
+    store.close()
     return 0
 
 

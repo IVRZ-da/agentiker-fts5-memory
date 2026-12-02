@@ -3,7 +3,7 @@
 
 Verfahren je Kandidat:
 
-1. Eine **Kopie** der DB wird angelegt (die Live-DB wird nie angefasst).
+1. Eine **Kopie** der DB wird angelegt (die Live-DB wird dafuer nur lesend geoeffnet).
 2. Kindprozess A oeffnet den Store, haelt ihn und schreibt alle 0,3 s ``stats()``.
 3. Der Elternprozess fuehrt EINEN Kandidaten aus (checkpoint, journal_mode-Wechsel,
    Fremd-Store, VACUUM, unlink).
@@ -113,7 +113,10 @@ def labor(keep: bool = False) -> int:
     tmp = tempfile.mkdtemp(prefix="wal-lab-")
     db = os.path.join(tmp, "m.db")
     # Kopie ueber die Backup-API: sieht den committeten WAL-Stand der Live-DB.
-    quelle = sqlite3.connect(LIVE_DB)
+    # R14-04: mode=ro. Vorher war das ein RW-Open der Produktions-DB — genau das
+    # Zugriffsmuster, das R13-09 als Ausfallursache fuehrt (der Docstring behauptete
+    # das Gegenteil). Die Kopie entsteht weiter ueber die Backup-API.
+    quelle = sqlite3.connect("file:" + os.path.abspath(LIVE_DB) + "?mode=ro", uri=True)
     ziel = sqlite3.connect(db)
     quelle.backup(ziel)
     ziel.close()
