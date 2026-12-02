@@ -8,6 +8,24 @@ Hunt-Session: `/home/jo/.hermes/cache/scratch/r14/` (Proben p1–p6, alle auf Te
 
 Nach dem Fix-Block 0.1.33/0.1.34/0.1.35 galt Regel 65b: **der eigene Fix-Code wird zuerst gejagt**, danach die offenen Punkte aus Runde 13. Drei Subagenten liefen parallel (Provider-Schicht, Store-Pfade, Betriebsskripte), alle Befunde wurden ohne Live-DB-Zugriff auf Kopien/Temp-DBs erzeugt. P0/P1 habe ich selbst nachgemessen.
 
+## Status: alle 22 geschlossen (0.1.36 – 0.1.38)
+
+| Welle | Release | Commit | Befunde |
+|---|---|---|---|
+| 1 — Ehrlichkeit/WAL | 0.1.36 | `b22e1bf` | R14-01, -02, -03, -04, -10, -11, -12, -13, -14 (9) |
+| 2 — Store-Identitaet | 0.1.37 | `597f3d0` | R14-05, -06, -07 (3) |
+| 3 — Tool-Semantik/P3 | 0.1.38 | `c09d861` | R14-08, -09 + alle acht P3 (10) |
+
+Nachweise: 555 Tests grün, Coverage 94,88 %, Pre-Commit-Hook grün (kein `--no-verify`).
+Wirkung auf den Live-Daten wurde auf Kopien der Produktions-DB gemessen: Welle 2 und 3
+greifen heute nur präventiv (kein Origin mit gemischten Quellen außer dem geschützten
+`tool`; 85 Zeilen in Sitzungs-Origins, Retention 90 Tage greift bei keiner).
+
+Zwei Befunde waren beim Fixen größer als im Report beschrieben: der Quellenfilter in
+`purge_missing_origins` stand an ZWEI Stellen (Kandidatenliste **und** `DELETE`), und der
+`valid_until`-Filter in `konflikt_inventur` fehlte an VIER (Zeilenliste, `duplikate_hash`,
+`by_source`, `session_origins`). Beide wurden erst durch rote Tests sichtbar.
+
 ## Ergebnis
 
 | Sev | Anzahl | Kern |
