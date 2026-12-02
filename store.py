@@ -1136,11 +1136,20 @@ class Store:
         return rows
 
     def _insert_rows(self, conn: sqlite3.Connection, rows: list[tuple]) -> None:
-        """Fuegt vorbereitete Zeilen ein, OHNE zu committen (Aufrufer besitzt die Transaktion)."""
+        """Fuegt vorbereitete Zeilen ein, OHNE zu committen (Aufrufer besitzt die Transaktion).
+
+        R14-06: Statt ``INSERT OR IGNORE`` wird eine GESCHLOSSENE Zeile mit demselben
+        ``UNIQUE(hash, origin)`` reaktiviert. Vorher verschluckte SQLite den Insert
+        stillschweigend: der Fakt blieb dauerhaft aus search/list_recent/neighbors
+        draussen, waehrend der Aufrufer "war schon da" hoerte. Eine OFFENE Zeile bleibt
+        unberuehrt (die WHERE-Klausel verhindert das Update) — add() bleibt idempotent.
+        """
         if rows:
             conn.executemany(
-                "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
-                "position, content, hash) VALUES(?,?,?,?,?,?,?,?)", rows)
+                "INSERT INTO entries(created_at, source, origin, scope, skill, "
+                "position, content, hash) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0 "
+                "WHERE entries.valid_until <> ''", rows)
 
     @_heilt_io_fehler
     def add(self, content: str, source: str = "manual", origin: str = "",
@@ -1156,14 +1165,20 @@ class Store:
         self._wal_besitz_pruefen()
         conn = self._connect()
         cur = conn.execute(
-            "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, content, hash) "
-            "VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO entries(created_at, source, origin, scope, skill, content, hash) "
+            "VALUES(?,?,?,?,?,?,?) "
+            # R14-06: eine geschlossene Zeile wird reaktiviert statt verschluckt; eine
+            # offene bleibt unberuehrt (kein RETURNING-Treffer) -> add() bleibt idempotent.
+            "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0 "
+            "WHERE entries.valid_until <> '' "
+            "RETURNING id",
             (time.strftime("%Y-%m-%dT%H:%M:%S"), source, origin, scope,
              skill or skill_from_origin(origin), text, h))
+        zeile = cur.fetchone()
         conn.commit()
         # Der WAL-Stempel wird seit R14-01 zentral im _heilt_io_fehler-Decorator gesetzt;
         # eine zweite Messung hier kostete nur einen zusaetzlichen stat() pro add().
-        return cur.lastrowid if cur.rowcount else None
+        return zeile[0] if zeile else None
 
     @_heilt_io_fehler
     def add_many(self, items: Iterable[dict[str, Any]]) -> int:
@@ -1233,15 +1248,17 @@ class Store:
                 # R13-06: der Rueckfall muss dieselben Quellen kennen wie der Bestand.
                 # Ohne "manual" fand ein Lauf mit leerer Chunk-Liste seinen eigenen
                 # Bestand nicht (Quelle von _rows_for) und schloss gar nichts.
-                quellen = sorted({row[1] for row in rows}) or sorted(
-                    self.IMPORT_SOURCES | {"manual"})
-                platzhalter = ",".join("?" * len(quellen))
+                # R14-05: Der Bestand wird OHNE Quellenfilter gebildet. Die Identitaet
+                # einer Zeile ist UNIQUE(hash, origin) — quellenlos. Vorher sah ein Lauf
+                # nur Zeilen der Quellen, die er selbst schrieb: eine Zeile desselben
+                # Origins aus einer anderen Quelle wurde nie geschlossen (zweite gueltige
+                # Fassung, beide von search geliefert) und nie reaktiviert (dauerhaft
+                # unauffindbar). `source` ist jetzt nur noch eine Eigenschaft neuer Zeilen.
                 bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "",
                                    row[3] or "")
                            for row in conn.execute(
                                "SELECT hash, position, scope, valid_until FROM entries "
-                               "WHERE origin=? AND source IN (" + platzhalter + ")",
-                               (origin, *quellen))}
+                               "WHERE origin=?", (origin,))}
                 have = set(bestand)
                 # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
                 # _rows_for(); eine zusaetzliche Spalte (position) hat den festen Index
@@ -1333,8 +1350,11 @@ class Store:
                               home_tag: str = "") -> int:
         """Loescht importierte Eintraege, deren Quelldatei es nicht mehr gibt.
 
-        Nur Quellen, die der Importer kontrolliert (memory/user/skill/reference); Eintraege
-        aus dem Tool (``origin="tool"``, ``source="manual"``) bleiben unberuehrt.
+        Geprueft wird jeder Origin, der wie ein Skill-Pfad aussieht (``_origin_pfad``);
+        Eintraege ohne Dateibezug (``origin="tool"``, ``memory-tool``, ``session:...``,
+        absolute Pfade) liefern dort ``None`` und bleiben unberuehrt. Frueher entschied
+        zusaetzlich eine feste Quellen-Liste — Zeilen anderer Quellen waren damit
+        unsterblich (R14-07).
 
         ``under`` nennt die Wurzeln, die der Importer in diesem Lauf **tatsaechlich
         gescannt** hat (``HERMES_HOME/memories`` und ``HERMES_HOME/skills``). Gelöscht wird
@@ -1432,10 +1452,16 @@ class Store:
         # dieses Flag entscheidet nur ueber die Anteilspruefung, nicht ueber die Kandidatur.
         # 'manual' gehoert dazu: _rows_for und add() setzen diese Quelle als Vorgabe, und
         # ohne sie war ein so gespeicherter Origin fuer purge unsichtbar (gemessen 02.12.2026).
+        # R14-07: KEIN Quellenfilter mehr. Die feste Fuenfer-Liste machte jede Zeile
+        # einer anderen Quelle unsterblich (z.B. source='project'): sie wurde beim
+        # Leerlaufen der Datei nicht geschlossen und beim Loeschen nicht gepurgt.
+        # Die Sicherheit kommt aus _origin_pfad(): Origins, die kein Skill-Pfad sind
+        # (tool, memory-tool, session:..., absolute Pfade), liefern None und bleiben
+        # unberuehrt.
         alle: dict[str, bool] = {}
         for origin, offen in conn.execute(
-                "SELECT origin, MAX(valid_until='') FROM entries WHERE source IN "
-                "('memory','user','skill','reference','manual') GROUP BY origin"):
+                "SELECT origin, MAX(valid_until='') FROM entries "
+                "WHERE origin<>'' GROUP BY origin"):
             if origin:
                 alle[origin] = bool(offen)
         # Origin -> Vergleichspfad, aber nur fuer Origins des EIGENEN Homes. Fremde Homes
@@ -1492,9 +1518,12 @@ class Store:
         deleted = 0
         with conn:
             for origin in weg:
+                # R14-07: auch hier KEIN Quellenfilter. Er stand in zwei Abfragen
+                # (Kandidatenliste und DELETE); nur die erste zu fixen liess die Zeile
+                # source='project' stehen und meldete deleted=0. `weg` enthaelt bereits
+                # nur Datei-Origins dieses Homes, nicht in PROTECTED_ORIGINS.
                 deleted += conn.execute(
-                    "DELETE FROM entries WHERE origin=? AND source IN "
-                    "('memory','user','skill','reference','manual')", (origin,)).rowcount
+                    "DELETE FROM entries WHERE origin=?", (origin,)).rowcount
         return deleted
 
     def optimize(self, vacuum_freelist_pct: float = 15.0) -> dict[str, Any]:

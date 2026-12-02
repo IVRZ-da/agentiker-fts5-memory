@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.1.37] — 2026-12-02
+
+**Welle 2 aus Bug-Hunt Runde 14: der Origin ist die Einheit, nicht die Quelle.**
+
+- **R14-06 (P2): Ein Fakt gegen eine geschlossene Zeile verschwand ohne Signal.**
+  `add`/`add_many` nutzten `INSERT OR IGNORE`; belegte `UNIQUE(hash, origin)` eine
+  Zeile mit `valid_until<>''`, wurde der Insert verschluckt: `add()` gab `None`
+  („war schon da"), `add_many()` 0, der Fakt blieb aus `search`/`list_recent`/`neighbors`
+  dauerhaft draussen. Jetzt reaktiviert `ON CONFLICT(hash, origin) DO UPDATE … WHERE
+  valid_until<>''` die Zeile; `add()` liefert ihre id per `RETURNING`. Eine offene Zeile
+  bleibt unberuehrt — `add()` ist weiterhin idempotent.
+- **R14-05 (P2): `replace_origins` bildete den Bestand nach Quelle.** Die Identitaet ist
+  aber `UNIQUE(hash, origin)` und quellenlos: eine Zeile desselben Origins aus einer
+  anderen Quelle wurde nie geschlossen (zweite gueltige Fassung, beide von `search`
+  geliefert) und nie reaktiviert (dauerhaft unauffindbar). Jetzt ohne Quellenfilter;
+  `source` ist nur noch eine Eigenschaft neuer Zeilen.
+- **R14-07 (P2): Quellenfilter machte Zeilen unsterblich.** Er stand an ZWEI Stellen in
+  `purge_missing_origins` — Kandidatenliste und `DELETE`. Beide sind weg; die Sicherheit
+  kommt aus `_origin_pfad()` (`tool`, `memory-tool`, `session:…`, absolute Pfade → None).
+
+Wirkung auf den Live-Daten: null. Gemessen auf einer Kopie der Produktions-DB (24.411
+gueltige Zeilen): kein einziger Origin mit gemischten Quellen ausser `tool` (geschuetzt),
+keine Zeile mit einer Quelle ausserhalb der alten Fuenfer-Liste. Beide Fixes greifen
+ausschliesslich praeventiv; die 33 `session:`-Origins bleiben unberuehrt.
+
+
 ## [0.1.36] — 2026-12-02
 
 **Welle 1 aus Bug-Hunt Runde 14: WAL-Schutz und ehrliche Exit-Codes.**
