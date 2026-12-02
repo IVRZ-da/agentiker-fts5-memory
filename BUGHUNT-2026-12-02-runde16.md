@@ -35,8 +35,8 @@ Ausgangsstand: b99deb9 (R15-Basis), Arbeitskopie sauber, 568 Tests grün.
 | R16-13 | P3 | `wal_ursache` rief `fuser` ohne timeout | gefixt |
 | R16-14 | P3 | Snippet-Default 250 vs. Schema „400" | gefixt |
 | R16-15 | P3 | `import_all` meldete reparierte tote Verweise nicht | gefixt |
-| R16-16 | P3 | `superseded_by` verlinkt ersatzlos verschwundene Chunks | offen (Design) |
-| R16-17 | P3 | Rollback A→B→A lässt B ohne Ablöse-Zeiger | offen (Design) |
+| R16-16 | P3 | `superseded_by` verlinkt ersatzlos verschwundene Chunks | gefixt (0.1.42) |
+| R16-17 | P3 | Rollback A→B→A lässt B ohne Ablöse-Zeiger | gefixt (0.1.42) |
 | R16-18 | P3 | Provider erbt nicht von `MemoryProvider` → kein `get_config_schema` | offen (Umbau) |
 
 ## Nicht bestätigt (verworfen)
@@ -68,7 +68,15 @@ entries 24.701 / gültig 24.515      0 doppelte (origin,position)
 - Nebenbefund Infrastruktur: code_intel war erneut ohne tree-sitter (Env-Rebuild);
   nachinstalliert in der aktiven Runtime-venv.
 
+## Nachtrag 0.1.42
+
+R16-16 und R16-17 sind im Nachtrag gefixt (Commit 8d6eaf9): Das Link-UPDATE läuft über
+die in diesem Lauf tatsächlich geschlossenen Hashes statt über die Position, der
+`zurueck`-Zweig verlinkt die reaktivierte Fassung. Helfer `_verlinke_abgeloeste()` statt
+zweier Kopien des UPDATEs. 5 Tests in `tests/test_runde17.py`. Offen bleibt nur R16-18
+(Provider-ABC/`get_config_schema`).
+
 ## Gates
 
-pytest 588 grün · Coverage 95,59 % (Gate 90) · Ruff „All checks passed" ·
-`verify.sh` Exit 0 (Provider aktiv, Index < 24 h, Tool-Antwort 3.721 Zeichen).
+pytest 593 grün · Coverage 96 % (Gate 90) · Ruff „All checks passed" ·
+`verify.sh` Exit 0 (Provider aktiv, Index < 24 h, Tool-Antwort < 6000 Zeichen).
