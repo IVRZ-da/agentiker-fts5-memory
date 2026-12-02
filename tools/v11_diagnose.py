@@ -127,32 +127,35 @@ def main() -> int:
     # R14-14: nur lesend — ein RW-Open checkpointet beim Schliessen die WAL des
     # laufenden Gateways (R13-09), obwohl die Diagnose nichts schreibt.
     store = Store(args.db, read_only=True)
-    fragen = json.load(open(args.questions, encoding="utf-8"))["questions"]
-    nur = {i.strip() for i in args.ids.split(",") if i.strip()}
-    zeilen = diagnose(store, plugin, fragen, nur)
+    try:
+        fragen = json.load(open(args.questions, encoding="utf-8"))["questions"]
+        nur = {i.strip() for i in args.ids.split(",") if i.strip()}
+        zeilen = diagnose(store, plugin, fragen, nur)
 
-    if not args.all:
-        # Standard: nur die Fragen, die im Block scheitern
-        zeilen = [z for z in zeilen if not z["im_block"]] or zeilen
+        if not args.all:
+            # Standard: nur die Fragen, die im Block scheitern
+            zeilen = [z for z in zeilen if not z["im_block"]] or zeilen
 
-    print(f"DB {args.db} | maxHits={plugin.DEFAULTS['maxHits']} "
-          f"snippetChars={plugin.DEFAULTS['snippetChars']} | {len(zeilen)} Zeilen\n")
-    print(f"{'id':<5} {'block':<6} {'rang':<9} {'snip':<5} {'abd':<4} klassierung")
-    for z in zeilen:
-        rang = f"{z['rang']}/{z['rang_von']}" if z["rang"] else "-"
-        print(f"{z['id']:<5} {'JA' if z['im_block'] else 'NEIN':<6} {rang:<9} "
-              f"{'ok' if z['snippet_ok'] else 'nein':<5} {z['abdeckung']:<4} {klass(z)}")
-        print(f"      {z['frage']}")
-        print(f"      erwartet={z['erwartet']}  {z['gold_chunk']}")
+        print(f"DB {args.db} | maxHits={plugin.DEFAULTS['maxHits']} "
+              f"snippetChars={plugin.DEFAULTS['snippetChars']} | {len(zeilen)} Zeilen\n")
+        print(f"{'id':<5} {'block':<6} {'rang':<9} {'snip':<5} {'abd':<4} klassierung")
+        for z in zeilen:
+            rang = f"{z['rang']}/{z['rang_von']}" if z["rang"] else "-"
+            print(f"{z['id']:<5} {'JA' if z['im_block'] else 'NEIN':<6} {rang:<9} "
+                  f"{'ok' if z['snippet_ok'] else 'nein':<5} {z['abdeckung']:<4} {klass(z)}")
+            print(f"      {z['frage']}")
+            print(f"      erwartet={z['erwartet']}  {z['gold_chunk']}")
 
-    if args.json:
-        with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(zeilen, fh, ensure_ascii=False, indent=1)
-        print(f"\nJSON -> {args.json}")
-    # R14-14: der Store wurde nie geschlossen — die Verbindung (und im RW-Modus die
-    # WAL-Spur) blieb bis zum Prozessende offen.
-    store.close()
-    return 0
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump(zeilen, fh, ensure_ascii=False, indent=1)
+            print(f"\nJSON -> {args.json}")
+        return 0
+    finally:
+        # R14-14/R15-07: der Store wurde nur im Erfolgsfall geschlossen. Bricht schon
+        # json.load (fehlende questions.json) oder diagnose() ab, blieb die read-only
+        # Verbindung bis zum Prozessende offen — genau der fd-Leak, den der Fix meinte.
+        store.close()
 
 
 if __name__ == "__main__":

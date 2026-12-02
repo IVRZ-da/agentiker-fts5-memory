@@ -51,7 +51,27 @@ export FTS5_VERIFY_DB
 echo "== 1. Konfiguration =="
 provider="$(hermes config get memory.provider 2>/dev/null || echo '?')"
 printf '   memory.provider : %s\n' "$provider"
-printf '   Plugin          : %s\n' "$(hermes plugins list 2>/dev/null | grep -o 'fts5_memory  *│ [a-z]*' | head -1 || echo '?')"
+# R15-08: Die Zeile stand als 'grep -o fts5_memory *│ [a-z]*' gegen die Rich-Tabelle —
+# ein Formatwechsel machte daraus '?' ohne defekt. Jetzt JSON (stabil) und der Status
+# wird tatsaechlich geprueft.
+plugin_zeile="$(hermes plugins list --json 2>/dev/null | "$PY" -c '
+import json, sys
+try:
+    daten = json.load(sys.stdin)
+except Exception:
+    print("? ?"); raise SystemExit
+for p in daten:
+    if p.get("name") == "fts5_memory":
+        print(p.get("status", "?"), p.get("version", "?"))
+        break
+else:
+    print("? ?")
+' 2>/dev/null || echo '? ?')"
+printf '   Plugin          : fts5_memory %s\n' "$plugin_zeile"
+case "$plugin_zeile" in
+  enabled\ *) ;;
+  *) defekt "Plugin fts5_memory ist nicht enabled (Status: $plugin_zeile)" ;;
+esac
 printf '   Version         : %s\n' "$(grep -o 'version: .*' "$PLUGIN_DIR/plugin.yaml" | cut -d' ' -f2)"
 [ "$provider" = "fts5_memory" ] || defekt "memory.provider ist '$provider', erwartet 'fts5_memory'"
 

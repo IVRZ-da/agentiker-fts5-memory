@@ -435,6 +435,14 @@ class Store:
         # stattdessen mit mode=ro aufgebaut und die Schema-Init uebersprungen — ein Leser
         # legt nichts an und migriert nichts.
         self.read_only = bool(read_only)
+        # R15-06: ":memory:" ist kein Pfad. Der read-only-Zweig baut den URI mit
+        # os.path.abspath() und oeffnete damit eine Datei namens ":memory:" im
+        # Arbeitsverzeichnis — entweder "unable to open database file" oder, schlimmer,
+        # den Inhalt einer zufaelligen Datei dieses Namens. Eine leere In-Memory-DB kann
+        # man nicht read-only oeffnen, also lieber klar verweigern.
+        if self.read_only and self.db_path == ":memory:":
+            raise ValueError("read_only=True ist mit ':memory:' nicht moeglich: es gibt "
+                             "keine Datei zum Lesen")
         # R13-09: Kein Test darf die Produktions-DB oeffnen. Schliesst der letzte
         # Fremdprozess seine Verbindung, loescht SQLite die -wal; ein laufender Gateway
         # haelt danach tote Handles und jede Suche endet mit "disk I/O error" (gemessen
@@ -1145,11 +1153,22 @@ class Store:
         unberuehrt (die WHERE-Klausel verhindert das Update) — add() bleibt idempotent.
         """
         if rows:
+            # R15-04: Eine reaktivierte Zeile uebernahm bisher nur valid_until/superseded_by.
+            # Der Chunk kann im Dokument aber verschoben sein (position) oder unter einem
+            # anderen scope/skill/source stehen — neighbors() sortierte dann nach der alten
+            # Position. Leere Werte ueberschreiben nichts (CASE), created_at bleibt: sie
+            # beantwortet "seit wann existiert dieser Text".
+            # Kein `WHERE valid_until <> ''` mehr: das schuetzte die Idempotenz von add(),
+            # verhinderte aber, dass ein Lauf die Position einer OFFENEN Zeile korrigiert
+            # (gemessen: zwei Chunks mit position 1 nach dem Umsortieren der Datei).
             conn.executemany(
                 "INSERT INTO entries(created_at, source, origin, scope, skill, "
                 "position, content, hash) VALUES(?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0 "
-                "WHERE entries.valid_until <> ''", rows)
+                "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0, "
+                "scope=CASE WHEN excluded.scope<>'' THEN excluded.scope ELSE entries.scope END, "
+                "skill=CASE WHEN excluded.skill<>'' THEN excluded.skill ELSE entries.skill END, "
+                "source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE entries.source END, "
+                "position=COALESCE(excluded.position, entries.position)", rows)
 
     @_heilt_io_fehler
     def add(self, content: str, source: str = "manual", origin: str = "",
@@ -1164,16 +1183,34 @@ class Store:
         h = _norm_hash(text)
         self._wal_besitz_pruefen()
         conn = self._connect()
-        cur = conn.execute(
-            "INSERT INTO entries(created_at, source, origin, scope, skill, content, hash) "
-            "VALUES(?,?,?,?,?,?,?) "
+        werte = (time.strftime("%Y-%m-%dT%H:%M:%S"), source, origin, scope,
+                 skill or skill_from_origin(origin), text, h)
+        # R15-03: Reaktivieren ist nur in Sammeltoepfen richtig. Dort ist jeder Fakt eine
+        # eigene gueltige Zeile (tool/memory-tool/session:/delegation:), A und B duerfen
+        # gleichzeitig gelten. Bei einem DOKUMENT-Origin liegt die Zeile dagegen in einer
+        # Fassung: die Reaktivierung machte sie neben der aktuellen Fassung gueltig
+        # (gemessen: zwei gueltige Fassungen, beide in search). Der Weg zurueck fuer
+        # Dokumente ist replace_origins — add() auf einem solchen Origin meldet dann
+        # "war schon da" (None), statt den Bestand zu verwirren.
+        if not origin or self.ist_sammeltopf(origin):
             # R14-06: eine geschlossene Zeile wird reaktiviert statt verschluckt; eine
             # offene bleibt unberuehrt (kein RETURNING-Treffer) -> add() bleibt idempotent.
-            "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0 "
-            "WHERE entries.valid_until <> '' "
-            "RETURNING id",
-            (time.strftime("%Y-%m-%dT%H:%M:%S"), source, origin, scope,
-             skill or skill_from_origin(origin), text, h))
+            # R15-04: scope/skill/source der reaktivierten Zeile folgen dem Aufrufer,
+            # leere Werte ueberschreiben nichts.
+            cur = conn.execute(
+                "INSERT INTO entries(created_at, source, origin, scope, skill, content, hash) "
+                "VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0, "
+                "scope=CASE WHEN excluded.scope<>'' THEN excluded.scope ELSE entries.scope END, "
+                "skill=CASE WHEN excluded.skill<>'' THEN excluded.skill ELSE entries.skill END, "
+                "source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE entries.source END "
+                "WHERE entries.valid_until <> '' "
+                "RETURNING id",
+                werte)
+        else:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
+                "content, hash) VALUES(?,?,?,?,?,?,?) RETURNING id", werte)
         zeile = cur.fetchone()
         conn.commit()
         # Der WAL-Stempel wird seit R14-01 zentral im _heilt_io_fehler-Decorator gesetzt;
@@ -1848,7 +1885,16 @@ class Store:
                 "WHERE (origin LIKE 'session:%' OR origin LIKE 'delegation:%') "
                 "AND created_at <> '' AND created_at < ?", (grenze,)).rowcount
             probe = conn.execute("DELETE FROM meta WHERE key='_probe'").rowcount
-        return {"session_fakten": weg, "meta_probe": probe}
+            # R15-05: Das DELETE kann der Zielpunkt eines superseded_by-Verweises sein
+            # (eine gueltige Zeile zeigt auf die Sitzungszeile, die sie ersetzt hat).
+            # forget() repariert das seit R14-P3, prune nicht. Hier gleich mit aufraeumen:
+            # der Lauf sieht ohnehin alle Zeilen, und alte tote Verweise verschwinden so
+            # nebenbei.
+            tote = conn.execute(
+                "UPDATE entries SET superseded_by=0 "
+                "WHERE superseded_by<>0 AND superseded_by NOT IN (SELECT id FROM entries)"
+            ).rowcount
+        return {"session_fakten": weg, "meta_probe": probe, "tote_verweise": tote}
 
     @_heilt_io_fehler
     def forget_origin(self, origin: str) -> int:

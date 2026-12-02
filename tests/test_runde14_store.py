@@ -15,18 +15,39 @@ def _schliesse(st, origin, inhalt):
 
 
 def test_r14_06_add_reaktiviert_eine_geschlossene_zeile(tmp_path):
+    """R15-03: gilt fuer Sammeltoepfe — dort ist jeder Fakt eine eigene gueltige Zeile."""
     db = os.path.join(str(tmp_path), "m.db")
     st = Store(db)
-    erste_id = st.add("ZZALPHA steckt im Chunk", origin="datei/x.md")
+    erste_id = st.add("ZZALPHA steckt im Chunk", origin="tool")
     assert erste_id is not None
-    _schliesse(st, "datei/x.md", "ZZBETA ersetzt den Chunk")
+    # Ein Sammeltopf wird von replace_origins nie angefasst; geschlossen wird die Zeile
+    # hier direkt (so wie es prune/cleanup tun).
+    st._connect().execute("UPDATE entries SET valid_until='2026-01-01T00:00:00' WHERE id=?",
+                          (erste_id,))
+    st._connect().commit()
     assert st.search("ZZALPHA") == [], "Vorbedingung: ZZALPHA ist geschlossen"
 
-    wieder = st.add("ZZALPHA steckt im Chunk", origin="datei/x.md")
+    wieder = st.add("ZZALPHA steckt im Chunk", origin="tool")
     assert wieder is not None, "add() meldet 'war schon da', obwohl die Zeile geschlossen war"
     assert wieder == erste_id, "die bestehende Zeile wird reaktiviert, keine neue angelegt"
     treffer = st.search("ZZALPHA")
     assert len(treffer) == 1 and "ZZALPHA" in treffer[0]["content"]
+    st.close()
+
+
+def test_r15_03_add_reaktiviert_kein_dokument_origin(tmp_path):
+    """Ein Dokument-Origin hat Fassungen: Reaktivierung machte zwei davon gleichzeitig gueltig."""
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("ZZALPHA stand in der Datei", origin="datei/x.md")
+    _schliesse(st, "datei/x.md", "ZZBETA steht jetzt drin")
+    assert st.search("ZZALPHA") == []
+
+    assert st.add("ZZALPHA stand in der Datei", origin="datei/x.md") is None, \
+        "add() hat eine Zeile in einer geschlossenen Fassung reaktiviert"
+    assert st.search("ZZALPHA") == [], "der alte Chunk lebt neben der aktuellen Fassung"
+    offen = [r for r in st.list_recent(limit=50) if r["origin"] == "datei/x.md"]
+    assert len(offen) == 1 and "ZZBETA" in offen[0]["content"], offen
     st.close()
 
 

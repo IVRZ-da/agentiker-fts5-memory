@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.40] — 2026-12-02
+
+**Welle 2 aus Bug-Hunt Runde 15: P3/INFO-Paket.**
+
+- **R15-03 (P3): `add()` reaktivierte Zeilen in geschlossenen Fassungen.** Bei einem
+  Dokument-Origin gehört eine Zeile zu einer Fassung; die Reaktivierung machte sie neben
+  der aktuellen Fassung gültig (gemessen: zwei gültige Fassungen, beide in `search`).
+  `add()` reaktiviert jetzt nur noch Sammeltöpfe (`tool`, `memory-tool`, `session:*`,
+  `delegation:*`, leerer Origin) — dort ist jeder Fakt eine eigene Zeile, A und B dürfen
+  gleichzeitig gelten. Auf einem Dokument-Origin meldet `add()` „war schon da" (`None`);
+  der Weg zurück ist `replace_origins`. R14-06 bleibt damit für seinen ursprünglichen
+  Fall (Fakt im Sammeltopf) wirksam.
+- **R15-04 (P3): Reaktivierung übernahm die alten Metadaten.** `scope`, `skill`, `source`
+  und `position` blieben die der geschlossenen Zeile. Jetzt folgen sie dem Aufrufer
+  (leere Werte überschreiben nichts, `created_at` bleibt). Zusatzbefund beim Testen:
+  `_insert_rows` hatte ein `WHERE valid_until <> ''`, das jeden Metadaten-Update einer
+  OFFENEN Zeile blockierte — nach dem Umsortieren einer Datei standen zwei Chunks auf
+  derselben `position`, `neighbors()` lieferte die falsche Umgebung. Die Klausel ist weg
+  (der Lauf ist die Wahrheit; `add()` bleibt über seinen eigenen Pfad idempotent).
+- **R15-05 (P3): `prune_session_fakten` hinterließ tote Verweise.** Zeigte eine gültige
+  Zeile per `superseded_by` auf eine gelöschte Sitzungszeile, blieb der Verweis stehen
+  (`forget()` repariert das seit R14-P3). Der Lauf räumt jetzt alle toten Verweise und
+  meldet sie als `tote_verweise`.
+- **R15-06 (P3): `Store(":memory:", read_only=True)` griff ins Arbeitsverzeichnis.**
+  `mode=ro` baute den URI mit `os.path.abspath()` — eine Datei namens `:memory:` im CWD
+  wurde geöffnet (oder „unable to open database file"). Jetzt `ValueError`.
+- **R15-07 (INFO): `tools/v11_diagnose.py`** schließt den Store in einem `finally`; vorher
+  blieb die read-only-Verbindung offen, wenn schon `json.load` der Fragen scheiterte.
+- **R15-08 (INFO): `verify.sh`** liest `hermes plugins list --json` statt die Rich-Tabelle
+  zu grepen und **prüft** den Status: ist `fts5_memory` nicht `enabled`, ist das ein Defekt.
+
+Tests: 11 neue in `tests/test_runde15_p3.py` plus der angepasste R14-06-Test
+(`test_r15_03_add_reaktiviert_kein_dokument_origin`). Volle Suite: 568 grün, `verify.sh`
+Exit 0. Live-Kopie: `prune` findet 0 abgelaufene Sitzungsfakten und 0 tote Verweise.
+
+
 ## [0.1.39] — 2026-12-02
 
 **Welle 1 aus Bug-Hunt Runde 15: die zwei P2.**
