@@ -61,8 +61,15 @@ def main() -> int:
     if not os.path.exists(args.db):
         raise SystemExit(f"keine DB: {args.db}")
     conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    # R14-09: nur gueltige Fassungen zaehlen. Vorher lief die Inventur ueber die
+    # Historie: eine geschlossene Fassung erzeugte denselben Port-Konflikt wie die
+    # offene und blies duplikate_hash/by_source auf. Der Spaltencheck haelt alte DBs
+    # (Schema < v5) am Laufen, die noch kein valid_until kennen.
+    _spalten = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+    _wo = " WHERE valid_until=''" if "valid_until" in _spalten else ""
+    _und = " AND valid_until=''" if "valid_until" in _spalten else ""
     rows = conn.execute(
-        "SELECT id, source, origin, scope, content FROM entries").fetchall()
+        "SELECT id, source, origin, scope, content FROM entries" + _wo).fetchall()
     total = len(rows)
 
     # 1) Subjekt -> Ports
@@ -106,17 +113,18 @@ def main() -> int:
 
     # 2) Duplikate (gleicher Hash, mehrere Origins)
     dup = conn.execute(
-        "SELECT hash, COUNT(DISTINCT origin) o, COUNT(*) n FROM entries "
-        "GROUP BY hash HAVING o > 1 ORDER BY o DESC LIMIT 20").fetchall()
+        "SELECT hash, COUNT(DISTINCT origin) o, COUNT(*) n FROM entries" + _wo +
+        " GROUP BY hash HAVING o > 1 ORDER BY o DESC LIMIT 20").fetchall()
 
     # 3) Origins je Quelle
     by_source = conn.execute(
-        "SELECT source, COUNT(*), COUNT(DISTINCT origin) FROM entries GROUP BY source").fetchall()
+        "SELECT source, COUNT(*), COUNT(DISTINCT origin) FROM entries" + _wo +
+        " GROUP BY source").fetchall()
 
     # 4) Session-Origins
     sessions = conn.execute(
         "SELECT origin, COUNT(*), MIN(created_at), MAX(created_at) FROM entries "
-        "WHERE origin LIKE 'session:%' GROUP BY origin ORDER BY 2 DESC").fetchall()
+        "WHERE origin LIKE 'session:%'" + _und + " GROUP BY origin ORDER BY 2 DESC").fetchall()
 
     # 5) Chunks je Origin (Verteilung)
     chunks_per_origin = conn.execute(

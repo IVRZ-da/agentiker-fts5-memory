@@ -1764,6 +1764,21 @@ class Store:
                 "share_without_hits": round(100.0 * leer / gesamt, 1) if gesamt else 0.0,
                 "first": von, "last": bis, "max_rows": self.query_log_max_rows}
 
+    # Origins, unter denen viele unabhaengige Fakten liegen und die kein Dokument sind.
+    SAMMELTOPF_ORIGINS = frozenset({"tool", "memory-tool"})
+    SAMMELTOPF_PRAEFIXE = ("session:", "delegation:")
+
+    @classmethod
+    def ist_sammeltopf(cls, origin: str) -> bool:
+        """True fuer Origins ohne Dokumentreihenfolge (R14-08).
+
+        ``tool`` und ``memory-tool`` sammeln alles, was per Tool geschrieben wurde;
+        ``session:*``/``delegation:*`` alles einer Sitzung. Ein kurzes Dokument mit nur
+        einem Chunk ist ausdruecklich KEIN Sammeltopf — es hat nur keine Nachbarn.
+        """
+        return (origin in cls.SAMMELTOPF_ORIGINS
+                or origin.startswith(cls.SAMMELTOPF_PRAEFIXE))
+
     @_heilt_io_fehler
     def neighbors(self, entry_id: int, span: int = 1) -> list[dict[str, Any]]:
         """Chunks direkt vor/nach ``entry_id`` in derselben Quelldatei.
@@ -1774,17 +1789,29 @@ class Store:
         ist es genau richtig.
         """
         conn = self._connect()
-        row = conn.execute("SELECT origin FROM entries WHERE id=?", (int(entry_id),)).fetchone()
+        row = conn.execute(
+            "SELECT origin, valid_until FROM entries WHERE id=?",
+            (int(entry_id),)).fetchone()
         if row is None or not row[0]:
             return []
         origin = row[0]
         span = max(1, min(int(span), 5))
+        # R14-08: Sammeltoepfe — origin="tool" (fts5_memory_add), "memory-tool"
+        # (on_memory_write), "session:..."/"delegation:..." — sind kein Dokument.
+        # Dort waeren "Nachbarn" x-beliebige fremde Fakten (gemessen: infra-Fakt mit
+        # shop-/cron-Nachbarn). Ehrlicher Befund: keine Nachbarn.
+        if self.ist_sammeltopf(origin):
+            return []
         # Position INNERHALB des Dokuments, nicht im globalen ID-Raum: replace_origins()
         # loescht bei einer Aenderung nur die betroffenen Chunks und fuegt sie mit neuen,
         # hoeheren IDs wieder ein — `id BETWEEN` traefe danach fremde Chunks oder keinen.
         rows = conn.execute(
             "SELECT id, content, origin, source, scope, skill, created_at FROM entries "
-            "WHERE origin=? AND valid_until='' ORDER BY position, id", (origin,)).fetchall()
+            "WHERE origin=? AND valid_until=? ORDER BY position, id",
+            # R14-P3: Bei einer GESCHLOSSENEN Fassung sind die Nachbarn die Chunks aus
+            # demselben Lauf (gleicher valid_until-Stempel), nicht die aktuellen. Vorher
+            # war der Filter fest auf '' — context(historie_id) lieferte immer [].
+            (origin, row["valid_until"] or "")).fetchall()
         index = next((i for i, r in enumerate(rows) if r["id"] == int(entry_id)), None)
         if index is None:  # pragma: no cover - nur bei parallelem Loeschen zwischen den Queries
             return []
@@ -1794,9 +1821,34 @@ class Store:
     @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:
         conn = self._connect()
-        cur = conn.execute("DELETE FROM entries WHERE id=?", (int(entry_id),))
+        ziel = int(entry_id)
+        # R14-P3: sonst blieb ein toter Verweis stehen — superseded_by zeigte auf eine
+        # geloeschte id, jeder spaetere Blick auf die Historie lief ins Leere.
+        conn.execute("UPDATE entries SET superseded_by=0 WHERE superseded_by=?", (ziel,))
+        cur = conn.execute("DELETE FROM entries WHERE id=?", (ziel,))
         conn.commit()
         return bool(cur.rowcount)
+
+    @_heilt_io_fehler
+    def prune_session_fakten(self, tage: int = 90) -> dict[str, int]:
+        """Begrenzt die Lebensdauer von Sitzungs-Fakten (R14, Entscheidung: 90 Tage).
+
+        Betroffen sind ausschliesslich ``origin LIKE 'session:%'`` und
+        ``'delegation:%'`` — importierte Dokumente (skills/references) haben kein
+        Ablaufdatum. Nebenbei faellt die Altlast ``meta._probe`` weg, die im Code
+        keinen Setzer hat (Reste aus einer Probe).
+        """
+        tage = max(1, int(tage))
+        grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
+                               time.localtime(time.time() - tage * 86400))
+        conn = self._connect()
+        with conn:
+            weg = conn.execute(
+                "DELETE FROM entries "
+                "WHERE (origin LIKE 'session:%' OR origin LIKE 'delegation:%') "
+                "AND created_at <> '' AND created_at < ?", (grenze,)).rowcount
+            probe = conn.execute("DELETE FROM meta WHERE key='_probe'").rowcount
+        return {"session_fakten": weg, "meta_probe": probe}
 
     @_heilt_io_fehler
     def forget_origin(self, origin: str) -> int:
@@ -2025,8 +2077,13 @@ class Store:
         superseded = conn.execute(
             "SELECT COUNT(*) FROM entries WHERE valid_until<>''").fetchone()[0]
         by_source = {r[0]: r[1] for r in conn.execute(
+            # R14-P3: ohne LIMIT schrieb ein Store mit vielen Quellen 7.463 Zeichen
+            # JSON (400 distinkte source) und sprengte toolMaxChars. Die Gesamtzahl
+            # steht als eigenes Feld daneben.
             "SELECT source, COUNT(*) FROM entries WHERE valid_until='' "
-            "GROUP BY source ORDER BY 2 DESC")}
+            "GROUP BY source ORDER BY 2 DESC LIMIT 25")}
+        sources_gesamt = conn.execute(
+            "SELECT COUNT(DISTINCT source) FROM entries WHERE valid_until=''").fetchone()[0]
         by_scope = {r[0]: r[1] for r in conn.execute(
             # valid_until='' wie bei by_source/by_skill: geschlossene Fassungen sind
             # Historie, keine gueltigen Eintraege (R13-04: references 17444 statt 17367).
@@ -2045,7 +2102,7 @@ class Store:
         size = (stamp[1] + stamp[3]) if stamp else 0
         result = {"entries": total, "valid": total - superseded, "superseded": superseded,
                   "by_source": by_source, "by_scope": by_scope,
-                  "by_skill": by_skill, "db_path": self.db_path, "db_bytes": size,
+                  "by_skill": by_skill, "sources": sources_gesamt, "db_path": self.db_path, "db_bytes": size,
                   "last_indexed": self.get_meta("last_index_run") or newest,
                   "newest_entry": newest}
         if stamp is not None:

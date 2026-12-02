@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.37"
+PLUGIN_VERSION = "0.1.38"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -1167,7 +1167,17 @@ class Fts5MemoryProvider:
         except (TypeError, ValueError):
             raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from None
 
+    TOOL_NAMES = frozenset({
+        "fts5_memory_search", "fts5_memory_context", "fts5_memory_add",
+        "fts5_memory_list", "fts5_memory_forget", "fts5_memory_stats",
+        "fts5_memory_doctor"})
+
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
+        if tool_name not in self.TOOL_NAMES:
+            # R14-P3: Vorher wurde zuerst der Store angelegt. Ein unbekannter Name
+            # meldete dann einen Store-Fehler ("database is locked") statt der
+            # eigentlichen Ursache.
+            return json.dumps({"error": f"unbekanntes Tool: {tool_name}"}, ensure_ascii=False)
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
@@ -1224,17 +1234,25 @@ class Fts5MemoryProvider:
                 # an der term-dichtesten Stelle) und 6.000 Zeichen fuer die ganze Antwort.
                 terms = query_terms(query)
                 # R13-07: negativ ist kein eigener Modus — dokumentiert ist "0 = voller Chunk".
+                # R14-P3: `or 400` machte aus dem konfigurierten 0 (= voller Chunk)
+                # wieder 400. Nur ein FEHLENDER Wert ist der Default.
+                cfg_snippet = self._settings.get("snippetChars")
                 snippet_chars = max(0, self._int_arg(
-                    args, "snippet", int(self._settings.get("snippetChars", 400) or 400)))
+                    args, "snippet", 400 if cfg_snippet is None else int(cfg_snippet)))
                 budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
                 # max_chars ist eine Obergrenze, keine Freikarte: gemessen lieferte
                 # max_chars=1e9 den kompletten Index in einem Ergebnis.
                 # Die Untergrenze 200 gilt nur, solange sie die Konfiguration nicht
                 # ueberschreibt: toolMaxChars=100 ergab vorher eine Antwort mit 191
                 # Zeichen, weil max(200, min(100, 100)) = 200 war (R6-8).
-                untergrenze = min(200, budget_max)
-                budget = max(untergrenze,
-                             min(self._int_arg(args, "max_chars", budget_max), budget_max))
+                gewuenscht = self._int_arg(args, "max_chars", budget_max)
+                if "max_chars" in args and args.get("max_chars") is not None:
+                    # R14-P3: eine ausdrueckliche Angabe wird respektiert. Vorher zog
+                    # die Untergrenze 200 auch max_chars=50 auf 200 hoch — der Agent
+                    # bekam vier mal so viel, wie er angefordert hatte.
+                    budget = max(1, min(gewuenscht, budget_max))
+                else:
+                    budget = max(min(200, budget_max), min(gewuenscht, budget_max))
                 results: list[dict[str, Any]] = []
                 for hit in hits:
                     text = (_snippet(hit["content"], snippet_chars, terms)
@@ -1272,8 +1290,9 @@ class Fts5MemoryProvider:
                 if not entry_id:
                     return json.dumps({"error": "id fehlt"}, ensure_ascii=False)
                 span = max(1, min(self._int_arg(args, "span", 1), 5))
+                cfg_snippet = self._settings.get("snippetChars")
                 snippet_chars = self._int_arg(
-                    args, "snippet", int(self._settings.get("snippetChars", 400) or 400))
+                    args, "snippet", 400 if cfg_snippet is None else int(cfg_snippet))
                 # span=5 x snippet=0 lieferte 6 Volltexte = 54.518 Zeichen (R6-9).
                 snippet_chars = max(0, min(snippet_chars, 4000))
                 selbst = store.get(entry_id)
@@ -1302,10 +1321,20 @@ class Fts5MemoryProvider:
                 for eintrag, text in zip(ausgabe, texte):
                     eintrag["content"] = text
 
+                # R14-08: Sammeltopf-Origins haben keine Dokumentreihenfolge. Dann gibt
+                # es keine Nachbarn — und das wird gesagt, statt eine leere Liste als
+                # "Dokumentende" missverstehen zu lassen.
+                origin_selbst = selbst.get("origin", "")
+                kein_dokument = store.ist_sammeltopf(origin_selbst)
+
                 def bau(es: list[dict[str, Any]]) -> str:
-                    return json.dumps({"parent": es[0], "neighbors": es[1:],
-                                       "origin": selbst.get("origin", "")},
-                                      ensure_ascii=False)
+                    rahmen: dict[str, Any] = {"parent": es[0], "neighbors": es[1:],
+                                              "origin": origin_selbst}
+                    if kein_dokument and len(es) == 1:
+                        rahmen["note"] = (
+                            "kein Dokument-Chunk: dieser Origin ist ein Sammeltopf ohne "
+                            "Reihenfolge — es gibt keine Nachbar-Abschnitte")
+                    return json.dumps(rahmen, ensure_ascii=False)
 
                 # Letzte Instanz: exakt auf der ausgelieferten Laenge messen.
                 return _kuerze_json(ausgabe, bau, budget_max, behalte_ersten=True)
@@ -1339,10 +1368,15 @@ class Fts5MemoryProvider:
                 rows = store.list_recent(limit=limit,
                                          scope=str(args.get("scope", "") or ""),
                                          skill=str(args.get("skill", "") or ""))
-                rows, used, omitted = _cap_rows(rows, budget_max)
+                rows, _budget, omitted = _cap_rows(rows, budget_max)
 
                 def bau_list(es: list[dict[str, Any]]) -> str:
-                    payload: dict[str, Any] = {"entries": es, "chars": used}
+                    # R14-P3: gleiche Einheit wie in search — Zeichen der Inhalte, nicht
+                    # der Budgetverbrauch inklusive JSON-Rahmen. Vorher hiessen zwei
+                    # Zahlen "chars" und bedeuteten Verschiedenes.
+                    payload: dict[str, Any] = {
+                        "entries": es,
+                        "chars": sum(len(e.get("content", "") or "") for e in es)}
                     if omitted:
                         payload["omitted"] = omitted
                     return json.dumps(payload, ensure_ascii=False)

@@ -413,12 +413,21 @@ def main() -> int:
     if args.db != ":memory:":
         try:
             lock_fh = open(REINDEX_LOCK, "w")
+        except OSError as exc:
+            # R14-P3: Vorher galt JEDER OSError als "anderer Import laeuft" — auch ein
+            # fehlendes Schreibrecht auf ~/.hermes. Der Lauf endete still mit 2.
+            print(f"FEHLER: Lock-Datei nicht schreibbar ({REINDEX_LOCK}): {exc}")
+            return 1
+        try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             print(f"SKIP: anderer Import/Reindex laeuft bereits ({REINDEX_LOCK})")
-            if lock_fh is not None:
-                lock_fh.close()
+            lock_fh.close()
             return 2
+        except OSError as exc:
+            print(f"FEHLER: flock auf {REINDEX_LOCK}: {exc}")
+            lock_fh.close()
+            return 1
 
     store = Store(args.db)
     try:
@@ -432,6 +441,12 @@ def main() -> int:
               f"Stand {stats['last_indexed']}")
         for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1]):
             print(f"  {k:12s} {v}")
+        # R14-Hygiene: Sitzungs-Fakten laufen nach 90 Tagen ab (Entscheidung 02.12.);
+        # importierte Dokumente sind davon nie betroffen. Ohne Ausgabe, solange nichts
+        # faellig ist — der Stundenlauf soll nicht rauschen.
+        hyg = store.prune_session_fakten(90)
+        if hyg["session_fakten"] or hyg["meta_probe"]:
+            print(f"Hygiene: {hyg['session_fakten']} alte Sitzungs-Fakten entfernt")
     finally:
         # Ohne finally blieb bei einem Fehler (disk full, database is locked) die
         # WAL-Verbindung offen.

@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.38] — 2026-12-02
+
+**Welle 3 aus Bug-Hunt Runde 14: Tool-Semantik, P3-Paket und Datenhygiene.**
+
+- **R14-08 (P2): `context` lieferte fremde Fakten als Nachbarn.** `neighbors()` matchte nur
+  `origin`; die Sammeltöpfe `tool`/`memory-tool`/`session:`/`delegation:` sammeln aber
+  beliebige Fakten. Gemessen: ein Infra-Fakt bekam Shop- und Cron-Fakten als „Nachbarn".
+  Jetzt liefert ein Sammeltopf `neighbors: []` **plus** `note`, damit das nicht als
+  „Dokumentende" missverstanden wird. Echte Dokumente (skills/references) sind unberuehrt.
+  Wirkung live: 121 von 24.411 Zeilen (0,5 %).
+- **R14-09 (P2): `konflikt_inventur` zählte geschlossene Fassungen mit.** Der Filter fehlte
+  an vier Stellen (Zeilenliste, `duplikate_hash`, `by_source`, `session_origins`), nicht
+  nur an einer; `entries` ist jetzt die Zahl der gültigen Zeilen, `sources` die der Quellen.
+- **P3-Paket:**
+  - `max_chars=50` wurde von der Untergrenze 200 auf 200 hochgezogen — eine ausdrückliche
+    Angabe gilt jetzt (Deckel bleibt `toolMaxChars`).
+  - `snippetChars: 0` (= voller Chunk) wurde durch `or 400` zu 400.
+  - `chars` bedeutete in `search` Inhaltszeichen, in `list` Budgetverbrauch inkl. Rahmen;
+    jetzt in beiden die Inhaltslänge.
+  - `stats.by_source` ohne LIMIT schrieb 7.463 Zeichen (400 Quellen) — jetzt LIMIT 25
+    plus `sources` als Gesamtzahl.
+  - `neighbors()` einer geschlossenen Fassung war immer leer (Filter fest auf `''`); jetzt
+    die Chunks desselben Laufs (gleicher `valid_until`-Stempel).
+  - `forget()` liess `superseded_by`-Zeiger auf die gelöschte id stehen.
+  - Importer meldete ein Rechteproblem beim `open()` der Lock-Datei als „Import läuft";
+    `open` (exit 1) und `flock` (exit 2 bei BlockingIOError) sind getrennt.
+  - Unbekannter Tool-Name legte erst den Store an und meldete dessen Fehler; der Name wird
+    jetzt vorher geprüft.
+- **Datenhygiene:** `session:`/`delegation:`-Fakten laufen nach **90 Tagen** ab
+  (`prune_session_fakten`, läuft im Importer-Lauf; Entscheidung 02.12.2026). Importierte
+  Dokumente haben kein Ablaufdatum. Die Altlast `meta._probe` (kein Setzer im Code) fällt mit weg.
+
+Gemessen auf einer Kopie der Produktions-DB: 24.411 gültige Zeilen, davon 85 in
+Sitzungs-Origins (0,35 %) — die Retention greift heute bei keiner Zeile.
+
+
 ## [0.1.37] — 2026-12-02
 
 **Welle 2 aus Bug-Hunt Runde 14: der Origin ist die Einheit, nicht die Quelle.**
