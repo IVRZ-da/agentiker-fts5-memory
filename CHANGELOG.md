@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.35] — 2026-12-02
+
+**Diagnose: `tools/wal_ursache.py --labor` misst wieder den Auslöser.**
+
+Seit 0.1.33 heilt der Halter den WAL-Verlust beim naechsten `_connect()`. Das Labor
+wertete „kein `disk I/O error` beim Halter" als „Kandidat widerlegt" — und widerlegte
+damit jeden Kandidaten, auch `wal_datei_unlink`. Es misst jetzt den **WAL-Inode vor/nach**
+dem Kandidaten (geloescht/ersetzt) und protokolliert den Halter-Fehler nur noch als Folge.
+
+Ergebnis: `wal_datei_unlink` bestaetigt (Inode -> None), die uebrigen Kandidaten sauber
+widerlegt. Die Grenze steht im Docstring: Ein AKTIVER Halter verhindert das Loeschen beim
+Schliessen — `connect_close` wirkt live nur, wenn die WAL-Verbindung des Halters schon tot
+ist (R13-09, 02.12.2026).
+
+**Tooling:** `pytest-cov` 7.1.0 in der Hermes-venv nachgezogen. Das Plan-Review-Gate kann
+die Coverage damit selbst messen, ohne Umweg ueber `/usr/bin/python3`.
+
+
 ## [0.1.34] — 2026-12-02
 
 **R13-09 (P1, live aufgetreten): ein zweiter Store auf der Live-DB macht den laufenden

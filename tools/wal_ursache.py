@@ -7,8 +7,15 @@ Verfahren je Kandidat:
 2. Kindprozess A oeffnet den Store, haelt ihn und schreibt alle 0,3 s ``stats()``.
 3. Der Elternprozess fuehrt EINEN Kandidaten aus (checkpoint, journal_mode-Wechsel,
    Fremd-Store, VACUUM, unlink).
-4. A protokolliert jeden Fehler. Tritt nach dem Kandidaten ``disk I/O error`` auf, ist
-   der Kandidat bestaetigt — und nur dann.
+4. Erfolgskriterium ist der **WAL-Inode** vor/nach dem Kandidaten: verschwindet er oder
+   wechselt er, hat der Kandidat die WAL geloescht oder ersetzt. Der Halter-Fehler
+   (``disk I/O error``) wird zusaetzlich protokolliert, ist aber seit 0.1.33 kein Beweis
+   mehr — der Store erkennt den Inode-Wechsel und heilt sich beim naechsten ``_connect``.
+
+Grenze des Labors: Ein AKTIVER Halter verhindert, dass SQLite die WAL beim Schliessen
+loescht. Der reale Ausfall (R13-09, 02.12.2026) war ein Halter, dessen WAL-Verbindung
+schon tot war — dann loescht der naechste Schliessende die neue WAL. ``connect_close``
+wird deshalb hier widerlegt, obwohl es live gewirkt hat.
 
 Aufruf:  python3 tools/wal_ursache.py --labor [--keep]
          python3 tools/wal_ursache.py --inventur
@@ -36,6 +43,14 @@ KANDIDATEN = [
     "vacuum",
     "wal_datei_unlink",
 ]
+
+
+def _wal_inode(db: str) -> int | None:
+    """Inode der -wal, oder None wenn sie fehlt. Das Erfolgskriterium des Labors."""
+    try:
+        return os.stat(db + "-wal").st_ino
+    except OSError:
+        return None
 
 
 def _halter(db: str, dauer: float, logpfad: str) -> None:
@@ -114,27 +129,38 @@ def labor(keep: bool = False) -> int:
         log = os.path.join(tmp, f"halter-{name}.log")
         proc = subprocess.Popen([sys.executable, __file__, "--_halter", db, "7", log])
         time.sleep(2.0)                       # Halter muss stehen und schreiben
+        vor = _wal_inode(db)
         try:
             beschreibung = _kandidat(name, db)
         except Exception as exc:  # noqa: BLE001
             beschreibung = f"Kandidat selbst scheiterte: {type(exc).__name__}: {exc}"
+        nach = _wal_inode(db)
         time.sleep(2.5)                       # Vorfall beobachten
         proc.terminate()
         proc.wait(timeout=10)
         zeilen = open(log, encoding="utf-8").read().splitlines()
         fehler = [z for z in zeilen if z.startswith("FEHLER")]
         ok_vorher = any(z.startswith("OK") for z in zeilen)
-        bestaetigt = bool(fehler) and ok_vorher
+        # Zwei getrennte Signale: hat der Kandidat die WAL entfernt/ersetzt (die Ursache),
+        # und ist der Halter dadurch blind geworden (die Folge)? Seit 0.1.33 heilt der
+        # Halter — die Folge bleibt aus, die Ursache ist trotzdem messbar.
+        wal_weg = vor is not None and nach != vor
+        bestaetigt = wal_weg or (bool(fehler) and ok_vorher)
         ergebnis[name] = {"beschreibung": beschreibung, "fehler": fehler[:2],
-                          "bestaetigt": bestaetigt}
+                          "bestaetigt": bestaetigt, "wal_weg": wal_weg,
+                          "wal_vorher": vor, "wal_nachher": nach}
         print(f"{'KANDIDAT BESTAETIGT' if bestaetigt else 'KANDIDAT widerlegt  '}  {name}")
         print(f"    {beschreibung}")
+        print(f"    WAL-Inode: {vor} -> {nach}"
+              + ("   (geloescht/ersetzt)" if wal_weg else "   (unveraendert)"))
         if fehler:
             print(f"    Halter: {fehler[0][:110]}")
 
     print()
-    treffer = [k for k, v in ergebnis.items() if v["bestaetigt"]]
-    print("Bestaetigt:", treffer or "keiner — die WAL-Loeschung kommt nicht aus diesen Operationen")
+    geloescht = [k for k, v in ergebnis.items() if v["wal_weg"]]
+    blind = [k for k, v in ergebnis.items() if v["fehler"]]
+    print("WAL geloescht/ersetzt:", geloescht or "keiner")
+    print("Halter blind geworden:", blind or "keiner")
     if keep:
         print("Labor-Verzeichnis behalten:", tmp)
     else:
