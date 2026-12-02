@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.39] — 2026-12-02
+
+**Welle 1 aus Bug-Hunt Runde 15: die zwei P2.**
+
+- **R15-01 (P2): `readOnly` war über config.yaml nicht erreichbar.** `_load_settings`
+  übernimmt nur Keys, die in `DEFAULTS` stehen (`if key not in cfg: continue`); `readOnly`
+  stand dort nicht, `_store_instance()` las den Key aber
+  (`bool(settings.get("readOnly"))` → immer `False`). Ein `memory.fts5Memory.readOnly: true`
+  wurde still ignoriert, obwohl 0.1.36 „`provider` kennt `readOnly`" versprach. Jetzt mit
+  Default `False` in `DEFAULTS`; die Typkonvertierung liest auch `"false"`/`"no"` als `False`.
+  Damit ist der read-only-Pfad (`mode=ro`, keine Schema-Init, kein WAL-Besitz-Check)
+  tatsächlich nutzbar — `add`/`forget` antworten dann ehrlich mit
+  „attempt to write a readonly database".
+- **R15-02 (P2): `stats()` meldete 15 Skills, auch wenn 174 existierten.** `by_skill` und
+  `by_scope` sind auf 15 gekappt (Budget), aber die Gesamtzahl stand nirgends daneben — nur
+  `by_source` hatte seit 0.1.38 ein `sources`-Feld. `verify.sh` druckte
+  `len(stats['by_skill'])` als Bestand, ein halb importierter Baum sah wie ein vollständiger
+  aus. Neu: `skills_gesamt` und `scopes_gesamt` (gleiche Basis wie die Listen:
+  `valid_until=''`, leere Werte zählen nicht). `verify.sh` zeigt beide Gesamtzahlen und
+  nennt die Zeilenzahl für `scope='references'` getrennt.
+
+Live gemessen auf einer Kopie (`live_kopie.db`): 174 Skills, 210 Scopes, `stats`-JSON
+1.175 Zeichen — die zwei Felder kosten 21 Zeichen, das Tool-Budget bleibt.
+
+Tests: 10 neue in `tests/test_runde15_config_stats.py` (DEFAULTS-Key, Config-Lesen inkl.
+String-Bools, readOnly-Provider schreibt nicht, Gesamtzahlen mit geschlossenen Fassungen,
+leere Werte, Tool-Budget, verify.sh-Format).
+
+
 ## [0.1.38] — 2026-12-02
 
 **Welle 3 aus Bug-Hunt Runde 14: Tool-Semantik, P3-Paket und Datenhygiene.**

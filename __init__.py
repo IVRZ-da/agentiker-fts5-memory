@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.38"
+PLUGIN_VERSION = "0.1.39"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -31,6 +31,12 @@ TOOL_ORIGIN = "memory-tool"
 
 DEFAULTS = {
     "enabled": True,
+    # R15-01: Nur lesende Instanz (mode=ro, keine Schema-Init, keine Migration, kein
+    # WAL-Besitz-Check). Muss hier stehen, sonst verwirft _load_settings den Key
+    # ("if key not in cfg: continue") und readOnly ist ueber config.yaml wirkungslos.
+    # Werkzeuge, die schreiben (add/forget), antworten dann mit "attempt to write a
+    # readonly database".
+    "readOnly": False,
     # Gemessen am 01.12.2026 (tools/gate_messung.py, 40 positive Gold-Fragen):
     # 400 Tokens / 400 Zeichen Snippet = 85,0 % Recall bei 342 Tokens/Turn.
     # 350 / 250 = 85,0 % bei 259 Tokens/Turn — gleicher Recall, 24 % weniger Kontext.

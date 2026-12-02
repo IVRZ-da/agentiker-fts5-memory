@@ -2089,11 +2089,20 @@ class Store:
             # Historie, keine gueltigen Eintraege (R13-04: references 17444 statt 17367).
             "SELECT scope, COUNT(*) FROM entries WHERE scope<>'' AND valid_until='' "
             "GROUP BY scope ORDER BY 2 DESC LIMIT 15")}
+        # R15-02: Die Liste oben ist gekappt und sagt das nicht. Ohne Gesamtzahl las
+        # verify.sh daraus "Skills: 15" bei 175 vorhandenen Skills — ein halb
+        # importierter Bestand sah wie ein vollstaendiger aus.
+        scopes_gesamt = conn.execute(
+            "SELECT COUNT(DISTINCT scope) FROM entries WHERE scope<>'' AND valid_until=''"
+        ).fetchone()[0]
         by_skill = {r[0]: r[1] for r in conn.execute(
             # valid_until='' wie bei by_source: geschlossene Fassungen sind Historie,
             # keine gueltigen Eintraege (vorher 24.401 statt 24.241 gezaehlt).
             "SELECT skill, COUNT(*) FROM entries WHERE skill<>'' AND valid_until='' "
             "GROUP BY skill ORDER BY 2 DESC LIMIT 15")}
+        skills_gesamt = conn.execute(
+            "SELECT COUNT(DISTINCT skill) FROM entries WHERE skill<>'' AND valid_until=''"
+        ).fetchone()[0]
         newest = conn.execute("SELECT MAX(created_at) FROM entries").fetchone()[0] or ""
         # db_bytes = Hauptdatei + WAL. Im WAL-Modus liegt der aktuelle Bestand dort:
         # die Hauptdatei kann 4 KB zeigen, waehrend 1 MB im -wal steht (gemessen).
@@ -2102,7 +2111,12 @@ class Store:
         size = (stamp[1] + stamp[3]) if stamp else 0
         result = {"entries": total, "valid": total - superseded, "superseded": superseded,
                   "by_source": by_source, "by_scope": by_scope,
-                  "by_skill": by_skill, "sources": sources_gesamt, "db_path": self.db_path, "db_bytes": size,
+                  "by_skill": by_skill, "sources": sources_gesamt,
+                  # R15-02: by_scope/by_skill sind auf 15 gekappt (Budget). Die
+                  # Gesamtzahlen stehen daneben, sonst liest ein Aufrufer die Liste als
+                  # Bestand (verify.sh meldete "Skills: 15" bei 175).
+                  "scopes_gesamt": scopes_gesamt, "skills_gesamt": skills_gesamt,
+                  "db_path": self.db_path, "db_bytes": size,
                   "last_indexed": self.get_meta("last_index_run") or newest,
                   "newest_entry": newest}
         if stamp is not None:

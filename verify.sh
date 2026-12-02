@@ -71,8 +71,12 @@ try:
     ohne_skill = conn.execute("SELECT COUNT(*) FROM entries WHERE skill='' AND valid_until=''").fetchone()[0]
     print(f"   Eintraege    : {stats['entries']} (gueltig {stats['valid']}, geschlossen {stats['superseded']})")
     print(f"   Groesse      : {stats['db_bytes'] // 1024 // 1024} MB")
-    print("   Quellen      : " + ", ".join(f"{k} {v}" for k, v in sorted(stats['by_source'].items())))
-    print(f"   Skills       : {len(stats['by_skill'])} (scope='references': {refs}, ohne skill: {ohne_skill})")
+    print(f"   Quellen      : " + ", ".join(f"{k} {v}" for k, v in sorted(stats['by_source'].items()))
+          + f" ({stats.get('sources', len(stats['by_source']))} gesamt)")
+    # R15-02: by_skill/by_scope sind auf 15 gekappt — die Zahl daneben ist der Bestand.
+    print(f"   Skills       : {stats.get('skills_gesamt', len(stats['by_skill']))} "
+          f"(Scopes: {stats.get('scopes_gesamt', len(stats['by_scope']))}, "
+          f"Zeilen scope='references': {refs}, ohne skill: {ohne_skill})")
     print(f"   Letzter Index: {stats['last_indexed'] or 'nie'}")
     seiten = conn.execute("PRAGMA page_count").fetchone()[0]
     frei = conn.execute("PRAGMA freelist_count").fetchone()[0]
