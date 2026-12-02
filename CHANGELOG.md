@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.1.43] — 2026-12-02
+
+**Runde 16, Nachtrag 2: ABC-Vertrag und Setup-UI (R16-18).**
+
+- **R16-18 (P3): `Fts5MemoryProvider` erbte von `object`.** Der Memory-Collector
+  akzeptiert Duck-Typing, der allgemeine `PluginContext` nicht: er verwarf die
+  Registrierung mit „does not inherit from MemoryProvider", und `hermes memory setup`
+  bzw. das Dashboard konnten keine Felder anzeigen (`get_config_schema` fehlte, das ABC
+  hätte `[]` geliefert). Die Klasse leitet jetzt von `agent.memory_provider.MemoryProvider`
+  ab; standalone (direkter Import ohne Hermes-Prozess) fällt sie auf `object` zurück.
+- **Setup-UI:** `get_config_schema()` erzeugt die 13 Felder aus `DEFAULTS` (Typ,
+  Grenzen und Beschreibung aus `CONFIG_FELDER`) — ein neuer Schalter erscheint
+  automatisch im Schema. `read_config_fields()` liefert die effektiven Werte samt
+  `dbPath`-Platzhalter. `write_config_fields()` schreibt nur bekannte Keys nach
+  `memory.fts5Memory`, typisiert (`"true"` → `True`, `"500"` → `500`), löscht bei `None`
+  und wirft `ValueError` bei Unsinn (das Dashboard zeigt daraus ein 400).
+  `save_config()` (CLI-Pfad von `hermes memory setup`) delegiert dorthin.
+
+Grenze, bewusst: `read_config_fields()` liest den globalen Home; die Profil-Isolation
+der Werte hängt weiter an `HERMES_HOME`/`profileIsolation` und wird nicht pro Feld
+aufgelöst.
+
+Tests: 7 neue in `tests/test_runde18.py` (ABC-Erbe, Schema-Vollständigkeit gegen
+DEFAULTS, Feldform, Read/Write-Roundtrip, Müll-Abweisung, save_config-Delegation).
+Volle Suite: 600 grün.
+
+
 ## [0.1.42] — 2026-12-02
 
 **Runde 16, Nachtrag: Ablöse-Verweise (`superseded_by`) präzisiert.**

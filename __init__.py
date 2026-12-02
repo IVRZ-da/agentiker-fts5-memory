@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.42"
+PLUGIN_VERSION = "0.1.43"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -663,7 +663,43 @@ def _hermes_home() -> str:
     return os.path.abspath(os.path.dirname(os.path.dirname(DEFAULT_DB)))
 
 
-class Fts5MemoryProvider:
+# R16-18: Der Vertrag ist ein ABC. Ohne die Basis akzeptiert der allgemeine
+# PluginContext die Registrierung nicht ("does not inherit from MemoryProvider") und
+# `hermes memory setup`/das Dashboard sehen keine Felder. Standalone (direkter Import
+# des Plugins ohne Hermes-Prozess) faellt auf object zurueck.
+try:  # pragma: no cover - im Hermes-Prozess immer vorhanden
+    from agent.memory_provider import MemoryProvider as _MemoryProviderBasis
+except Exception:  # pragma: no cover - Standalone
+    _MemoryProviderBasis = object
+
+
+# Beschreibung und Eingabegrenzen der Setup-Felder (R16-18). Werte kommen aus DEFAULTS,
+# damit Schema und Laufzeit nicht auseinanderlaufen.
+CONFIG_FELDER: dict[str, tuple[str, dict[str, Any]]] = {
+    "enabled": ("Memory-Provider aktiv", {"type": "boolean"}),
+    "readOnly": ("Nur lesend oeffnen (mode=ro, keine Migration)", {"type": "boolean"}),
+    "prefetchTokens": ("Token-Budget des Prefetch pro Turn",
+                       {"type": "integer", "minimum": 0, "maximum": 4000, "step": 50}),
+    "maxHits": ("Treffer pro Turn im Prefetch",
+                {"type": "integer", "minimum": 1, "maximum": 20}),
+    "minScore": ("Relative Mindestqualitaet (0 = alles, 1 = nur der beste Treffer)",
+                 {"type": "number", "minimum": 0.0, "maximum": 1.0, "step": 0.05}),
+    "dbPath": ("Pfad zur SQLite-Datei", {"type": "text"}),
+    "snippetChars": ("Zeichen pro Treffer",
+                     {"type": "integer", "minimum": 0, "maximum": 4000, "step": 50}),
+    "toolMaxChars": ("Zeichenbudget einer Tool-Antwort",
+                     {"type": "integer", "minimum": 200, "maximum": 200000, "step": 100}),
+    "includeSources": ("Nur diese Quellen, Komma-Liste (leer = alle)", {"type": "text"}),
+    "answerTypeBoost": ("Treffer nach Antworttyp umsortieren", {"type": "boolean"}),
+    "queryNormalize": ("Anfragen normalisieren (System-Bloecke entfernen)",
+                       {"type": "boolean"}),
+    "profileIsolation": ("Profile getrennt halten", {"type": "boolean"}),
+    "queryLog": ("Anfragen protokollieren (Grundlage fuer den Miss-Report)",
+                 {"type": "boolean"}),
+}
+
+
+class Fts5MemoryProvider(_MemoryProviderBasis):
     """MemoryProvider-Implementierung. Haelt genau eine Store-Instanz pro Agent."""
 
     def __init__(self, settings: Optional[dict[str, Any]] = None):
@@ -687,6 +723,80 @@ class Fts5MemoryProvider:
     @property
     def name(self) -> str:
         return "fts5_memory"
+
+    # ------------------------------------------------------- Setup-UI (R16-18)
+    def get_config_schema(self) -> list[dict[str, Any]]:
+        """Felder fuer ``hermes memory setup`` und das Dashboard.
+
+        Quelle ist DEFAULTS: ein neuer Schalter erscheint automatisch im Schema, statt
+        in einer zweiten Liste vergessen zu werden. ``type``/``minimum``/``maximum``/
+        ``step`` kommen aus CONFIG_FELDER.
+        """
+        felder: list[dict[str, Any]] = []
+        for key, vorgabe in DEFAULTS.items():
+            text, grenzen = CONFIG_FELDER.get(key, (key, {}))
+            eintrag: dict[str, Any] = {"key": key, "description": text,
+                                       "default": vorgabe}
+            eintrag.update(grenzen)
+            felder.append(eintrag)
+        return felder
+
+    def read_config_fields(self, hermes_home: str) -> dict[str, Any]:
+        """Aktuelle Werte fuer die Setup-UI; ``placeholders`` zeigt den effektiven Pfad."""
+        werte = dict(_load_settings())
+        return {"values": werte, "placeholders": {"dbPath": werte.get("dbPath", DEFAULT_DB)}}
+
+    def write_config_fields(self, values: dict[str, Any], hermes_home: str) -> None:
+        """Schreibt die uebergebenen Felder nach ``memory.fts5Memory``.
+
+        Nur bekannte Keys; ``None`` loescht einen Key (zurueck auf den Default).
+        Ungueltige Werte loesen ``ValueError`` aus — der Host zeigt daraus ein 400,
+        statt eine kaputte Konfiguration zu speichern.
+        """
+        from hermes_cli.config import load_config
+        from hermes_cli.config import save_config as _save_config
+
+        cfg = load_config() or {}
+        if not isinstance(cfg.get("memory"), dict):
+            cfg["memory"] = {}
+        abschnitt = cfg["memory"].get("fts5Memory")
+        if not isinstance(abschnitt, dict):
+            abschnitt = cfg["memory"]["fts5Memory"] = {}
+        for key, wert in values.items():
+            if key not in DEFAULTS:
+                raise ValueError(f"unbekanntes Feld: {key}")
+            if wert is None:
+                abschnitt.pop(key, None)
+                continue
+            ziel = type(DEFAULTS[key])
+            if ziel is bool:
+                if isinstance(wert, str):
+                    klein = wert.strip().lower()
+                    if klein in ("1", "true", "yes", "on"):
+                        wert = True
+                    elif klein in ("0", "false", "no", "off"):
+                        wert = False
+                    else:
+                        raise ValueError(f"{key} muss true oder false sein, bekam {wert!r}")
+                abschnitt[key] = bool(wert)
+            elif ziel is int:
+                try:
+                    abschnitt[key] = int(wert)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from exc
+            elif ziel is float:
+                try:
+                    abschnitt[key] = float(wert)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} muss eine Zahl sein, bekam {wert!r}") from exc
+            else:
+                abschnitt[key] = str(wert)
+        _save_config(cfg)
+
+    def save_config(self, values: dict[str, Any], hermes_home: str = "") -> None:
+        """CLI-Pfad von ``hermes memory setup``: gleiche Semantik wie die UI."""
+        self.write_config_fields(values, hermes_home)
 
     def is_available(self) -> bool:
         if not self._settings.get("enabled", True):
