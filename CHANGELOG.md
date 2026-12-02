@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.1.32] — 2026-12-02
+
+**Die drei verbliebenen P3 aus Runde 12.**
+
+### Origins mit nur geschlossenen Zeilen wurden nie geräumt
+
+Die Kandidatenliste für `purge_missing_origins` kam aus `SELECT DISTINCT origin …
+AND valid_until=''`. Ein Origin, dessen Datei geschrumpft ist (alle Chunks geschlossen),
+hat keine gültige Zeile mehr — er war damit **unsichtbar** und konnte nie geprüft werden.
+
+**Fix:** Kandidaten sind jetzt alle Origins; `MAX(valid_until='')` entscheidet nur noch
+über die Anteilsprüfung, nicht über die Kandidatur.
+
+Dabei fiel ein zweiter Fall derselben Klasse auf: beide Filter kannten `source='manual'`
+nicht — und das ist die **Vorgabe** von `_rows_for`/`add()`. Ein so gespeicherter Origin
+war für `purge` ebenfalls unsichtbar. Jetzt in beiden Queries enthalten.
+
+### `prune_superseded` ohne DST-Puffer
+
+Zeitstempel sind Lokalzeit (`time.strftime` ohne `gmtime`, wie überall im Store). Lokale
+ISO-Strings sind über eine Zeitumstellung **nicht monoton**: zweimal „02:30" liegen eine
+Stunde auseinander. Die Grenze liegt jetzt eine Stunde früher (`- 3600`).
+
+Die Richtung ist der Punkt: Eine *spätere* Grenze würde Fassungen löschen, die noch
+innerhalb von `max_days` liegen — bei 90 Tagen ist eine Stunde Mehrbestand irrelevant,
+eine Stunde zu früh gelöscht ist Datenverlust. Mein erster Anlauf hatte `+ 3600` und
+damit genau den falschen Weg; der Test mit einer 24,5 h alten Fassung hat es gezeigt.
+
+### `log_query` konnte den Turn-Pfad beenden
+
+Die Methode trug `@_heilt_io_fehler`, warf aber weiter, wenn das Schreiben scheiterte
+(fehlende `query_log`-Tabelle in einer alten DB, `database is locked` nach dem Retry).
+Ein Logeintrag ist nie wichtiger als die Suche: jetzt internes `try/except` und kein
+Dekorator — der Retry hätte den Fehler nur ein zweites Mal geworfen.
+
+### Messung
+
+Neue Datei `tests/test_runde12.py` (5 Tests): geschlossene Origins werden geräumt,
+vorhandene verschont, DST-Grenzfall hält, Log-Pfad wirft nicht und schreibt im
+gesunden Zustand. Suite grün, ruff clean.
+
+
 ## [0.1.31] — 2026-12-02
 
 **Bug-Hunt Runde 12: Integrität, Diagnose, Gedächtnis-Konsistenz.**

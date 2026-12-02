@@ -1347,16 +1347,29 @@ class Store:
             p = _origin_pfad(k, home_tag, basis)
             if p is not None:
                 bekannt.add(p)
-        # Nur gueltige Zeilen zaehlen: die Anteilspruefung soll den DURCHSUCHBAREN Bestand
-        # bewerten. Mit geschlossenen Fassungen (0.1.21) wuerde ein Origin, dessen Datei
-        # verschwunden ist, sonst ewig als "bekannt" gelten und nie aufgeraeumt.
-        known = [row[0] for row in conn.execute(
-            "SELECT DISTINCT origin FROM entries WHERE source IN "
-            "('memory','user','skill','reference') AND valid_until=''")]
+        # Kandidaten sind ALLE Origins, nicht nur die mit gueltiger Zeile. Sonst bleibt
+        # ein Origin, dessen Datei geschrumpft ist (alle Chunks geschlossen), fuer immer
+        # stehen: er taucht weder in `known` noch in `pfade` auf und wird deshalb nie
+        # geprueft (gemessen 01.12.2026: solche Origins wuchsen unbegrenzt weiter).
+        # `MAX(valid_until='')` = 1, sobald mindestens eine offene Zeile existiert —
+        # dieses Flag entscheidet nur ueber die Anteilspruefung, nicht ueber die Kandidatur.
+        # 'manual' gehoert dazu: _rows_for und add() setzen diese Quelle als Vorgabe, und
+        # ohne sie war ein so gespeicherter Origin fuer purge unsichtbar (gemessen 02.12.2026).
+        alle: dict[str, bool] = {}
+        for origin, offen in conn.execute(
+                "SELECT origin, MAX(valid_until='') FROM entries WHERE source IN "
+                "('memory','user','skill','reference','manual') GROUP BY origin"):
+            if origin:
+                alle[origin] = bool(offen)
         # Origin -> Vergleichspfad, aber nur fuer Origins des EIGENEN Homes. Fremde Homes
         # (getaggte Profil-Origins in einem Default-Lauf) bekommen None: sie werden
         # weder geloescht noch in der Anteilspruefung mitgezaehlt (R9-1/R9-2).
-        pfade = {o: _origin_pfad(o, home_tag, basis) for o in known if o}
+        pfade = {o: _origin_pfad(o, home_tag, basis) for o in alle}
+        # Anteilspruefung nur ueber Origins mit gueltiger Zeile: geschlossene Fassungen
+        # sind Historie, kein Bestand, den ein Lauf gesehen haben muesste. Ohne diese
+        # Einschraenkung sank der Anteil mit jeder geschlossenen Fassung und eine
+        # gesunde Wurzel wurde verdaechtig.
+        gueltig = {o for o, offen in alle.items() if offen}
         # Anteilspruefung gegen Massenloeschung. Der leer-Guard oben greift nur bei
         # EXAKT null Quellen einer Wurzel; ein halb restaurierter Baum mit einem
         # einzigen Skill besteht ihn (gemessen: 1 von 231 Skills -> deleted=23.927).
@@ -1367,8 +1380,8 @@ class Store:
         # Origins noch in keep, ist der LAUF verdaechtig, nicht der Bestand.
         verdaechtig: list[tuple[str, int, int, float]] = []
         for w in wurzeln:
-            drin = [p for p in pfade.values()
-                    if p is not None and _unter_pfad_norm(p, w)]
+            drin = [p for o in gueltig
+                    if (p := pfade.get(o)) is not None and _unter_pfad_norm(p, w)]
             if len(drin) < MIN_BESTAND_FUER_ANTEIL:
                 continue
             bleibt = sum(1 for p in drin if p in bekannt)
@@ -1404,7 +1417,7 @@ class Store:
             for origin in weg:
                 deleted += conn.execute(
                     "DELETE FROM entries WHERE origin=? AND source IN "
-                    "('memory','user','skill','reference')", (origin,)).rowcount
+                    "('memory','user','skill','reference','manual')", (origin,)).rowcount
         return deleted
 
     def optimize(self, vacuum_freelist_pct: float = 15.0) -> dict[str, Any]:
@@ -1576,26 +1589,36 @@ class Store:
         hoechstens QUERY_LOG_MAX_ROWS Zeilen (~0,05 ms). Der Rollover laeuft exakt bei
         jedem Insert — eine Modulo-Pruefung liesse die Tabelle bis zu 100 Zeilen
         darueber hinaus wachsen. Fehler duerfen die Suche nie brechen.
+
+        Deshalb KEIN ``_heilt_io_fehler``: der Dekorator wuerde den IO-Fehler nach einem
+        Verbindungswechsel erneut werfen, und ein fehlendes query_log (alte DB) haette
+        den Turn-Pfad mit einer Ausnahme beendet. Ein Logeintrag ist nie wichtiger als
+        die Suche (gemessen 01.12.2026: Fehler riss das Query-Log ab, statt still zu
+        enden).
         """
         text = (query or "").strip()[:self.QUERY_LOG_MAX_CHARS]
         if not text:
             return
-        conn = self._connect()
-        cur = conn.execute(
-            "INSERT INTO query_log(created_at, channel, query, hits, best_score, session_id) "
-            "VALUES(?,?,?,?,?,?)",
-            (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
-             float(best_score), session_id or ""))
-        conn.commit()
-        neue_id = cur.lastrowid or 0
-        # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet ~0,05 ms und
-        # haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung waechst sie um bis zu
-        # 100 Zeilen ueber die Grenze hinaus.
-        anzahl = conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0]
-        if anzahl > self.query_log_max_rows:
-            conn.execute("DELETE FROM query_log WHERE id <= ?",
-                         (neue_id - self.query_log_max_rows,))
+        try:
+            conn = self._connect()
+            cur = conn.execute(
+                "INSERT INTO query_log(created_at, channel, query, hits, best_score, session_id) "
+                "VALUES(?,?,?,?,?,?)",
+                (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
+                 float(best_score), session_id or ""))
             conn.commit()
+            neue_id = cur.lastrowid or 0
+            # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet ~0,05 ms
+            # und haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung waechst sie
+            # um bis zu 100 Zeilen ueber die Grenze hinaus.
+            anzahl = conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0]
+            if anzahl > self.query_log_max_rows:
+                conn.execute("DELETE FROM query_log WHERE id <= ?",
+                             (neue_id - self.query_log_max_rows,))
+                conn.commit()
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            logger.debug("fts5_memory: query_log nicht geschrieben (%s: %s)",
+                         type(exc).__name__, exc)
 
     def query_log(self, limit: int = 20, days: int = 30,
                   misses_only: bool = False,
@@ -1860,8 +1883,14 @@ class Store:
         """
         if int(max_days) <= 0:
             return 0
+        # Zeitstempel sind Lokalzeit (time.strftime ohne gmtime — wie ueberall im Store).
+        # Lokale ISO-Strings sind ueber eine Zeitumstellung NICHT monoton: zweimal
+        # "02:30" liegen eine Stunde auseinander. Die Grenze muss deshalb eine Stunde
+        # FRUEHER liegen (-3600), nicht spaeter: eine spaetere Grenze wuerde Fassungen
+        # loeschen, die noch keine max_days alt sind. Bei 90 Tagen Aufbewahrung ist eine
+        # Stunde Mehrbestand irrelevant, eine Stunde zu frueh geloescht ist Datenverlust.
         grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
-                               time.localtime(time.time() - int(max_days) * 86400))
+                               time.localtime(time.time() - int(max_days) * 86400 - 3600))
         conn = self._connect()
         cur = conn.execute(
             "DELETE FROM entries WHERE valid_until<>'' AND valid_until < ?", (grenze,))
