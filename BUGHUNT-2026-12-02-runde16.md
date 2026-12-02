@@ -37,7 +37,7 @@ Ausgangsstand: b99deb9 (R15-Basis), Arbeitskopie sauber, 568 Tests grün.
 | R16-15 | P3 | `import_all` meldete reparierte tote Verweise nicht | gefixt |
 | R16-16 | P3 | `superseded_by` verlinkt ersatzlos verschwundene Chunks | gefixt (0.1.42) |
 | R16-17 | P3 | Rollback A→B→A lässt B ohne Ablöse-Zeiger | gefixt (0.1.42) |
-| R16-18 | P3 | Provider erbt nicht von `MemoryProvider` → kein `get_config_schema` | offen (Umbau) |
+| R16-18 | P3 | Provider erbt nicht von `MemoryProvider` → kein `get_config_schema` | gefixt (0.1.43) |
 
 ## Nicht bestätigt (verworfen)
 
@@ -73,10 +73,22 @@ entries 24.701 / gültig 24.515      0 doppelte (origin,position)
 R16-16 und R16-17 sind im Nachtrag gefixt (Commit 8d6eaf9): Das Link-UPDATE läuft über
 die in diesem Lauf tatsächlich geschlossenen Hashes statt über die Position, der
 `zurueck`-Zweig verlinkt die reaktivierte Fassung. Helfer `_verlinke_abgeloeste()` statt
-zweier Kopien des UPDATEs. 5 Tests in `tests/test_runde17.py`. Offen bleibt nur R16-18
-(Provider-ABC/`get_config_schema`).
+zweier Kopien des UPDATEs. 5 Tests in `tests/test_runde17.py`. R16-18 folgt in 0.1.43
+(siehe Nachtrag 2).
+
+## Nachtrag 2 — 0.1.43
+
+R16-18 ist geschlossen: `Fts5MemoryProvider` erbt von `agent.memory_provider.MemoryProvider`
+(Standalone-Fallback `object`), `get_config_schema()` liefert die 13 Felder aus `DEFAULTS`
+plus `CONFIG_FELDER` (Typ, Grenzen, Beschreibung), `read_config_fields()` die effektiven
+Werte, `write_config_fields()` typisiert/löscht/weist Müll mit `ValueError` ab,
+`save_config()` delegiert. Host-Ladepfad geprüft:
+`plugins.memory.load_memory_provider("fts5_memory")` liefert den Provider mit 13 Feldern.
+7 Tests in `tests/test_runde18.py`.
+
+Damit ist Runde 16 vollständig abgearbeitet: 18 Befunde, 18 gefixt, 0 offen.
 
 ## Gates
 
-pytest 593 grün · Coverage 96 % (Gate 90) · Ruff „All checks passed" ·
+pytest 600 grün · Coverage 95,62 % (Gate 90) · Ruff „All checks passed" ·
 `verify.sh` Exit 0 (Provider aktiv, Index < 24 h, Tool-Antwort < 6000 Zeichen).
