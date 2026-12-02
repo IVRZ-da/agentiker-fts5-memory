@@ -62,10 +62,17 @@ def test_r14_06_add_bleibt_idempotent_bei_offener_zeile(tmp_path):
 
 
 def test_r14_06_add_many_reaktiviert(tmp_path):
+    """R16-01: reaktiviert, solange an der Position keine gueltige Fassung steht.
+
+    Der alte Ablauf (_schliesse mit Ersatztext) hinterlaesst eine gueltige Fassung an
+    derselben Position; dort ist Reaktivieren der R15-03-Fall (zwei Antworten) und
+    wird seit 0.1.41 unterlassen — siehe test_runde16.py.
+    """
     db = os.path.join(str(tmp_path), "m.db")
     st = Store(db)
     st.add_many([{"content": "ZZOLD", "origin": "datei/z.md"}])
-    _schliesse(st, "datei/z.md", "ZZNEW")
+    st._connect().execute("UPDATE entries SET valid_until='2020-01-01T00:00:00'")
+    st._connect().commit()
     assert st.search("ZZOLD") == []
 
     st.add_many([{"content": "ZZOLD", "origin": "datei/z.md"}])

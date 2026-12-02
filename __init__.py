@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.40"
+PLUGIN_VERSION = "0.1.41"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -332,39 +332,45 @@ def _messages_text(messages: Any) -> str:
 def _load_settings() -> dict[str, Any]:
     """Liest memory.fts5Memory aus config.yaml; jeder Fehler faellt auf Defaults zurueck."""
     cfg = dict(DEFAULTS)
+    # R16-05: Das aeussere try umfasst nur noch das LADEN der Datei. Vorher lag die
+    # Optionsschleife darin: ein einziger unkonvertierbarer Wert (YAML .inf/.nan ist
+    # legal, int(inf) wirft OverflowError, das per-Key-except fing nur TypeError/
+    # ValueError) brach die Schleife still ab — readOnly und dbPath blieben auf Default,
+    # ohne WARNUNG.
     try:
         from hermes_cli.config import load_config_readonly
 
         raw = load_config_readonly() or {}
         section = (raw.get("memory") or {}).get("fts5Memory") or {}
-        if isinstance(section, dict):
-            for key, value in section.items():
-                if key not in cfg or value is None:
-                    continue
-                if key == "dbPath" and not isinstance(value, str):
-                    # type(str)(123) machte daraus "123" und legte eine DB im CWD an.
-                    logger.warning("fts5_memory: dbPath=%r ignoriert (kein String)", value)
-                    continue
-                ziel = type(DEFAULTS[key])
-                try:
-                    if ziel is bool:
-                        # YAML liefert echte Bools; ein handgeschriebener String ist
-                        # trotzdem als solcher gemeint.
-                        if isinstance(value, bool):
-                            cfg[key] = value
-                        elif str(value).strip().lower() in ("1", "true", "yes", "on"):
-                            cfg[key] = True
-                        elif str(value).strip().lower() in ("0", "false", "no", "off"):
-                            cfg[key] = False
-                    else:
-                        cfg[key] = ziel(value)
-                except (TypeError, ValueError):
-                    # Ungeprueft uebernommen hiess: prefetchTokens: "400 Tokens" liess
-                    # prefetch() in JEDEM Turn mit ValueError abbrechen (die Konvertierung
-                    # stand dort ausserhalb des try). Erwartet wird der Typ des Defaults.
-                    logger.warning("fts5_memory: %s=%r ignoriert (falscher Typ)", key, value)
     except Exception:  # Konfiguration ist optional
-        pass
+        section = {}
+    if isinstance(section, dict):
+        for key, value in section.items():
+            if key not in cfg or value is None:
+                continue
+            if key == "dbPath" and not isinstance(value, str):
+                # type(str)(123) machte daraus "123" und legte eine DB im CWD an.
+                logger.warning("fts5_memory: dbPath=%r ignoriert (kein String)", value)
+                continue
+            ziel = type(DEFAULTS[key])
+            try:
+                if ziel is bool:
+                    # YAML liefert echte Bools; ein handgeschriebener String ist
+                    # trotzdem als solcher gemeint.
+                    if isinstance(value, bool):
+                        cfg[key] = value
+                    elif str(value).strip().lower() in ("1", "true", "yes", "on"):
+                        cfg[key] = True
+                    elif str(value).strip().lower() in ("0", "false", "no", "off"):
+                        cfg[key] = False
+                else:
+                    cfg[key] = ziel(value)
+            except (TypeError, ValueError, ArithmeticError):
+                # Ungeprueft uebernommen hiess: prefetchTokens: "400 Tokens" liess
+                # prefetch() in JEDEM Turn mit ValueError abbrechen (die Konvertierung
+                # stand dort ausserhalb des try). Erwartet wird der Typ des Defaults.
+                # ArithmeticError faengt OverflowError fuer .inf/.nan.
+                logger.warning("fts5_memory: %s=%r ignoriert (falscher Typ)", key, value)
     # Umgebung ueberschreibt Config (praktisch fuer Tests)
     for key, env in (("dbPath", "FTS5_MEMORY_DB"), ("prefetchTokens", "FTS5_MEMORY_TOKENS"),
                      ("maxHits", "FTS5_MEMORY_MAX_HITS")):
@@ -877,15 +883,28 @@ class Fts5MemoryProvider:
 
     # ------------------------------------------------------------- Prompt-Teil
     def system_prompt_block(self) -> str:
-        """Bewusst klein: laeuft in jedem Turn mit."""
+        """Bewusst klein: wird beim Bau des System-Prompts einmal je Session gerufen."""
+        fehler = ""
+        total = 0
         try:
             store = self._store_instance()
-            total = store.stats()["entries"]
-        except Exception:
-            store, total = None, 0
+        except Exception as exc:
+            store = None
+            fehler = f"{type(exc).__name__}: {exc}"
+        if store is not None:
+            try:
+                total = store.stats()["entries"]
+            except Exception as exc:
+                # R16-09: Frueher setzte dieser Zweig `store = None`; danach griff
+                # `if not total: return ""` und der GESTOERT-Zweig darunter war
+                # unerreichbar. Ein Diagnosefehler ist kein leerer Store.
+                fehler = f"{type(exc).__name__}: {exc}"
         if self._store_fehler:
             return (f"FTS5-Memory AUSGEFALLEN ({self._store_fehler}). Es wird nichts "
                     f"gesucht — Fakten anders pruefen.")
+        if fehler:
+            return (f"FTS5-Memory GESTOERT ({fehler}). Treffer der Suche sind "
+                    f"unzuverlaessig — Fakten anders pruefen.")
         if store is not None and store.last_error:
             # Ein gestoerter Index ist kein "nichts gespeichert". Ohne diesen Hinweis sieht
             # eine leere Suche fuer den Agenten aus wie "dazu ist nichts bekannt" — er raet
@@ -906,14 +925,19 @@ class Fts5MemoryProvider:
         # Alle Settings-Konvertierungen in EINEM try: vorher standen prefetchTokens und
         # minScore ausserhalb, ein YAML-Wert wie "400 Tokens" warf damit ValueError in
         # jedem Turn — entgegen dem Vertrag "Hooks duerfen den Turn nie brechen".
+        # R16-07: Vorgabe VOR dem try, damit der Ausfall-Banner auch dann ein Budget
+        # hat, wenn schon die erste Konvertierung scheitert.
+        budget_tokens = int(DEFAULTS["prefetchTokens"])
         try:
-            budget_tokens = int(self._settings.get("prefetchTokens", 400))
+            budget_tokens = int(self._settings.get("prefetchTokens", DEFAULTS["prefetchTokens"]))
             limit = int(self._settings.get("maxHits", 4))
             min_score = float(self._settings.get("minScore", 0.0) or 0.0)
-            snippet = int(self._settings.get("snippetChars", 400))
-        except (TypeError, ValueError) as exc:
+            snippet = int(self._settings.get("snippetChars", DEFAULTS["snippetChars"]))
+        except (TypeError, ValueError, ArithmeticError) as exc:
             logger.warning("fts5_memory: prefetch-Settings unbrauchbar (%s) — Defaults", exc)
-            budget_tokens, limit, min_score, snippet = 400, 4, 0.0, 400
+            budget_tokens = int(DEFAULTS["prefetchTokens"])
+            limit, min_score = 4, 0.0
+            snippet = int(DEFAULTS["snippetChars"])
         if budget_tokens <= 0:
             self._last_hits = 0
             return ""
@@ -951,14 +975,21 @@ class Fts5MemoryProvider:
         except Exception as exc:
             logger.debug("fts5_memory prefetch: %s", exc)
             self._last_hits = 0
-            if self._store_fehler:
-                # Ein Store, der sich nicht oeffnen laesst, ist der schlimmste Fall: es
-                # gibt keine Treffer und keinen last_error, an dem der Aufrufer es
-                # merken koennte. Der Banner kostet ~40 Tokens und nur im Ausfall.
-                return (f"<fts5-memory>GEDAECHTNIS AUSGEFALLEN: {self._store_fehler} — "
-                        f"der Store liess sich nicht oeffnen, es wird nichts gesucht. "
-                        f"Fakten anders pruefen.</fts5-memory>")
-            return ""
+            # R16-07: Auch ein Fehler aus dem LAZY Connect (readOnly auf fehlender,
+            # kaputter oder gesperrter DB) muss sichtbar sein. _store_fehler wird nur
+            # gesetzt, wenn schon der Konstruktor wirft; der haeufigere Fall entsteht
+            # erst bei search(). Vorher lief der Turn ohne Recall und ohne Hinweis,
+            # is_available() blieb True.
+            grund = str(self._store_fehler or f"{type(exc).__name__}: {exc}")
+            grund = grund.replace(os.path.expanduser("~"), "~")
+            rahmen = ("<fts5-memory>GEDAECHTNIS AUSGEFALLEN: {g} — es wird nichts "
+                      "gesucht. Fakten anders pruefen.</fts5-memory>")
+            # R16-08: Der Banner lief bisher am Budget vorbei (183 Zeichen bei
+            # prefetchTokens=40). Dieselbe Deckelung wie fuer Treffer.
+            platz = max(20, budget_tokens * 4 - (len(rahmen) - 2))
+            if len(grund) > platz:
+                grund = grund[:platz - 1] + "…"
+            return rahmen.format(g=grund)
         if store.last_error:
             # Gestoerter Index: eine leere Trefferliste heisst hier NICHT "nichts gespeichert".
             # Der Hinweis kostet ~25 Tokens und verhindert, dass der Agent auf einer
@@ -1119,7 +1150,8 @@ class Fts5MemoryProvider:
                     "skill": {"type": "string",
                               "description": "optional: nur ein Skill (auch dessen references)"},
                     "snippet": {"type": "integer",
-                                "description": "Zeichen pro Treffer (default 400, 0 = voller Chunk)"},
+                                "description": f"Zeichen pro Treffer (default "
+                                               f"{DEFAULTS['snippetChars']}, 0 = voller Chunk)"},
                     "max_chars": {"type": "integer",
                                   "description": "Gesamtbudget der Antwort (default 6000 Zeichen)"}},
                    ["query"]),
@@ -1129,7 +1161,8 @@ class Fts5MemoryProvider:
                    {"id": {"type": "integer", "description": "Treffer-ID aus der Suche"},
                     "span": {"type": "integer", "description": "Chunks davor/danach (1-5, default 1)"},
                     "snippet": {"type": "integer",
-                                "description": "Zeichen pro Chunk (default 400, 0 = voller Chunk)"}},
+                                "description": f"Zeichen pro Chunk (default "
+                                               f"{DEFAULTS['snippetChars']}, 0 = voller Chunk)"}},
                    ["id"]),
             schema("fts5_memory_add",
                    "Speichert einen Fakt idempotent im FTS5-Memory (Dedupe ueber Inhalts-Hash).",
@@ -1184,6 +1217,11 @@ class Fts5MemoryProvider:
             # meldete dann einen Store-Fehler ("database is locked") statt der
             # eigentlichen Ursache.
             return json.dumps({"error": f"unbekanntes Tool: {tool_name}"}, ensure_ascii=False)
+        # R16-11: Ein None/Liste/String als args loeste AttributeError aus und lieferte
+        # "'NoneType' object has no attribute 'get'" als Nutzerfehlertext.
+        if not isinstance(args, dict):
+            return json.dumps({"error": "args muss ein JSON-Objekt sein"},
+                              ensure_ascii=False)
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
@@ -1201,9 +1239,17 @@ class Fts5MemoryProvider:
                     sauber = normalize_query(query)
                     normalisiert = bool(sauber) and sauber != query.strip()
                     if not sauber:
-                        # Leere Anfrage und System-Block sind zwei verschiedene Ursachen.
-                        hinweis = ("query ist leer" if not query.strip()
-                                   else "Anfrage bestand nur aus einem System-Block")
+                        # R16-10: Leere Anfrage, zu kurze Anfrage und System-Block sind
+                        # drei verschiedene Ursachen. Vorher hiess jede nicht-leere
+                        # Anfrage unter MIN_QUERY_CHARS "System-Block" — auch 'IP'.
+                        rest = query.strip()
+                        if not rest:
+                            hinweis = "query ist leer"
+                        elif len(rest) < MIN_QUERY_CHARS:
+                            hinweis = (f"Anfrage zu kurz (mindestens {MIN_QUERY_CHARS} "
+                                       f"Zeichen)")
+                        else:
+                            hinweis = "Anfrage bestand nur aus einem System-Block"
                         return json.dumps({"results": [], "hint": hinweis},
                                           ensure_ascii=False)
                     query = sauber
@@ -1244,7 +1290,8 @@ class Fts5MemoryProvider:
                 # wieder 400. Nur ein FEHLENDER Wert ist der Default.
                 cfg_snippet = self._settings.get("snippetChars")
                 snippet_chars = max(0, self._int_arg(
-                    args, "snippet", 400 if cfg_snippet is None else int(cfg_snippet)))
+                    args, "snippet",
+                    DEFAULTS["snippetChars"] if cfg_snippet is None else int(cfg_snippet)))
                 budget_max = max(1, int(self._settings.get("toolMaxChars", 6000) or 6000))
                 # max_chars ist eine Obergrenze, keine Freikarte: gemessen lieferte
                 # max_chars=1e9 den kompletten Index in einem Ergebnis.
@@ -1298,7 +1345,8 @@ class Fts5MemoryProvider:
                 span = max(1, min(self._int_arg(args, "span", 1), 5))
                 cfg_snippet = self._settings.get("snippetChars")
                 snippet_chars = self._int_arg(
-                    args, "snippet", 400 if cfg_snippet is None else int(cfg_snippet))
+                    args, "snippet",
+                    DEFAULTS["snippetChars"] if cfg_snippet is None else int(cfg_snippet))
                 # span=5 x snippet=0 lieferte 6 Volltexte = 54.518 Zeichen (R6-9).
                 snippet_chars = max(0, min(snippet_chars, 4000))
                 selbst = store.get(entry_id)
@@ -1331,7 +1379,11 @@ class Fts5MemoryProvider:
                 # es keine Nachbarn — und das wird gesagt, statt eine leere Liste als
                 # "Dokumentende" missverstehen zu lassen.
                 origin_selbst = selbst.get("origin", "")
-                kein_dokument = store.ist_sammeltopf(origin_selbst)
+                # R16-12: Ein LEERER Origin ist genauso wenig ein Dokument wie ein
+                # Sammeltopf; ohne diese Bedingung fiel der Hinweis weg und die leere
+                # Nachbarliste las sich wie ein Dokumentende.
+                kein_dokument = (not origin_selbst
+                                 or store.ist_sammeltopf(origin_selbst))
 
                 def bau(es: list[dict[str, Any]]) -> str:
                     rahmen: dict[str, Any] = {"parent": es[0], "neighbors": es[1:],
@@ -1390,7 +1442,14 @@ class Fts5MemoryProvider:
                 return _kuerze_json(rows, bau_list, budget_max)
 
             if tool_name == "fts5_memory_forget":
-                ok = store.forget(self._int_arg(args, "id", 0))
+                entry_id = self._int_arg(args, "id", 0)
+                # R16-11: Ohne id wurde forget(0) aufgerufen und meldete
+                # {"deleted": false} — ununterscheidbar von "Eintrag existiert nicht";
+                # readOnly antwortete sogar mit einem Schreibfehler. context verlangt
+                # die id seit jeher explizit, forget jetzt auch.
+                if not entry_id:
+                    return json.dumps({"error": "id fehlt"}, ensure_ascii=False)
+                ok = store.forget(entry_id)
                 return json.dumps({"deleted": ok}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_stats":

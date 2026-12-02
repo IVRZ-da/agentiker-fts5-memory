@@ -175,10 +175,15 @@ def inventur() -> int:
     """Wer greift auf die DB zu? Aus Dateien und laufenden Prozessen, nicht aus dem Kopf."""
     print("== Zugreifer auf memory.db ==")
     try:
-        out = subprocess.run(["fuser", "-v", LIVE_DB], capture_output=True, text=True).stdout
+        # R16-13: ohne timeout blockierte ein haengendes fuser das Diagnose-Werkzeug
+        # unbegrenzt. Der Scan soll hoechstens ein paar Sekunden dauern.
+        out = subprocess.run(["fuser", "-v", LIVE_DB], capture_output=True, text=True,
+                             timeout=10).stdout
         print(out.strip() or "(fuser ohne Ergebnis)")
     except FileNotFoundError:
         print("(fuser fehlt)")
+    except subprocess.TimeoutExpired:
+        print("(fuser antwortet nicht — Zeitlimit 10 s)")
     print("\n== Prozesse mit offener memory.db ==")
     for pid in os.listdir("/proc"):
         if not pid.isdigit():

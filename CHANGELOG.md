@@ -1,5 +1,71 @@
 # Changelog
 
+## [0.1.41] — 2026-12-02
+
+**Bug-Hunt Runde 16: 4×P2, 10×P3 (Diff-Review der R15-Wellen, Mutations-Suite).**
+
+- **R16-01 (P2): `add_many()` reaktivierte geschlossene Dokument-Fassungen.** R15-03
+  hatte das nur in `add()` abgestellt; `add_many`/`_insert_rows` setzten weiterhin
+  `valid_until=''` ohne Blick auf die Position. Ergebnis: zwei gültige Fassungen
+  derselben Stelle, beide in `search`, das Schließdatum gelöscht, Rückgabe `0` obwohl
+  der Store sich änderte. Jetzt werden Zeilen übersprungen, deren Position noch eine
+  gültige Fassung hat; ohne Konkurrenz reaktiviert `add_many` unverändert (R14-06).
+- **R16-02 (P2): Zeiger auf Produktions-DB beim Reindex-Lock.** `REINDEX_LOCK` hing an
+  `dirname(DEFAULT_DB)`; ein Import in ein Profil oder eine tmp-DB serialisierte gegen
+  die Produktions-DB und endete dort ohne Schreibrecht still mit rc=2. Der Lock liegt
+  jetzt neben der Ziel-DB (`_lock_pfad(args.db)`), der Cron-Pfad bleibt gleich.
+- **R16-03 (P2): Lazy-Connect-Fehler blieben im Turn unsichtbar.** Bei `readOnly` wird
+  der Store erst beim ersten Query verbunden; `prefetch` baute den Ausfall-Banner aber
+  nur bei einem Fehler im Konstruktor. Eine fehlende oder kaputte DB lieferte `''`,
+  `is_available()` blieb `True`. Jetzt nennt der Banner jede gefangene Ausnahme und
+  hält das Token-Budget (R16-08: 183 → 160 Zeichen bei `prefetchTokens=40`).
+- **R16-05 (P2): Ein `OverflowError` in `_load_settings` verwarf die restliche Config.**
+  YAML `.inf`/`.nan` sind legal, `int(inf)` wirft `OverflowError`, das per-Key-`except`
+  fing nur `TypeError`/`ValueError` — das äußere `except` brach die Optionsschleife ab.
+  `readOnly` und `dbPath` blieben still auf Default. Jetzt fängt der Key `ArithmeticError`,
+  das äußere `try` umfasst nur noch das Laden der Datei.
+- **R16-04 (P2, Testsuite): Mutations-Kill-Quote 50 %.** 18 Mutanten, 9 überlebten:
+  FTS-Delete-Trigger als No-op, `prune_superseded(0)`, `BEGIN IMMEDIATE` → `BEGIN`,
+  Backup-Zeilenzahl, `read_only`-`makedirs`, beide `prune_session_fakten`-Guards.
+  Sechs neue Tests schließen die Lücken.
+- **R16-06 (P3): `forget_content()` hinterließ tote `superseded_by`-Verweise.**
+  Zentraler Helfer `_raeume_tote_verweise()`, benutzt von `forget`, `prune_session_fakten`
+  und `forget_content`.
+- **R16-07 (P3): `replace_origins`-Reaktivierung ließ `skill` stehen.** Eine Zeile, die
+  unter `skills/B` zurückkam, blieb auf `skill=A` und war über `search(skill=...)` sowie
+  den prefetch-Filter nicht erreichbar. `skill` folgt jetzt dem Aufrufer — auch im
+  `verschoben`-Zweig.
+- **R16-09 (P3): `system_prompt_block` schwieg bei Diagnosefehler.** Der `stats()`-Fehler
+  setzte `store=None`, danach griff `if not total: return ""`; der GESTOERT-Text war
+  unerreichbar. Ein kaputter Index warnt jetzt im System-Prompt genau wie in `prefetch`.
+- **R16-10 (P3): Kurzanfragen wurden als System-Block fehldiagnostiziert.** `'IP'`
+  meldete „Anfrage bestand nur aus einem System-Block" (Ursache war `MIN_QUERY_CHARS`).
+  Eigener Hinweis „Anfrage zu kurz".
+- **R16-11 (P3): `args=None` und `forget` ohne `id`.** `None`/Liste/String als `args`
+  lieferte `'NoneType' object has no attribute 'get'`; `forget {}` rief `forget(0)` auf
+  und meldete `{"deleted": false}`. Jetzt Typ-Guard bzw. `{"error": "id fehlt"}`.
+- **R16-12 (P3): `context` ohne Hinweis bei leerem Origin.** `neighbors()` steigt bei
+  `origin=''` früh aus, `ist_sammeltopf('')` war `False` — die leere Liste las sich wie
+  ein Dokumentende. Der Hinweis greift jetzt auch dort.
+- **R16-13 (P3): `tools/wal_ursache.py`** ruft `fuser` mit `timeout=10` auf.
+- **R16-14 (P3): Snippet-Default dreifach widersprüchlich** (DEFAULTS 250, Code-Fallback
+  400, Schema-Text „default 400"). Fallbacks und Schema-Texte kommen jetzt aus `DEFAULTS`.
+- **R16-15 (P3): `import_all` meldet tote Verweise nicht.** Die Hygiene-Zeile nennt jetzt
+  `tote_verweise`, und `Store()` liegt innerhalb des `try` (Lock wird auch bei einem
+  Konstruktorfehler freigegeben).
+
+Bewusst offen (dokumentiert, nicht gefixt): `superseded_by` verlinkt bei ersatzlos
+verschwundenen Chunks die nächste Zeile derselben Position (R16-16); eine Rollback-Fassung
+(A→B→A) lässt B ohne Ablöse-Zeiger (R16-17); `Fts5MemoryProvider` erbt nicht von
+`MemoryProvider`, daher fehlt `get_config_schema` für eine Setup-UI (R16-18).
+
+Tests: 20 neue in `tests/test_runde16.py`. Angepasst: R14-06 (prüft jetzt den
+Reaktivierungsfall ohne Konkurrenz — der alte Ablauf war genau R16-01),
+`test_system_prompt_block_bei_store_fehler_leer` (erwartete die stumme Antwort),
+`test_p3_importer_lock_fehler_ist_kein_skip` (patcht `_lock_pfad`). Volle Suite: 588 grün,
+Coverage 95,59 %, `verify.sh` Exit 0.
+
+
 ## [0.1.40] — 2026-12-02
 
 **Welle 2 aus Bug-Hunt Runde 15: P3/INFO-Paket.**

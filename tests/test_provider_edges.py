@@ -115,7 +115,9 @@ class TestProviderRandfaelle:
         other = Fts5MemoryProvider({**DEFAULTS, "dbPath": str(tmp_path / "x.db")})
         assert other.unavailable_reason() == "SQLite-Datei nicht beschreibbar"
 
-    def test_system_prompt_block_bei_store_fehler_leer(self, provider):
+    def test_system_prompt_block_meldet_diagnosefehler(self, provider):
+        """R16-09: Frueher setzte der Zweig store=None, danach griff `if not total: ""`.
+        Der GESTOERT-Text war unerreichbar — ein kaputter Index schwieg im System-Prompt."""
         class Broken:
             def stats(self):
                 raise RuntimeError("db weg")
@@ -124,7 +126,8 @@ class TestProviderRandfaelle:
                 pass
 
         provider._store = Broken()
-        assert provider.system_prompt_block() == ""
+        block = provider.system_prompt_block()
+        assert "GESTOERT" in block and "db weg" in block
 
     def test_system_prompt_block_ohne_eintraege_leer(self, provider):
         assert provider.system_prompt_block() == ""

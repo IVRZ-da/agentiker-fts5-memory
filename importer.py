@@ -31,10 +31,25 @@ except ImportError:  # standalone
     from store import DEFAULT_DB, Store, skill_from_origin  # type: ignore
 
 HERMES_HOME = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
-# Derselbe Lock wie der Cron-Reindex (~/.hermes/scripts/fts5_reindex.py): nur EIN
-# Import/Reindex gleichzeitig. Zwei parallele Laeufe erzeugen sonst zwei gueltige
-# Fassungen derselben Datei (replace_origins liest in einer DEFERRED-Transaktion).
-REINDEX_LOCK = os.path.join(os.path.dirname(DEFAULT_DB), ".reindex.lock")
+
+
+def _lock_pfad(db: str) -> str:
+    """Lock-Datei neben der ZIEL-DB (R16-04).
+
+    Vorher hing der Lock fest an ``dirname(DEFAULT_DB)``: ein Import in eine fremde DB
+    (Profil, tmp, Test) serialisierte damit gegen die PRODUKTIONS-DB, brach ohne
+    Schreibrecht dort still mit rc=2 ab, und parallele Testlaeufe kollidierten mit dem
+    Cron-Reindex ('no such table: entries'). Der Cron nutzt DEFAULT_DB und bekommt
+    unveraendert denselben Pfad.
+    """
+    if not db or db == ":memory:":
+        return ""
+    return os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(db))),
+                        ".reindex.lock")
+
+
+# Kompatibilitaet: externe Aufrufer (Cron, aeltere Tests) lesen den Namen noch.
+REINDEX_LOCK = _lock_pfad(DEFAULT_DB)
 MEMORIES = [os.path.join(HERMES_HOME, "memories", "MEMORY.md"),
             os.path.join(HERMES_HOME, "memories", "USER.md")]
 SKILLS_ROOT = os.path.join(HERMES_HOME, "skills")
@@ -410,27 +425,29 @@ def main() -> int:
     # Ergebnis sind ZWEI gueltige Fassungen derselben Datei (gemessen 01.12.2026:
     # search('FASSUNG B') lieferte 2 Treffer).
     lock_fh = None
-    if args.db != ":memory:":
+    lock_pfad = _lock_pfad(args.db)
+    if lock_pfad:
         try:
-            lock_fh = open(REINDEX_LOCK, "w")
+            lock_fh = open(lock_pfad, "w")
         except OSError as exc:
             # R14-P3: Vorher galt JEDER OSError als "anderer Import laeuft" — auch ein
             # fehlendes Schreibrecht auf ~/.hermes. Der Lauf endete still mit 2.
-            print(f"FEHLER: Lock-Datei nicht schreibbar ({REINDEX_LOCK}): {exc}")
+            print(f"FEHLER: Lock-Datei nicht schreibbar ({lock_pfad}): {exc}")
             return 1
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print(f"SKIP: anderer Import/Reindex laeuft bereits ({REINDEX_LOCK})")
+            print(f"SKIP: anderer Import/Reindex laeuft bereits ({lock_pfad})")
             lock_fh.close()
             return 2
         except OSError as exc:
-            print(f"FEHLER: flock auf {REINDEX_LOCK}: {exc}")
+            print(f"FEHLER: flock auf {lock_pfad}: {exc}")
             lock_fh.close()
             return 1
 
-    store = Store(args.db)
+    store = None
     try:
+        store = Store(args.db)
         result = import_all(store, verbose=args.verbose)
         stats = result["stats"]
         print(f"importiert: {result['added']} neu, {result['removed']} geloescht, "
@@ -445,12 +462,17 @@ def main() -> int:
         # importierte Dokumente sind davon nie betroffen. Ohne Ausgabe, solange nichts
         # faellig ist — der Stundenlauf soll nicht rauschen.
         hyg = store.prune_session_fakten(90)
-        if hyg["session_fakten"] or hyg["meta_probe"]:
-            print(f"Hygiene: {hyg['session_fakten']} alte Sitzungs-Fakten entfernt")
+        # R16-06: tote Verweise (R15-05) fehlten in der Bedingung — ein Lauf, der NUR
+        # sie reparierte, meldete nichts.
+        if hyg["session_fakten"] or hyg["meta_probe"] or hyg.get("tote_verweise"):
+            print(f"Hygiene: {hyg['session_fakten']} alte Sitzungs-Fakten entfernt, "
+                  f"{hyg.get('tote_verweise', 0)} tote Verweise repariert")
     finally:
         # Ohne finally blieb bei einem Fehler (disk full, database is locked) die
-        # WAL-Verbindung offen.
-        store.close()
+        # WAL-Verbindung offen. R16-04: Store erst IM try, damit auch ein Fehler im
+        # Konstruktor den Lock freigibt.
+        if store is not None:
+            store.close()
         if lock_fh is not None:
             try:
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)

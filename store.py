@@ -1153,6 +1153,25 @@ class Store:
         unberuehrt (die WHERE-Klausel verhindert das Update) — add() bleibt idempotent.
         """
         if rows:
+            # R16-01: Reaktivieren ist nur dann richtig, wenn an derselben Position des
+            # Dokuments keine gueltige Fassung mehr steht. Sonst existieren zwei
+            # widersprechende gueltige Antworten (R15-03 hat genau das in add()
+            # abgestellt, add_many lief daran vorbei). Die betroffenen Zeilen werden
+            # vorher aussortiert — ein UPSERT-CASE koennte die Position nicht pruefen.
+            ueberspringen: set[tuple[str, str]] = set()
+            for origin in {r[2] or "" for r in rows}:
+                if self.ist_sammeltopf(origin):
+                    continue    # dort ist jede Zeile ihr eigener Fakt
+                offen = {pos if pos is not None else 0 for (pos,) in conn.execute(
+                    "SELECT position FROM entries WHERE origin=? AND valid_until=''",
+                    (origin,))}
+                for h, pos in conn.execute(
+                        "SELECT hash, position FROM entries WHERE origin=? "
+                        "AND valid_until<>''", (origin,)):
+                    if (pos if pos is not None else 0) in offen:
+                        ueberspringen.add((h, origin))
+            rows = [r for r in rows if (r[-1], r[2] or "") not in ueberspringen]
+        if rows:
             # R15-04: Eine reaktivierte Zeile uebernahm bisher nur valid_until/superseded_by.
             # Der Chunk kann im Dokument aber verschoben sein (position) oder unter einem
             # anderen scope/skill/source stehen — neighbors() sortierte dann nach der alten
@@ -1292,9 +1311,9 @@ class Store:
                 # Fassung, beide von search geliefert) und nie reaktiviert (dauerhaft
                 # unauffindbar). `source` ist jetzt nur noch eine Eigenschaft neuer Zeilen.
                 bestand = {row[0]: (row[1] if row[1] is not None else 0, row[2] or "",
-                                   row[3] or "")
+                                   row[3] or "", row[4] or "")
                            for row in conn.execute(
-                               "SELECT hash, position, scope, valid_until FROM entries "
+                               "SELECT hash, position, scope, valid_until, skill FROM entries "
                                "WHERE origin=?", (origin,))}
                 have = set(bestand)
                 # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
@@ -1317,9 +1336,17 @@ class Store:
                 # Insert, und der Fakt waere fuer immer unsichtbar.
                 zurueck = [h for h in want if h in bestand and bestand[h][2]]
                 if zurueck:
+                    # R16-02: skill mitziehen. Vorher schrieb der Zweig nur
+                    # valid_until/superseded_by; eine Zeile unter skills/A, die unter
+                    # skills/B zurueckkam, blieb auf skill=A und war ueber
+                    # search(skill="B")/prefetch-Filter nicht erreichbar.
+                    soll_skill = {row[-1]: (row[4] or "") for row in rows}
                     conn.executemany(
-                        "UPDATE entries SET valid_until='', superseded_by=0 "
-                        "WHERE origin=? AND hash=?", [(origin, h) for h in zurueck])
+                        "UPDATE entries SET valid_until='', superseded_by=0, "
+                        "skill=CASE WHEN ?<>'' THEN ? ELSE skill END "
+                        "WHERE origin=? AND hash=?",
+                        [(soll_skill.get(h, ""), soll_skill.get(h, ""), origin, h)
+                         for h in zurueck])
                     reactivated += len(zurueck)
                 neu = [row for row in rows if row[-1] not in have]
                 if neu:
@@ -1341,17 +1368,23 @@ class Store:
                 # liefert dort das falsche Umfeld). Scope, weil eine geaenderte Zuordnung
                 # bei gleichem Inhalt denselben Hash hat und damit nie geschrieben wurde.
                 # Nur echte Abweichungen: ein unveraenderter Lauf schreibt null Zeilen.
-                soll = {row[-1]: (row[5] if row[5] is not None else 0, row[3] or "")
+                soll = {row[-1]: (row[5] if row[5] is not None else 0, row[3] or "",
+                                  row[4] or "")
                         for row in rows}
-                verschoben = [(pos, scope, origin, h)
-                              for h, (pos, scope) in soll.items()
+                verschoben = [(pos, scope, skill, skill, origin, h)
+                              for h, (pos, scope, skill) in soll.items()
                               # [:2] weil bestand seit 0.1.21 (position, scope, valid_until)
                               # traegt; ohne den Schnitt war der Vergleich immer wahr und
-                              # jeder Lauf schrieb alle Zeilen neu.
-                              if h in bestand and bestand[h][:2] != (pos, scope)]
+                              # jeder Lauf schrieb alle Zeilen neu. R16-02: skill gehoert
+                              # in denselben Abgleich (Index 3), sonst bleibt eine
+                              # verschobene Zuordnung stehen.
+                              if h in bestand and (bestand[h][:2] != (pos, scope)
+                                                   or (skill and bestand[h][3] != skill))]
                 if verschoben:
                     conn.executemany(
-                        "UPDATE entries SET position=?, scope=? WHERE origin=? AND hash=?",
+                        "UPDATE entries SET position=?, scope=?, "
+                        "skill=CASE WHEN ?<>'' THEN ? ELSE skill END "
+                        "WHERE origin=? AND hash=?",
                         verschoben)
             # Origins, die es noch gibt, aber die jetzt null Chunks liefern (Datei auf
             # "nur Ueberschriften" geschrumpft, geleert, oder alle Chunks gefiltert):
@@ -1855,6 +1888,19 @@ class Store:
         umfeld = rows[max(0, index - span):index] + rows[index + 1:index + 1 + span]
         return [dict(r) for r in umfeld]
 
+    @staticmethod
+    def _raeume_tote_verweise(conn: sqlite3.Connection) -> int:
+        """``superseded_by``-Zeiger auf nicht mehr existierende ids auf 0 setzen (R16-03).
+
+        forget() raeumte den Zeiger auf SEINE id, prune_session_fakten alle toten
+        Verweise (R15-05) — forget_content und forget_origin taten nichts. Jeder Pfad,
+        der ids loescht, muss denselben Zustand hinterlassen; sonst zeigt die Historie
+        auf eine id, die es nicht mehr gibt (Audit laeuft ins Leere).
+        """
+        return conn.execute(
+            "UPDATE entries SET superseded_by=0 WHERE superseded_by<>0 AND "
+            "superseded_by NOT IN (SELECT id FROM entries)").rowcount
+
     @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:
         conn = self._connect()
@@ -1887,13 +1933,8 @@ class Store:
             probe = conn.execute("DELETE FROM meta WHERE key='_probe'").rowcount
             # R15-05: Das DELETE kann der Zielpunkt eines superseded_by-Verweises sein
             # (eine gueltige Zeile zeigt auf die Sitzungszeile, die sie ersetzt hat).
-            # forget() repariert das seit R14-P3, prune nicht. Hier gleich mit aufraeumen:
-            # der Lauf sieht ohnehin alle Zeilen, und alte tote Verweise verschwinden so
-            # nebenbei.
-            tote = conn.execute(
-                "UPDATE entries SET superseded_by=0 "
-                "WHERE superseded_by<>0 AND superseded_by NOT IN (SELECT id FROM entries)"
-            ).rowcount
+            # R16-03: derselbe Helfer wie forget()/forget_content().
+            tote = self._raeume_tote_verweise(conn)
         return {"session_fakten": weg, "meta_probe": probe, "tote_verweise": tote}
 
     @_heilt_io_fehler
@@ -1948,6 +1989,10 @@ class Store:
                 geloescht = 1
                 logger.debug("fts5_memory: forget_content unscharf getroffen (id=%s)",
                              treffer[0])
+        # R16-03: forget() nullt Zeiger auf die eigene id, dieser Pfad nicht. Ein
+        # superseded_by auf die gerade geloeschte Zeile bliebe stehen und zeigte ins Leere.
+        if geloescht:
+            self._raeume_tote_verweise(conn)
         conn.commit()
         return geloescht
 

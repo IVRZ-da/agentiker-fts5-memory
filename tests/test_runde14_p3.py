@@ -120,7 +120,9 @@ def test_p3_importer_lock_fehler_ist_kein_skip(tmp_path, monkeypatch):
     from fts5_memory import importer as imp
     # Ein Verzeichnis als Lock-Pfad: open() scheitert mit IsADirectoryError (OSError),
     # flock() wird nie erreicht. Vorher galt das als "anderer Import laeuft".
-    monkeypatch.setattr(imp, "REINDEX_LOCK", str(tmp_path))
+    # R16-04: der Lock haengt seit 0.1.41 an der Ziel-DB, also wird die Pfad-Funktion
+    # gepatcht (vorher die Konstante REINDEX_LOCK).
+    monkeypatch.setattr(imp, "_lock_pfad", lambda db: str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["importer.py", "--db", str(tmp_path / "m.db")])
     assert imp.main() == 1, "Rechteproblem wurde als laufender Import gemeldet"
 
