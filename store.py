@@ -1143,6 +1143,25 @@ class Store:
                          skill_from_origin(origin), position, text, _norm_hash(text)))
         return rows
 
+    def _verlinke_abgeloeste(self, conn: sqlite3.Connection, origin: str,
+                             hashes: list[tuple[int, str]]) -> int:
+        """``superseded_by`` der in DIESEM Lauf geschlossenen Chunks setzen (R16-16/17).
+
+        ``hashes`` sind ``(position, hash)``-Paare der soeben geschlossenen Zeilen. Ziel
+        ist die gültige Zeile derselben Position (der neue Chunk bzw. die reaktivierte
+        Fassung). Vorher traf das UPDATE jede geschlossene Zeile der Position — auch eine,
+        deren Chunk ersatzlos aus der Datei gefallen war; die Historie behauptete dann
+        einen Ersatz, den es nie gab.
+        """
+        if not hashes:
+            return 0
+        return conn.executemany(
+            "UPDATE entries SET superseded_by=COALESCE(("
+            "  SELECT n.id FROM entries n WHERE n.origin=? AND n.position=? "
+            "  AND n.valid_until='' ORDER BY n.id DESC LIMIT 1), 0) "
+            "WHERE origin=? AND hash=? AND valid_until!='' AND superseded_by=0",
+            [(origin, pos, origin, h) for pos, h in hashes]).rowcount
+
     def _insert_rows(self, conn: sqlite3.Connection, rows: list[tuple]) -> None:
         """Fuegt vorbereitete Zeilen ein, OHNE zu committen (Aufrufer besitzt die Transaktion).
 
@@ -1348,6 +1367,13 @@ class Store:
                         [(soll_skill.get(h, ""), soll_skill.get(h, ""), origin, h)
                          for h in zurueck])
                     reactivated += len(zurueck)
+                    # R16-17: Die Rueckrollung schliesst die zwischenzeitliche Fassung
+                    # (in `weg`), verlinkte sie aber nie — "wodurch wurde B abgeloest"
+                    # blieb unbeantwortet. Ziel ist die reaktivierte Zeile derselben
+                    # Position.
+                    if weg:
+                        self._verlinke_abgeloeste(
+                            conn, origin, [(bestand[h][0], h) for h in weg])
                 neu = [row for row in rows if row[-1] not in have]
                 if neu:
                     before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
@@ -1356,12 +1382,12 @@ class Store:
                     # Vorgaengerfassung verlinken: gleiche Dokumentposition ist die einzige
                     # deterministische Zuordnung (der Hash aendert sich ja gerade).
                     neue_pos = sorted({row[5] if row[5] is not None else 0 for row in neu})
-                    conn.executemany(
-                        "UPDATE entries SET superseded_by=COALESCE(("
-                        "  SELECT n.id FROM entries n WHERE n.origin=? AND n.position=? "
-                        "  AND n.valid_until='' ORDER BY n.id DESC LIMIT 1), 0) "
-                        "WHERE origin=? AND position=? AND valid_until!='' AND superseded_by=0",
-                        [(origin, pos, origin, pos) for pos in neue_pos])
+                    # R16-16: nur Chunks, die DIESER Lauf an einer Position mit neuem
+                    # Inhalt geschlossen hat. Der alte positionsweite UPDATE traf auch
+                    # Zeilen aus frueheren Laeufen, deren Chunk ersatzlos verschwand.
+                    zu = [(bestand[h][0], h) for h in weg if bestand[h][0] in neue_pos]
+                    if zu:
+                        self._verlinke_abgeloeste(conn, origin, zu)
                 # Position und Scope angleichen.
                 # Position, weil ein neuer Block am Dateianfang sonst auf 0 landet und die
                 # alten Positionen stehen bleiben (gemessen: A,X,B -> 0,0,1; neighbors()

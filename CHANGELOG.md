@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.42] — 2026-12-02
+
+**Runde 16, Nachtrag: Ablöse-Verweise (`superseded_by`) präzisiert.**
+
+- **R16-16 (P3): `superseded_by` verlinkte ersatzlos verschwundene Chunks.** Das
+  Link-UPDATE fasste jede geschlossene Zeile der Position, auch solche aus früheren
+  Läufen, deren Chunk ohne Ersatz aus der Datei fiel. README verspricht „the replacement
+  at the same document position" — hier hatte es nie einen gegeben. Jetzt kommen nur
+  noch Zeilen an den Helfer, die dieser Lauf geschlossen hat und für die es an derselben
+  Position neuen Inhalt gibt.
+- **R16-17 (P3): Rollback (A→B→A) ließ B ohne Ablöse-Zeiger.** Der `zurueck`-Zweig
+  reaktivierte A, schloss B, verlinkte aber nichts — „wodurch wurde B abgelöst" blieb
+  genau dann unbeantwortet, wenn die Historie gebraucht wird. Der Zweig setzt den Zeiger
+  jetzt auf die reaktivierte Fassung.
+
+Aufgeräumt: das Link-UPDATE stand doppelt (mit und ohne Position) und ist jetzt der
+Helfer `_verlinke_abgeloeste()`; die Zuordnung läuft über die in diesem Lauf tatsächlich
+geschlossenen Hashes statt über einen sekundengenauen Zeitstempel (zwei Läufe in
+derselben Sekunde hätten sich sonst nicht unterscheiden lassen).
+
+Tests: 5 neue in `tests/test_runde17.py` (Normalfall, ersatzlos verschwundener Chunk,
+Ersatz im selben Lauf, Rollback, Rollback ohne Vorgänger). Volle Suite: 593 grün.
+
+
 ## [0.1.41] — 2026-12-02
 
 **Bug-Hunt Runde 16: 4×P2, 10×P3 (Diff-Review der R15-Wellen, Mutations-Suite).**
