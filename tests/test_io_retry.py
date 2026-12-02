@@ -161,3 +161,43 @@ def test_wal_besitz_ohne_vorherigen_schreibvorgang(tmp_path):
     st.add("erster")
     assert st._wal_inode_erwartet is not None
     st.close()
+
+
+def test_alle_schreib_und_lesepfade_heilen(tmp_path):
+    """Jede Methode muss einen disk-I/O-Zustand ueberstehen, nicht nur add und search.
+
+    Gemessen 01.12.2026 (Bug-Hunt Runde 10): neun Pfade warfen rohes OperationalError,
+    darunter add_many, replace_origins, forget* und neighbors — der importer brach damit
+    beim Reindex ab.
+    """
+    db = os.path.join(str(tmp_path), "m.db")
+    st = Store(db)
+    st.add("Grundfakt mit Port 3002")
+
+    # Besitz an der WAL verlieren: genau der Zustand, der add/search scheitern liess.
+    for endung in ("-wal", "-shm"):
+        p = db + endung
+        if os.path.exists(p):
+            os.remove(p)
+
+    assert st.add_many([{"content": "Batch eins"}, {"content": "Batch zwei"}]) == 2
+    assert st.get(1) is not None
+    st.neighbors(1)
+    st.log_query("probe", 1)
+    st.set_meta("probe", "wert")
+    st.forget_content("Batch eins")
+    # NICHT forget_origin(""): das raeumt jeden Eintrag ohne Origin ab, also auch den
+    # Grundfakt — der Test haette sich selbst die Probe geloescht (gemessen).
+    assert st.search("Batch zwei"), "verbliebener Fakt ist auffindbar"
+    assert st.search("Grundfakt"), "Grundfakt hat den Zustandswechsel ueberlebt"
+    st.close()
+
+
+def test_io_retry_ist_auf_allen_pfaden_gesetzt():
+    """Struktur-Gate: kein Datenpfad ohne Heilung (Liste aus Runde 10)."""
+    pflicht = ["add", "add_many", "replace_origins", "search", "list_recent", "stats",
+               "neighbors", "forget", "forget_origin", "forget_content", "log_query",
+               "get", "set_meta"]
+    ohne = [name for name in pflicht
+            if getattr(getattr(Store, name), "__wrapped__", None) is None]
+    assert ohne == [], f"ohne _heilt_io_fehler: {ohne}"

@@ -18,6 +18,7 @@ Aufruf:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import re
 import sys
@@ -30,6 +31,10 @@ except ImportError:  # standalone
     from store import DEFAULT_DB, Store, skill_from_origin  # type: ignore
 
 HERMES_HOME = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+# Derselbe Lock wie der Cron-Reindex (~/.hermes/scripts/fts5_reindex.py): nur EIN
+# Import/Reindex gleichzeitig. Zwei parallele Laeufe erzeugen sonst zwei gueltige
+# Fassungen derselben Datei (replace_origins liest in einer DEFERRED-Transaktion).
+REINDEX_LOCK = os.path.join(os.path.dirname(DEFAULT_DB), ".reindex.lock")
 MEMORIES = [os.path.join(HERMES_HOME, "memories", "MEMORY.md"),
             os.path.join(HERMES_HOME, "memories", "USER.md")]
 SKILLS_ROOT = os.path.join(HERMES_HOME, "skills")
@@ -399,6 +404,22 @@ def main() -> int:
             print(f"  {k:12s} {v}")
         return 0
 
+    # Derselbe Lock wie der Cron-Reindex (~/.hermes/scripts/fts5_reindex.py). Ohne ihn
+    # koennen zwei Importer gleichzeitig laufen: replace_origins liest den Bestand in
+    # einer DEFERRED-Transaktion, beide sehen denselben Stand und schreiben danach —
+    # Ergebnis sind ZWEI gueltige Fassungen derselben Datei (gemessen 01.12.2026:
+    # search('FASSUNG B') lieferte 2 Treffer).
+    lock_fh = None
+    if args.db != ":memory:":
+        try:
+            lock_fh = open(REINDEX_LOCK, "w")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(f"SKIP: anderer Import/Reindex laeuft bereits ({REINDEX_LOCK})")
+            if lock_fh is not None:
+                lock_fh.close()
+            return 2
+
     store = Store(args.db)
     try:
         result = import_all(store, verbose=args.verbose)
@@ -415,6 +436,11 @@ def main() -> int:
         # Ohne finally blieb bei einem Fehler (disk full, database is locked) die
         # WAL-Verbindung offen.
         store.close()
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
     return 0
 
 

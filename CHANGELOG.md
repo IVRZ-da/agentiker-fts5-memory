@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.1.30] — 2026-12-02
+
+**Bug-Hunt Runde 11: die drei offenen P1 aus Runde 10 behoben.**
+
+### 🟠 Der Retry auf `search()` war toter Code
+
+`_run_match` fängt `sqlite3.DatabaseError` (Oberklasse von `OperationalError`), setzt
+`last_error` und gibt `[]` zurück. Der `_heilt_io_fehler`-Dekorator auf `search()` sah
+deshalb **nie** eine Ausnahme: gemessen 2/2 Suchen mit `disk I/O error`, **0 Reconnects**.
+Ein einziges `list_recent` heilte dagegen sofort.
+
+**Fix:** `_run_match` lässt IO-Fehler jetzt durch (`_ist_io_fehler`). Kaputte FTS-Queries
+und Indexbefunde werden weiterhin abgefangen und als `last_error` gemeldet — nur echte
+Verbindungsprobleme erreichen den Retry.
+
+### 🟠 Neun Pfade hatten gar keine Heilung
+
+`add_many`, `replace_origins`, `forget`, `forget_origin`, `forget_content`, `neighbors`,
+`log_query`, `get`, `set_meta` warfen rohes `OperationalError`; der importer brach damit
+beim Reindex ab. Alle neun tragen jetzt `@_heilt_io_fehler` (13 Pfade insgesamt).
+Struktur-Gate im Test: `test_io_retry_ist_auf_allen_pfaden_gesetzt` prüft über
+`__wrapped__`, dass keiner ohne Dekorator bleibt.
+
+### 🟠 Zwei gleichzeitige Reindexe erzeugten zwei gültige Fassungen
+
+`replace_origins` liest den Bestand in einer DEFERRED-Transaktion, `importer.main()` nahm
+keinen Lock (nur der Cron tat das). Zwei Prozesse sahen denselben Stand und schrieben
+danach — `search("FASSUNG B")` lieferte **2 Treffer**.
+
+**Fix:** `importer.main()` nimmt jetzt denselben flock wie der Cron
+(`~/.hermes/fts5_memory/.reindex.lock`). Gemessen: zweiter Lauf während des Laufs →
+`SKIP: anderer Import/Reindex laeuft bereits`, **exit 2**; nach Freigabe **exit 0**.
+Der Lock wird im `finally` freigegeben.
+
+### Messung
+
+Suite grün, ruff clean. Live-Import auf DB-Kopie: 24.309 Einträge, 0 verwaist.
+
+
 ## [0.1.29] — 2026-12-01
 
 **Bug-Hunt Runde 10: drei Fehler in den eigenen 0.1.24–0.1.28 behoben.**

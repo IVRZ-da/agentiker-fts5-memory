@@ -1095,6 +1095,7 @@ class Store:
         self._wal_inode_erwartet = _wal_inode(self.db_path)
         return cur.lastrowid if cur.rowcount else None
 
+    @_heilt_io_fehler
     def add_many(self, items: Iterable[dict[str, Any]]) -> int:
         """Batch-Insert in einer Transaktion. Jedes item: content (Pflicht), source,
         origin, scope, skill."""
@@ -1117,6 +1118,7 @@ class Store:
     PROTECTED_ORIGINS = frozenset({"", "tool", "memory-tool"})
     IMPORT_SOURCES = frozenset({"memory", "user", "skill", "reference"})
 
+    @_heilt_io_fehler
     def replace_origins(self, mapping: dict[str, list[dict[str, Any]]],
                         seen: Optional[set[str]] = None) -> dict[str, int]:
         """Bringt je origin den Bestand auf den Stand der Quelle (Diff, nicht Blind-Replace).
@@ -1539,6 +1541,7 @@ class Store:
     QUERY_LOG_MAX_ROWS = 5000
     QUERY_LOG_MAX_CHARS = 300
 
+    @_heilt_io_fehler
     def log_query(self, query: str, hits: int, best_score: float = 0.0,
                   channel: str = "prefetch", session_id: str = "") -> None:
         """Eine Suchanfrage mitschreiben — Grundlage fuer datengetriebene Gold-Fragen.
@@ -1606,6 +1609,7 @@ class Store:
                 "share_without_hits": round(100.0 * leer / gesamt, 1) if gesamt else 0.0,
                 "first": von, "last": bis, "max_rows": self.query_log_max_rows}
 
+    @_heilt_io_fehler
     def neighbors(self, entry_id: int, span: int = 1) -> list[dict[str, Any]]:
         """Chunks direkt vor/nach ``entry_id`` in derselben Quelldatei.
 
@@ -1632,12 +1636,14 @@ class Store:
         umfeld = rows[max(0, index - span):index] + rows[index + 1:index + 1 + span]
         return [dict(r) for r in umfeld]
 
+    @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:
         conn = self._connect()
         cur = conn.execute("DELETE FROM entries WHERE id=?", (int(entry_id),))
         conn.commit()
         return bool(cur.rowcount)
 
+    @_heilt_io_fehler
     def forget_origin(self, origin: str) -> int:
         """Loescht alles, was aus einer bestimmten Quelle importiert wurde (Re-Import)."""
         conn = self._connect()
@@ -1645,6 +1651,7 @@ class Store:
         conn.commit()
         return cur.rowcount
 
+    @_heilt_io_fehler
     def forget_content(self, content: str, origin: Optional[str] = None) -> int:
         """Loescht Eintraege mit exakt diesem Inhalt (Vergleich ueber den Inhalts-Hash).
 
@@ -1739,6 +1746,13 @@ class Store:
             # Alles andere (Tabelle fehlt, "database is locked", "disk image malformed")
             # ist ein Infrastrukturfehler und darf nicht als "keine Treffer" durchgehen —
             # sonst raet der Agent wieder, ohne dass jemand merkt, dass der Index kaputt ist.
+            if _ist_io_fehler(exc):
+                # Verbindungsproblem, kein Indexbefund: durchlassen, damit der
+                # _heilt_io_fehler-Dekorator auf search() die Verbindungen erneuert und
+                # den Aufruf wiederholt. Vorher verschluckte dieser Zweig den Fehler
+                # (last_error + []), weshalb der Retry auf search() nie anlief
+                # (gemessen 01.12.2026: 2/2 Suchen scheiterten, 0 Reconnects).
+                raise
             meldung = str(exc).lower()
             if any(h in meldung for h in _QUERY_ERROR_HINTS):
                 logger.debug("fts5_memory: MATCH-Query verworfen (%s)", exc)
@@ -1781,6 +1795,7 @@ class Store:
         params.append(max(1, int(limit)))
         return [dict(r) for r in self._connect().execute(sql, params).fetchall()]
 
+    @_heilt_io_fehler
     def get(self, entry_id: int) -> Optional[dict[str, Any]]:
         row = self._connect().execute(
             "SELECT id, content, source, origin, scope, skill, created_at, valid_until, "
@@ -1851,6 +1866,7 @@ class Store:
         return result
 
     # -------------------------------------------------------------------- meta
+    @_heilt_io_fehler
     def set_meta(self, key: str, value: str) -> None:
         conn = self._connect()
         conn.execute("INSERT INTO meta(key, value) VALUES(?,?) "
