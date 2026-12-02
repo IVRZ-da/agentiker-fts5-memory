@@ -11,6 +11,13 @@
 verworfen.** Die R14-Fixwellen halten ihren Zweck: WAL-Schutz, Purge-Sicherheit, read_only
 gegen den Halter und die ehrlichen Exit-Codes sind mit Gegenproben bestätigt.
 
+**Status: alle 8 gefixt.** R15-01/02 in **0.1.39** (Commit `4a74170`), R15-03 bis R15-08 in
+**0.1.40** (Commit `6b669f2`). Suite 568 grün, Coverage 95,01 %, unabhängiges
+unit-test-Review je Welle 8/8 PASS, `verify.sh` Exit 0, Forgejo + GitHub gepusht.
+Zusatzbefund bei R15-04: `_insert_rows` blockierte mit `WHERE valid_until <> ''` auch den
+Positions-Update einer **offenen** Zeile — nach dem Umsortieren einer Datei standen zwei
+Chunks auf `position 1` (`neighbors()` falsche Umgebung). Klausel entfernt (0.1.40).
+
 ## Befunde
 
 | ID | Sev | Datei:Zeile | Kern |
