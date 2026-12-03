@@ -38,14 +38,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", default=DEFAULT_DB)
     ap.add_argument("--apply", action="store_true", help="aendern (sonst nur zaehlen)")
+    ap.add_argument("--ketten", action="store_true",
+                    help="auch Kettenenden auf geschlossene Zeilen umhaengen (ueberspringt Zwischenglieder)")
     args = ap.parse_args()
     if not os.path.exists(args.db):
         print(f"DB fehlt: {args.db}")
         return 2
     st = Store(args.db)
     try:
-        vorher = st.relink_superseded(dry_run=True)
-        print(f"Kandidaten: {vorher['geprueft']}")
+        vorher = st.relink_superseded(dry_run=True, ketten=args.ketten)
+        print(f"Kandidaten: {vorher['geprueft']} "
+              f"(tot {vorher['tot']}, fremde Position {vorher['fremde_pos']}, "
+              f"Kettenenden {vorher['kette']})")
         if not args.apply:
             print("Dry-Run — nichts geaendert. Mit --apply anwenden.")
             return 0
@@ -54,8 +58,8 @@ def main() -> int:
             return 0
         sicherung = backup(args.db)
         print(f"Backup: {sicherung}")
-        ergebnis = st.relink_superseded(dry_run=False)
-        nachher = st.relink_superseded(dry_run=True)
+        ergebnis = st.relink_superseded(dry_run=False, ketten=args.ketten)
+        nachher = st.relink_superseded(dry_run=True, ketten=args.ketten)
         print(f"geaendert: {ergebnis['geaendert']}, offen danach: {nachher['geprueft']}")
         return 0 if nachher["geprueft"] == 0 else 1
     finally:

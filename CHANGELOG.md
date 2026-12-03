@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.47] — 2026-12-03
+
+**R18-15 praezisiert: `relink_superseded` fasst Ketten nicht mehr an.**
+
+Die erste Fassung haette 252 Zeiger umgeschrieben. Die Messung auf der Produktionskopie
+zeigt drei verschiedene Dinge:
+
+- `tot` 0 — kein Zeiger ins Leere.
+- `fremde_pos` 48 — Ziel an einer ANDEREN Position (Altlast vor R17-10). Das ist der
+  belegte Fehler und wird repariert.
+- `kette` 183 — Ziel ist geschlossen, die Kette endet aber nicht in einer gueltigen Zeile.
+  Das ist eine Kettenluecke, kein falscher Zeiger: ein Re-Link auf die aktuelle Fassung
+  wuerde Zwischenglieder ueberspringen und 183 Zeilen Historie umschreiben, ohne einen
+  Fakt zu aendern. Nur mit `--ketten` (bzw. `ketten=True`).
+
+`tools/relink_superseded.py` zeigt die Aufschluesselung im Dry-Run, sichert per `backup()`
+und kontrolliert nach dem Lauf, dass null Kandidaten offen sind.
+
 ## [0.1.46] — 2026-12-03
 
 **Bug-Hunt Runde 18, Fixwelle 3+4: Config-Klasse, Testluecken, Altzeiger (R18-02/03/12/13/18/21/22/15).**

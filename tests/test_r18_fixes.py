@@ -231,3 +231,21 @@ def test_relink_laesst_sammeltopf_in_ruhe(st):
                  "WHERE content='FAKT EINS'")
     conn.commit()
     assert st.relink_superseded(dry_run=True)["geprueft"] == 0
+
+
+def test_relink_laesst_kette_in_ruhe(st):
+    """Ein geschlossenes Ziel ist eine Kette, kein falscher Zeiger — nur mit ketten=True."""
+    doc = "skills/d/dok.md"
+    st.replace_origins({doc: [{"content": "A"}]})
+    st.replace_origins({doc: [{"content": "B"}]})
+    st.replace_origins({doc: [{"content": "C"}]})
+    conn = st._connect()
+    b_id = conn.execute("SELECT id FROM entries WHERE origin=? AND content='B'",
+                        (doc,)).fetchone()[0]
+    # Kette kuenstlich kappen: B zeigt auf nichts mehr.
+    conn.execute("UPDATE entries SET superseded_by=0 WHERE id=?", (b_id,))
+    conn.commit()
+    ruhig = st.relink_superseded(dry_run=True)
+    assert ruhig["kette"] == 0 and ruhig["geprueft"] == 0
+    mit = st.relink_superseded(dry_run=True, ketten=True)
+    assert mit["kette"] >= 1

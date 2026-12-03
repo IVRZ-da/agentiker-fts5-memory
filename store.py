@@ -2132,31 +2132,62 @@ class Store:
             "superseded_by NOT IN (SELECT id FROM entries)").rowcount
 
     @_heilt_io_fehler
-    def relink_superseded(self, dry_run: bool = True) -> dict[str, int]:
-        """``superseded_by`` auf die gueltige Zeile DERSELBEN Position setzen (R18-15).
+    def relink_superseded(self, dry_run: bool = True, ketten: bool = False) -> dict[str, int]:
+        """``superseded_by`` reparieren: Ziel muss eine gueltige Zeile sein (R18-15).
 
-        Altlast aus der Zeit vor R17-10: Zeiger zeigten auf eine Zeile an anderer
-        Position (Produktion 03.12.: 48 Stueck, alle vor dem Fix entstanden) oder auf
-        eine inzwischen selbst geschlossene Zeile. Regel seit R16-16: Ziel ist die
-        gueltige Zeile an der EIGENEN Position; gibt es keine, gehoert der Zeiger auf 0
-        ("ersatzlos verschwunden"). Nur Dokument-Origins — in Sammeltoepfen ist die
-        Position bedeutungslos.
+        Drei Kategorien, nur Dokument-Origins (in Sammeltoepfen ist die Position
+        bedeutungslos):
 
-        ``dry_run`` (Default) zaehlt nur. Rueckgabe: geprueft/geaendert/dry_run.
+        * ``tot``        — Ziel existiert nicht mehr.
+        * ``fremde_pos`` — Ziel steht an einer ANDEREN Position (Altlast vor R17-10;
+          Produktion 03.12.: 48 Zeiger).
+        * ``kette``      — Ziel ist geschlossen und die Kette endet NICHT in einer
+          gueltigen Zeile (183 Zeiger). Das ist eine Kettenluecke, kein falscher Zeiger:
+          ein Re-Link wuerde Zwischenglieder ueberspringen. Deshalb nur mit
+          ``ketten=True``.
+
+        Gesetzt wird die gueltige Zeile an der EIGENEN Position; gibt es keine, 0
+        ("ersatzlos verschwunden"). ``dry_run`` (Default) zaehlt nur.
         """
         conn = self._connect()
-        kandidaten = conn.execute(
-            "SELECT e.id, e.origin, e.position FROM entries e "
-            "LEFT JOIN entries n ON n.id = e.superseded_by "
+        zeilen = conn.execute(
+            "SELECT e.id, e.origin, e.position, e.superseded_by, "
+            "       CASE WHEN n.id IS NULL THEN 'tot' "
+            "            WHEN n.position <> e.position THEN 'fremde_pos' "
+            "            ELSE 'kette' END "
+            "FROM entries e LEFT JOIN entries n ON n.id = e.superseded_by "
             "WHERE e.valid_until <> '' AND e.superseded_by <> 0 "
-            "  AND e.origin IS NOT NULL AND e.origin <> '' "
-            "  AND (n.id IS NULL OR n.position <> e.position OR n.valid_until <> '')"
-        ).fetchall()
-        # Sammeltoepfe ueber dieselbe Definition wie ueberall (R14-08), nicht per
-        # SQL-Liste: 'tool', 'memory-tool', 'session:*', 'delegation:*'.
-        kandidaten = [k for k in kandidaten if not self.ist_sammeltopf(k[1] or "")]
+            "  AND e.origin IS NOT NULL AND e.origin <> ''").fetchall()
+
+        def endet_gueltig(start: int) -> bool:
+            aktuell, gesehen = start, set()
+            for _ in range(10):
+                row = conn.execute(
+                    "SELECT superseded_by, valid_until FROM entries WHERE id=?",
+                    (aktuell,)).fetchone()
+                if row is None:
+                    return False
+                folge, wert = row
+                if wert == "":
+                    return True
+                if not folge or folge in gesehen:
+                    return False
+                gesehen.add(folge)
+                aktuell = folge
+            return False
+
+        zaehler = {"tot": 0, "fremde_pos": 0, "kette": 0}
+        kandidaten = []
+        for eid, origin, pos, sup, art in zeilen:
+            if self.ist_sammeltopf(origin or ""):
+                continue
+            if art == "kette" and (not ketten or endet_gueltig(sup)):
+                continue
+            zaehler[art] += 1
+            kandidaten.append((eid, origin, pos))
         if dry_run or not kandidaten:
-            return {"geprueft": len(kandidaten), "geaendert": 0, "dry_run": int(bool(dry_run))}
+            return {**zaehler, "geprueft": len(kandidaten), "geaendert": 0,
+                    "dry_run": int(bool(dry_run))}
         if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
@@ -2171,7 +2202,8 @@ class Store:
         except BaseException:
             conn.rollback()
             raise
-        return {"geprueft": len(kandidaten), "geaendert": cur.rowcount, "dry_run": 0}
+        return {**zaehler, "geprueft": len(kandidaten), "geaendert": cur.rowcount,
+                "dry_run": 0}
 
     @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:

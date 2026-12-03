@@ -111,7 +111,7 @@ Welle 3 (Config-Klasse) und Welle 4 (Tests, Altzeiger, tote Zweige) sind gefahre
 | R18-21 `_int_arg`/`_zahl` | **gefixt** | Decimal, 10**400, unhashbarer Name, bool |
 | R18-22 tote Zweige | **entfernt** | position NOT NULL belegt per Test |
 | R18-14 Testlücken | **10 Tests übernommen** | `tests/test_r18_proposals.py` (Kill-Quote 94,2 %) |
-| R18-15 48 Altzeiger | **Werkzeug + Live-Reparatur** | `tools/relink_superseded.py`, Backup + Vorher/Nachher |
+| R18-15 Altzeiger | **48 repariert** | `tools/relink_superseded.py` (Backup + Dry-Run + Kontrolle). Datenlage: 48 fremde Position, 0 tot, **183 Kettenenden** auf geschlossene Zeilen — als R18-15b dokumentiert, bewusst nicht umgeschrieben (Re-Link wuerde Zwischenglieder ueberspringen; nur mit `--ketten`) |
 
 Offen: R18-04/05/17/19/20 (in den übernommenen Tests adressiert, sofern dort abgedeckt),
 R18-21-Rest (Out-of-range bleibt bewusst Default + Warnung, R17-01-Regel).
