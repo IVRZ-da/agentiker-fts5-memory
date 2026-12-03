@@ -116,6 +116,11 @@ def _transaktion_zuruecksetzen(store: Any) -> None:
     conn = getattr(local, "conn", None) if local is not None else None
     if conn is None:
         return
+    if getattr(local, "fremde_tx", False) and conn.in_transaction:
+        # R19-08: Diese offene Transaktion gehoert dem Aufrufer. Ein rollback() hier
+        # verwirft seine Arbeit; der SAVEPOINT-Zweig von add_many nimmt seine eigene
+        # Arbeit per ROLLBACK TO SAVEPOINT zurueck.
+        return
     try:
         if conn.in_transaction:
             conn.rollback()
@@ -479,8 +484,15 @@ def _heilt_io_fehler(methode):
                     # fuer den Rest der Prozesslebenszeit schreibunfaehig (der naechste
                     # Lesezugriff machte daraus SQLITE_BUSY_SNAPSHOT bei jedem Write).
                     # Erst zuruecksetzen (Pflicht, auch ohne Retry), dann begrenzt wiederholen.
+                    # R19-08: In einer FREMDEN Transaktion ist beides falsch: der rollback
+                    # wuerde die Arbeit des Aufrufers verwerfen, und ein Retry kann nicht
+                    # gelingen, weil sein Snapshot ungueltig bleibt (BUSY_SNAPSHOT). Der
+                    # Aufrufer entscheidet ueber seinen Neustart.
+                    fremde_tx = bool(getattr(getattr(self, "_local", None),
+                                             "fremde_tx", False))
                     _transaktion_zuruecksetzen(self)
-                    if not _ist_transiente_sperre(exc) or versuch >= WRITE_RETRIES - 1:
+                    if (fremde_tx or not _ist_transiente_sperre(exc)
+                            or versuch >= WRITE_RETRIES - 1):
                         raise
                     versuch += 1
                     # R18-10: Nach dem ersten Timeout nur noch kurz warten. Drei volle
@@ -1284,15 +1296,51 @@ class Store:
             return rows
         uebersprungen = 0
         behalten: list[tuple] = []
-        belegt_cache: dict[str, dict[int, str]] = {}
-        # Hashes des Batches je Origin: eine Bestandszeile mit einem dieser Hashes wandert
-        # per ON CONFLICT auf ihre neue Position — ihre ALTE Position wird damit frei.
-        im_batch: dict[str, set[str]] = {}
+        # Zeilen je Dokument-Origin und die Zielposition je Hash.
+        nach_origin: dict[str, list[tuple]] = {}
         for r in rows:
             origin = r[2] or ""
             if not origin or self.ist_sammeltopf(origin):
                 continue
-            im_batch.setdefault(origin, set()).add(r[-1])
+            nach_origin.setdefault(origin, []).append(r)
+        ziel: dict[str, dict[str, int]] = {
+            origin: {r[-1]: r[5] for r in rs} for origin, rs in nach_origin.items()
+        }
+        # R19-07: Fixpunkt statt pauschaler Freigabe. Vorher galt eine Position als frei,
+        # sobald ihr Hash IRGENDWO im Batch stand. Wurde diese Batch-Zeile anschliessend
+        # uebersprungen (weil ihre Zielposition von einem Nicht-Batch-Hash belegt war),
+        # blieb sie auf ihrer alten Position — und die naechste neue Zeile setzte sich
+        # daneben: zwei gueltige Fassungen je (origin,position), beide in search
+        # (gemessen 03.12.: [A@0,B@1] + add_many([B,C]) -> B@1 und C@1).
+        # Gesperrt wird eine Zeile, wenn die fremde Fassung an ihrer Zielposition bleibt:
+        # nicht im Batch, im Batch aber mit gleicher Zielposition, oder selbst gesperrt.
+        gesperrt: dict[str, set[str]] = {}
+        for origin, rs in nach_origin.items():
+            belegt = {
+                pos: h for pos, h in conn.execute(
+                    "SELECT position, hash FROM entries WHERE origin=? "
+                    "AND valid_until='' AND position IS NOT NULL", (origin,))}
+            blockiert: set[str] = set()
+            while True:
+                neu = False
+                for r in rs:
+                    p, h = r[5], r[-1]
+                    if h in blockiert:
+                        continue
+                    vorhanden = belegt.get(p)
+                    if vorhanden is None or vorhanden == h:
+                        continue
+                    ziel_von_vorhanden = ziel[origin].get(vorhanden)
+                    if (vorhanden not in blockiert
+                            and ziel_von_vorhanden is not None
+                            and ziel_von_vorhanden != p):
+                        # Der Kollege raeumt die Position wirklich: er kommt woanders an.
+                        continue
+                    blockiert.add(h)
+                    neu = True
+                if not neu:
+                    break
+            gesperrt[origin] = blockiert
 
         for r in rows:
             origin = r[2] or ""
@@ -1301,30 +1349,12 @@ class Store:
                 # `if not origin or ist_sammeltopf`), jede Zeile ist ihr eigener Fakt.
                 behalten.append(r)
                 continue
-            if origin not in belegt_cache:
-                belegt = {
-                    pos: h for pos, h in conn.execute(
-                        "SELECT position, hash FROM entries WHERE origin=? "
-                        "AND valid_until='' AND position IS NOT NULL", (origin,))}
-                # R18-06/R18-09: Der Cache bildet den ENDZUSTAND des Batches, nicht nur den
-                # DB-Vorzustand. Vorher blieb er stehen, sobald er einmal gebaut war: ein
-                # Batch-Kollege, der seine Zeile verschiebt (A: 0 -> 1), machte die
-                # Zielposition von C (0) frei — C fiel trotzdem weg (gemessen 03.12.:
-                # Rueckgabe 0, Inhalt still verloren). Dieselbe Luecke verwarf eine reine
-                # Umsortierung komplett (jede Zielposition trug einen anderen Hash).
-                for pos, h in list(belegt.items()):
-                    if h in im_batch[origin]:
-                        del belegt[pos]
-                belegt_cache[origin] = belegt
             # R18-22: `position` ist NOT NULL DEFAULT 0 (Produktion: 0 NULLs), add()
             # schreibt 0 und nicht NULL — der frueher hier stehende `is None`-Zweig war
             # unerreichbar und ist entfernt.
-            vorhanden = belegt_cache[origin].get(r[5])
-            if vorhanden is not None and vorhanden != r[-1]:
+            if r[-1] in gesperrt.get(origin, ()):
                 uebersprungen += 1
                 continue
-            # Fortschreiben: der naechste Batch-Kollege sieht diese Position als belegt.
-            belegt_cache[origin][r[5]] = r[-1]
             behalten.append(r)
         if uebersprungen:
             # Nicht still: der Aufrufer bekommt 0 zurueck (das heisst sonst "war schon
@@ -1426,9 +1456,17 @@ class Store:
         # bleibt Teil der fremden Transaktion.
         eigene_tx = not conn.in_transaction
         if eigene_tx:
+            if getattr(self._local, "fremde_tx", False):
+                # Die frueher fremde Transaktion ist beendet; die naechste Sperre darf
+                # wieder zurueckgerollt und wiederholt werden.
+                self._local.fremde_tx = False
             conn.execute("BEGIN IMMEDIATE")
         else:
             conn.execute("SAVEPOINT fts5_add_many")
+            # R19-08: Kennzeichen fuer den Dekorator. Ohne es rollte ein BUSY im
+            # Savepoint-Zweig die GANZE Verbindung zurueck (fremde Arbeit weg) und der
+            # Retry committete den Batch als eigene Transaktion.
+            self._local.fremde_tx = True
         try:
             # COUNT-Differenz statt cursor.rowcount/total_changes: die FTS-Trigger zaehlen
             # sonst mit und liefern ein Vielfaches der echten Einfuegungen.
@@ -2160,8 +2198,13 @@ class Store:
             "  AND e.origin IS NOT NULL AND e.origin <> ''").fetchall()
 
         def endet_gueltig(start: int) -> bool:
+            # R19-09: kein Deckel. Ein Limit von 10 (Startzeile mitgezaehlt) kippte echte
+            # Ketten mit 10-19 Gliedern in die Kategorie "Luecke" — in der Produktion 62
+            # von 63 Kandidaten. Ein --ketten-Lauf haette den Kopf direkt ans Kettenende
+            # gehaengt und die Zwischenglieder uebersprungen. Der Zyklus wird ueber
+            # `gesehen` erkannt; mehr als einmal laesst sich keine id besuchen.
             aktuell, gesehen = start, set()
-            for _ in range(10):
+            while True:
                 row = conn.execute(
                     "SELECT superseded_by, valid_until FROM entries WHERE id=?",
                     (aktuell,)).fetchone()
@@ -2174,7 +2217,6 @@ class Store:
                     return False
                 gesehen.add(folge)
                 aktuell = folge
-            return False
 
         zaehler = {"tot": 0, "fremde_pos": 0, "kette": 0}
         kandidaten = []

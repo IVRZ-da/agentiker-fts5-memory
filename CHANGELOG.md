@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.48] — 2026-12-03
+
+**Bug-Hunt Runde 19, Fixwelle 1: Positionsfreigabe, Savepoint-BUSY, Kettenlaenge (R19-07/08/09).**
+
+- **R19-07** `_ohne_belegte_positionen` gibt eine Position erst frei, wenn die Batch-Zeile,
+  die sie raeumt, wirklich an ihrer Zielposition ankommt (Fixpunkt ueber alle Batch-Zeilen).
+  Vorher genuegte es, dass ihr Hash irgendwo im Batch stand: wurde diese Zeile danach
+  uebersprungen, blieb sie auf ihrer alten Position und die naechste neue Zeile setzte sich
+  daneben — zwei gueltige Fassungen je (origin, position), beide in `search`
+  (`[A@0,B@1]` + `add_many([B,C])` -> `B@1` und `C@1`). Umsortierung und Tausch bleiben
+  unveraendert moeglich.
+- **R19-08** Der SAVEPOINT-Zweig von `add_many` meldet dem Dekorator ueber
+  `_local.fremde_tx`, dass die offene Transaktion dem Aufrufer gehoert. Ein
+  `SQLITE_BUSY_SNAPSHOT` rollt sie damit nicht mehr weg, und der Retry entfaellt (er kann in
+  einem ungueltigen Snapshot nicht gelingen). Vorher war der Batch dauerhaft committet und
+  die Aufrufer-Transaktion still verschwunden. Eine eigene Transaktion setzt das Kennzeichen
+  wieder zurueck.
+- **R19-09** `endet_gueltig()` hat keinen 10-Glieder-Deckel mehr; der Zyklus wird ueber die
+  besuchten ids erkannt. Vorher galten intakte Ketten mit 10–19 Gliedern als Luecke — in der
+  Produktion 62 von 63 `--ketten`-Kandidaten. Ein `--ketten --apply` haette den Kopf direkt
+  ans Kettenende gehaengt und die Zwischenglieder uebersprungen.
+
+Tests: `tests/test_r19_fixes.py` (7 Regressionstests, gegen den alten Stand rot).
+
 ## [0.1.47] — 2026-12-03
 
 **R18-15 praezisiert: `relink_superseded` fasst Ketten nicht mehr an.**
