@@ -246,6 +246,7 @@ def test_relink_laesst_kette_in_ruhe(st):
     conn.execute("UPDATE entries SET superseded_by=0 WHERE id=?", (b_id,))
     conn.commit()
     ruhig = st.relink_superseded(dry_run=True)
-    assert ruhig["kette"] == 0 and ruhig["geprueft"] == 0
+    # R19-03: Die Luecke wird gezaehlt (kette), aber ohne ketten=True nicht angefasst.
+    assert ruhig["kette"] >= 1 and ruhig["geprueft"] == 0
     mit = st.relink_superseded(dry_run=True, ketten=True)
     assert mit["kette"] >= 1

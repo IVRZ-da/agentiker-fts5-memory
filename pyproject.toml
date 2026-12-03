@@ -1,6 +1,6 @@
 [project]
 name = "agentiker-fts5-memory"
-version = "0.1.48"
+version = "0.1.49"
 description = "Hermes Agent memory provider: SQLite FTS5/BM25 with zero LLM calls"
 readme = "README.md"
 requires-python = ">=3.11"

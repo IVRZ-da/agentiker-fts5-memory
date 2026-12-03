@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.1.49] — 2026-12-03
+
+**Bug-Hunt Runde 19, Fixwelle 2: Transaktionsmuster, relink-Zaehler (R19-01/02/03/04/05/10).**
+
+- **R19-01/02/10** `relink_superseded`, `replace_origins` und `add()` committen keine fremde
+  Transaktion mehr. Neue Helfer `_betrete_schreib_tx`, `_beende_schreib_tx`,
+  `_brich_schreib_tx_ab` und `_in_schreib_tx` bilden das Muster aus `add_many` zentral ab:
+  eigene Transaktion → `BEGIN IMMEDIATE`/`commit()`, fremde → `SAVEPOINT`/`RELEASE` und
+  `_local.fremde_tx`. Zusaetzlich umgestellt: `forget`, `forget_origin`,
+  `prune_session_fakten`, `prune_superseded`, `purge_missing_origins`, `set_meta`.
+  `log_query` und `forget_content` bleiben beim eigenen Abschluss (fire-and-forget,
+  kein Aufrufer-Transaktionspfad).
+- **R19-03** `relink_superseded` zaehlt Kettenluecken auch ohne `ketten=True`; das Ergebnis
+  traegt zusaetzlich `nicht_angefasst`. Vorher meldete der Dry-Run „Kettenenden 0", obwohl
+  in der Produktion 63 Luecken liegen.
+- **R19-04** Docstring nennt die gemessenen 63 Kettenluecken statt der 183 Zeiger aus dem
+  Runde-18-Report.
+- **R19-05** Der Env-Grenzverstoss loggt den tatsaechlich bleibenden Config-Wert, nicht
+  „Default".
+- **Vertragsaenderung:** Der Store heilt eine offene Transaktion des Aufrufers nicht mehr
+  (rollback + Retry committete den Batch und verwarf die Aufrufer-Arbeit — R19-08-Klasse).
+  Er meldet den Konflikt; der Aufrufer beendet seine Transaktion selbst. R17-07 gilt weiter
+  fuer eine vom Store selbst haengengelassene Transaktion (der Dekorator raeumt sie bei
+  eigenen Schreibpfaden auf).
+
+Tests: `tests/test_r19_welle2.py` (8 Faelle), `test_r17_fixes.py`/`test_r18_fixes.py` an den
+neuen Vertrag angepasst.
+
 ## [0.1.48] — 2026-12-03
 
 **Bug-Hunt Runde 19, Fixwelle 1: Positionsfreigabe, Savepoint-BUSY, Kettenlaenge (R19-07/08/09).**

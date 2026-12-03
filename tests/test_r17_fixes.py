@@ -133,7 +133,13 @@ def test_io_fehler_verwirft_weiterhin_die_verbindung():
 
 # ------------------------------------------------------ R17-07 am echten Store
 def test_nach_busy_snapshot_ist_der_store_weiterschreibfaehig(db):
-    """Kern von R17-07: veralteter Lese-Snapshot -> busy_snapshot -> danach Heilung."""
+    """R17-07 + R19-10: Der Store heilt keine FREMDE Transaktion mehr.
+
+    Frueher rollte er die Aufrufer-TX bei ``database is locked`` zurueck, wiederholte und
+    committete den Write — die Arbeit des Aufrufers war still weg (R19-08-Klasse). Jetzt
+    meldet er den Konflikt; der Aufrufer beendet seine TX selbst und ist danach sofort
+    wieder schreibfaehig.
+    """
     store = Store(db)
     assert store.add("erster Fakt", origin="tool") is not None
 
@@ -146,10 +152,13 @@ def test_nach_busy_snapshot_ist_der_store_weiterschreibfaehig(db):
     try:
         fremd.execute("UPDATE entries SET scope='fremd' WHERE 1")
         fremd.commit()
-        # Ohne Fix stirbt dieser Write sofort und der Thread bleibt tot.
+        with pytest.raises(sqlite3.OperationalError):
+            store.add("zweiter Fakt nach fremdem Commit", origin="tool")
+        assert conn.in_transaction is True, "die Transaktion gehoert dem Aufrufer"
+        conn.rollback()
         neue_id = store.add("zweiter Fakt nach fremdem Commit", origin="tool")
-        assert neue_id is not None, "Write nach busy_snapshot muss gelingen"
-        assert conn.in_transaction is False, "Transaktion muss zurueckgesetzt sein"
+        assert neue_id is not None, "nach dem rollback muss der Write gelingen"
+        assert conn.in_transaction is False
         assert any("zweiter Fakt" in h["content"] for h in store.search("zweiter Fakt"))
     finally:
         fremd.close()
@@ -157,7 +166,7 @@ def test_nach_busy_snapshot_ist_der_store_weiterschreibfaehig(db):
 
 
 def test_busy_snapshot_mehrfach_hintereinander(db, geschwind):
-    """Zweimal hintereinander: der Store bleibt schreibfaehig (kein schleichender Zustand)."""
+    """Dreimal: der Store bleibt schreibfaehig (kein schleichender Zustand)."""
     store = Store(db)
     store.add("basis", origin="tool")
     for runde in range(3):
@@ -168,8 +177,10 @@ def test_busy_snapshot_mehrfach_hintereinander(db, geschwind):
         fremd.execute("UPDATE entries SET scope=? WHERE id=(SELECT MIN(id) FROM entries)", (f"r{runde}",))
         fremd.commit()
         fremd.close()
+        with pytest.raises(sqlite3.OperationalError):
+            store.add(f"fakt {runde}", origin="tool")
+        conn.rollback()
         assert store.add(f"fakt {runde}", origin="tool") is not None
-        assert conn.in_transaction is False
     store.close()
 
 

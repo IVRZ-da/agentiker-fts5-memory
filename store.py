@@ -103,6 +103,71 @@ def _setze_busy_timeout(store: Any, millisekunden: Optional[int]) -> None:
         pass
 
 
+def _betrete_schreib_tx(store: Any, conn: sqlite3.Connection) -> bool:
+    """Merkt sich, wem die offene Transaktion gehoert (R19-01/02/08/10).
+
+    Rueckgabe ``True``: diese Methode besitzt die Transaktion und muss sie am Ende
+    committen. ``False``: es ist eine FREMDE Transaktion des Aufrufers offen — dann
+    wird nur ein SAVEPOINT betreten und ``_local.fremde_tx`` gesetzt, damit der
+    Retry-Dekorator sie weder zurueckrollt noch wiederholt.
+
+    Ohne diesen gemeinsamen Einstieg kehrte die R18-16-Klasse zurueck: von vier
+    Schreibmethoden hatten drei ein eigenes ``commit()`` auf fremder Arbeit.
+    """
+    eigene = not conn.in_transaction
+    local = getattr(store, "_local", None)
+    if local is None:
+        return eigene
+    if eigene:
+        # Eine frueher fremde Transaktion ist beendet; die naechste Sperre darf wieder
+        # zurueckgerollt und wiederholt werden.
+        if getattr(local, "fremde_tx", False):
+            local.fremde_tx = False
+    else:
+        local.fremde_tx = True
+    return eigene
+
+
+def _beende_schreib_tx(conn: sqlite3.Connection, eigene: bool, name: str) -> None:
+    """Commit bei eigener Transaktion, RELEASE des SAVEPOINT bei fremder."""
+    if eigene:
+        conn.commit()
+    else:
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+
+
+def _brich_schreib_tx_ab(conn: sqlite3.Connection, eigene: bool, name: str) -> None:
+    """Rollback bei eigener Transaktion, ROLLBACK TO/RELEASE bei fremder."""
+    if eigene:
+        conn.rollback()
+        return
+    try:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+    except sqlite3.Error:
+        # SQLite hat die Transaktion bereits selbst zurueckgerollt.
+        pass
+
+
+def _in_schreib_tx(store: Any, conn: sqlite3.Connection, name: str, arbeit):
+    """Fuehrt ``arbeit()`` in einer eigenen Transaktion oder einem SAVEPOINT aus (R19-01/02/10).
+
+    Fuer kurze Schreibpfade, deren Body nur aus Statements besteht. Komplexe Methoden
+    (add_many, replace_origins) verwalten den Rahmen selbst, nutzen aber dieselben drei
+    Helfer.
+    """
+    eigene = _betrete_schreib_tx(store, conn)
+    if not eigene:
+        conn.execute(f"SAVEPOINT {name}")
+    try:
+        ergebnis = arbeit()
+    except BaseException:
+        _brich_schreib_tx_ab(conn, eigene, name)
+        raise
+    _beende_schreib_tx(conn, eigene, name)
+    return ergebnis
+
+
 def _transaktion_zuruecksetzen(store: Any) -> None:
     """Offene Transaktion der Thread-Verbindung zuruecknehmen (R17-07).
 
@@ -1412,17 +1477,24 @@ class Store:
         # (gemessen: zwei gueltige Fassungen, beide in search). Der Weg zurueck fuer
         # Dokumente ist replace_origins — add() auf einem solchen Origin meldet dann
         # "war schon da" (None), statt den Bestand zu verwirren.
-        if not origin or self.ist_sammeltopf(origin):
-            # R14-06: eine geschlossene Zeile wird reaktiviert statt verschluckt; eine
-            # offene bleibt unberuehrt (kein RETURNING-Treffer) -> add() bleibt idempotent.
-            # R15-04: scope/skill/source der reaktivierten Zeile folgen dem Aufrufer,
-            # leere Werte ueberschreiben nichts.
-            #
-            # R17-07: der Schreibvorgang laeuft in einem with-Block. Ein nacktes
-            # conn.commit() am Ende liess die Transaktion bei einem Fehler (z. B.
-            # "database is locked") offen — danach war der Thread dauerhaft
-            # schreibunfaehig (SQLITE_BUSY_SNAPSHOT bei jedem weiteren Write).
-            with conn:
+        # R19-10: Eine offene Transaktion des Aufrufers ist FREMDE Arbeit — ein
+        # `with conn:` committete sie mit und machte sein rollback() unmoeglich. Bei
+        # eigener Transaktion bleibt es beim impliziten Commit (add() ist der heisseste
+        # Pfad, kein BEGIN IMMEDIATE), bei fremder wird ein SAVEPOINT betreten.
+        eigene_tx = _betrete_schreib_tx(self, conn)
+        if not eigene_tx:
+            conn.execute("SAVEPOINT fts5_add")
+        try:
+            if not origin or self.ist_sammeltopf(origin):
+                # R14-06: eine geschlossene Zeile wird reaktiviert statt verschluckt; eine
+                # offene bleibt unberuehrt (kein RETURNING-Treffer) -> add() bleibt idempotent.
+                # R15-04: scope/skill/source der reaktivierten Zeile folgen dem Aufrufer,
+                # leere Werte ueberschreiben nichts.
+                #
+                # R17-07: der Schreibvorgang laeuft in einer Transaktion. Ein nacktes
+                # conn.commit() am Ende liess die Transaktion bei einem Fehler (z. B.
+                # "database is locked") offen — danach war der Thread dauerhaft
+                # schreibunfaehig (SQLITE_BUSY_SNAPSHOT bei jedem weiteren Write).
                 cur = conn.execute(
                     "INSERT INTO entries(created_at, source, origin, scope, skill, "
                     "content, hash) VALUES(?,?,?,?,?,?,?) "
@@ -1433,13 +1505,15 @@ class Store:
                     "WHERE entries.valid_until <> '' "
                     "RETURNING id",
                     werte)
-                zeile = cur.fetchone()
-        else:
-            with conn:
+            else:
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
                     "content, hash) VALUES(?,?,?,?,?,?,?) RETURNING id", werte)
-                zeile = cur.fetchone()
+            zeile = cur.fetchone()
+        except BaseException:
+            _brich_schreib_tx_ab(conn, eigene_tx, "fts5_add")
+            raise
+        _beende_schreib_tx(conn, eigene_tx, "fts5_add")
         return zeile[0] if zeile else None
 
     @_heilt_io_fehler
@@ -1450,16 +1524,11 @@ class Store:
         rows = self._rows_for(items, time.strftime("%Y-%m-%dT%H:%M:%S"))
         if not rows:
             return 0
-        # R18-16: Eine bereits offene Transaktion ist FREMDE Arbeit. Sie wird nicht mehr
-        # committet (`if conn.in_transaction: conn.commit()` machte ein spaeteres
-        # rollback() des Aufrufers unmoeglich); der Batch laeuft als SAVEPOINT darin und
-        # bleibt Teil der fremden Transaktion.
-        eigene_tx = not conn.in_transaction
+        # R18-16/R19-08: Eine bereits offene Transaktion ist FREMDE Arbeit. Sie wird
+        # nicht committet; der Batch laeuft als SAVEPOINT darin. _betrete_schreib_tx
+        # setzt auch das Kennzeichen, an dem der Dekorator eine fremde TX erkennt.
+        eigene_tx = _betrete_schreib_tx(self, conn)
         if eigene_tx:
-            if getattr(self._local, "fremde_tx", False):
-                # Die frueher fremde Transaktion ist beendet; die naechste Sperre darf
-                # wieder zurueckgerollt und wiederholt werden.
-                self._local.fremde_tx = False
             conn.execute("BEGIN IMMEDIATE")
         else:
             conn.execute("SAVEPOINT fts5_add_many")
@@ -1487,21 +1556,10 @@ class Store:
             if rows:
                 self._insert_rows(conn, rows)
             after = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-            if eigene_tx:
-                conn.commit()
-            else:
-                conn.execute("RELEASE fts5_add_many")
         except BaseException:
-            if eigene_tx:
-                conn.rollback()
-            else:
-                try:
-                    conn.execute("ROLLBACK TO fts5_add_many")
-                    conn.execute("RELEASE fts5_add_many")
-                except sqlite3.Error:
-                    # SQLite hat die Transaktion bereits selbst zurueckgerollt.
-                    pass
+            _brich_schreib_tx_ab(conn, eigene_tx, "fts5_add_many")
             raise
+        _beende_schreib_tx(conn, eigene_tx, "fts5_add_many")
         return after - before
 
     # ---------------------------------------------------------- reconciliation
@@ -1539,9 +1597,14 @@ class Store:
         # lesen und danach schreiben — Ergebnis sind ZWEI gueltige Fassungen derselben
         # Datei (gemessen 01.12.2026: search('FASSUNG B') lieferte 2 Treffer).
         # IMMEDIATE holt die Schreibsperre sofort; der zweite Laeufer wartet (timeout=10).
-        if conn.in_transaction:
-            conn.commit()          # offene Vorarbeit dieses Threads zuerst sichern
-        conn.execute("BEGIN IMMEDIATE")
+        # R19-02: Eine offene Transaktion des Aufrufers ist FREMDE Arbeit. Sie wird nicht
+        # mehr committet (`if conn.in_transaction: conn.commit()` machte ein spaeteres
+        # rollback() des Aufrufers unmoeglich); der Lauf betritt einen SAVEPOINT darin.
+        eigene_tx = _betrete_schreib_tx(self, conn)
+        if eigene_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            conn.execute("SAVEPOINT fts5_replace")
         try:
             for origin, items in mapping.items():
                 if not origin or origin in self.PROTECTED_ORIGINS:
@@ -1676,9 +1739,9 @@ class Store:
                         "WHERE origin=? AND valid_until=''", (now, origin))
                     superseded += cur.rowcount or 0
         except BaseException:
-            conn.rollback()
+            _brich_schreib_tx_ab(conn, eigene_tx, "fts5_replace")
             raise
-        conn.commit()
+        _beende_schreib_tx(conn, eigene_tx, "fts5_replace")
         return {"added": added, "removed": removed,
                 "superseded": superseded, "reactivated": reactivated}
 
@@ -1853,16 +1916,19 @@ class Store:
             weg.append(origin)
         if not weg:
             return 0
-        deleted = 0
-        with conn:
+        # R19-10: eigene Transaktion oder SAVEPOINT in der des Aufrufers.
+        def arbeit():
+            geloescht = 0
             for origin in weg:
                 # R14-07: auch hier KEIN Quellenfilter. Er stand in zwei Abfragen
                 # (Kandidatenliste und DELETE); nur die erste zu fixen liess die Zeile
                 # source='project' stehen und meldete deleted=0. `weg` enthaelt bereits
                 # nur Datei-Origins dieses Homes, nicht in PROTECTED_ORIGINS.
-                deleted += conn.execute(
+                geloescht += conn.execute(
                     "DELETE FROM entries WHERE origin=?", (origin,)).rowcount
-        return deleted
+            return geloescht
+
+        return _in_schreib_tx(self, conn, "fts5_purge", arbeit)
 
     def optimize(self, vacuum_freelist_pct: float = 15.0) -> dict[str, Any]:
         """FTS-Segmente zusammenfassen, WAL zurueckgeben, DB bei Bedarf verdichten.
@@ -2180,9 +2246,12 @@ class Store:
         * ``fremde_pos`` — Ziel steht an einer ANDEREN Position (Altlast vor R17-10;
           Produktion 03.12.: 48 Zeiger).
         * ``kette``      — Ziel ist geschlossen und die Kette endet NICHT in einer
-          gueltigen Zeile (183 Zeiger). Das ist eine Kettenluecke, kein falscher Zeiger:
-          ein Re-Link wuerde Zwischenglieder ueberspringen. Deshalb nur mit
-          ``ketten=True``.
+          gueltigen Zeile (Produktion 03.12.: 63 Luecken; die 183 im Runde-18-Report
+          waren die Zeiger auf geschlossene Zeilen vor der Praezisierung in 0.1.47).
+          Das ist eine Kettenluecke, kein falscher Zeiger: ein Re-Link auf die aktuelle
+          Fassung wuerde Zwischenglieder ueberspringen. Deshalb nur mit ``ketten=True``.
+          ``nicht_angefasst`` nennt die Luecken, die ein Dry-Run ohne ``ketten=True``
+          gesehen, aber nicht in die Kandidatenliste genommen hat.
 
         Gesetzt wird die gueltige Zeile an der EIGENEN Position; gibt es keine, 0
         ("ersatzlos verschwunden"). ``dry_run`` (Default) zaehlt nur.
@@ -2219,20 +2288,34 @@ class Store:
                 aktuell = folge
 
         zaehler = {"tot": 0, "fremde_pos": 0, "kette": 0}
+        nicht_angefasst = 0
         kandidaten = []
         for eid, origin, pos, sup, art in zeilen:
             if self.ist_sammeltopf(origin or ""):
                 continue
-            if art == "kette" and (not ketten or endet_gueltig(sup)):
+            if art == "kette" and endet_gueltig(sup):
+                # Intakte Kette: keine Luecke, kein Kandidat.
+                continue
+            if art == "kette" and not ketten:
+                # R19-03: zaehlen statt verschweigen. Der Dry-Run ohne --ketten meldete
+                # "Kettenenden 0", obwohl in der Produktion 63 Luecken liegen; der
+                # Operator las daraus "nichts zu tun". Angefasst wird weiterhin nichts.
+                zaehler["kette"] += 1
+                nicht_angefasst += 1
                 continue
             zaehler[art] += 1
             kandidaten.append((eid, origin, pos))
         if dry_run or not kandidaten:
             return {**zaehler, "geprueft": len(kandidaten), "geaendert": 0,
+                    "nicht_angefasst": nicht_angefasst,
                     "dry_run": int(bool(dry_run))}
-        if conn.in_transaction:
-            conn.commit()
-        conn.execute("BEGIN IMMEDIATE")
+        # R19-01: dieselbe Regel wie in add_many (R18-16). Eine offene Transaktion des
+        # Aufrufers wird nicht committet; der Lauf betritt einen SAVEPOINT darin.
+        eigene_tx = _betrete_schreib_tx(self, conn)
+        if eigene_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            conn.execute("SAVEPOINT fts5_relink")
         try:
             cur = conn.executemany(
                 "UPDATE entries SET superseded_by=COALESCE(("
@@ -2240,12 +2323,12 @@ class Store:
                 "  AND n.valid_until='' ORDER BY n.id DESC LIMIT 1), 0) "
                 "WHERE id=? AND valid_until<>''",
                 [(origin, pos, eid) for eid, origin, pos in kandidaten])
-            conn.commit()
         except BaseException:
-            conn.rollback()
+            _brich_schreib_tx_ab(conn, eigene_tx, "fts5_relink")
             raise
+        _beende_schreib_tx(conn, eigene_tx, "fts5_relink")
         return {**zaehler, "geprueft": len(kandidaten), "geaendert": cur.rowcount,
-                "dry_run": 0}
+                "nicht_angefasst": nicht_angefasst, "dry_run": 0}
 
     @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:
@@ -2253,9 +2336,14 @@ class Store:
         ziel = int(entry_id)
         # R14-P3: sonst blieb ein toter Verweis stehen — superseded_by zeigte auf eine
         # geloeschte id, jeder spaetere Blick auf die Historie lief ins Leere.
-        conn.execute("UPDATE entries SET superseded_by=0 WHERE superseded_by=?", (ziel,))
-        cur = conn.execute("DELETE FROM entries WHERE id=?", (ziel,))
-        conn.commit()
+        # R19-10: eigene Transaktion oder SAVEPOINT in der des Aufrufers. Zwei
+        # Statements, deshalb als Block — ein Fehler dazwischen darf keine Zeile
+        # geloescht zuruecklassen.
+        def arbeit():
+            conn.execute("UPDATE entries SET superseded_by=0 WHERE superseded_by=?", (ziel,))
+            return conn.execute("DELETE FROM entries WHERE id=?", (ziel,))
+
+        cur = _in_schreib_tx(self, conn, "fts5_forget", arbeit)
         return bool(cur.rowcount)
 
     @_heilt_io_fehler
@@ -2271,7 +2359,8 @@ class Store:
         grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
                                time.localtime(time.time() - tage * 86400))
         conn = self._connect()
-        with conn:
+        # R19-10: eigene Transaktion oder SAVEPOINT in der des Aufrufers.
+        def arbeit():
             weg = conn.execute(
                 "DELETE FROM entries "
                 "WHERE (origin LIKE 'session:%' OR origin LIKE 'delegation:%') "
@@ -2281,14 +2370,17 @@ class Store:
             # (eine gueltige Zeile zeigt auf die Sitzungszeile, die sie ersetzt hat).
             # R16-03: derselbe Helfer wie forget()/forget_content().
             tote = self._raeume_tote_verweise(conn)
+            return weg, probe, tote
+
+        weg, probe, tote = _in_schreib_tx(self, conn, "fts5_prune_session", arbeit)
         return {"session_fakten": weg, "meta_probe": probe, "tote_verweise": tote}
 
     @_heilt_io_fehler
     def forget_origin(self, origin: str) -> int:
         """Loescht alles, was aus einer bestimmten Quelle importiert wurde (Re-Import)."""
         conn = self._connect()
-        cur = conn.execute("DELETE FROM entries WHERE origin=?", (origin,))
-        conn.commit()
+        cur = _in_schreib_tx(self, conn, "fts5_forget_origin", lambda: conn.execute(
+            "DELETE FROM entries WHERE origin=?", (origin,)))
         return cur.rowcount
 
     @_heilt_io_fehler
@@ -2487,9 +2579,8 @@ class Store:
         grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
                                time.localtime(time.time() - int(max_days) * 86400 - 3600))
         conn = self._connect()
-        cur = conn.execute(
-            "DELETE FROM entries WHERE valid_until<>'' AND valid_until < ?", (grenze,))
-        conn.commit()
+        cur = _in_schreib_tx(self, conn, "fts5_prune_superseded", lambda: conn.execute(
+            "DELETE FROM entries WHERE valid_until<>'' AND valid_until < ?", (grenze,)))
         self._stats_cache = None
         return cur.rowcount or 0
 
@@ -2564,9 +2655,9 @@ class Store:
     @_heilt_io_fehler
     def set_meta(self, key: str, value: str) -> None:
         conn = self._connect()
-        conn.execute("INSERT INTO meta(key, value) VALUES(?,?) "
-                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
-        conn.commit()
+        _in_schreib_tx(self, conn, "fts5_meta", lambda: conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value))))
         self._stats_cache = None
 
     def get_meta(self, key: str, default: str = "") -> str:

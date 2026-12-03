@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.48"
+PLUGIN_VERSION = "0.1.49"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -458,7 +458,9 @@ def _load_settings() -> dict[str, Any]:
         # FTS5_MEMORY_TOKENS=-5 das prefetch dauerhaft still ab, ohne Warnung.
         verstoss = _grenzen(key, zahl)
         if verstoss:
-            logger.warning("fts5_memory: %s — Default %r bleibt", verstoss, DEFAULTS[key])
+            # R19-05: cfg[key] ist hier bereits der Wert aus config.yaml — "Default
+            # bleibt" war falsch und schickte die Diagnose in die Irre.
+            logger.warning("fts5_memory: %s — %r aus config bleibt", verstoss, cfg[key])
             continue
         cfg[key] = zahl
     return cfg
