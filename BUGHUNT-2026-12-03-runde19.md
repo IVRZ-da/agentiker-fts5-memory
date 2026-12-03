@@ -66,4 +66,18 @@
 
 ## Status
 
-17 Findings in Session `400c01f5-318` (5 × P2, 8 × P3, 4 × INFO). Keine Fixes angewendet, kein Commit.
+17 Findings in Session `400c01f5-318` (5 × P2, 8 × P3, 4 × INFO).
+
+## Fix-Status
+
+**Welle 1 (P2) — gefixt in 0.1.48, Commit 3a4104b, deployed.**
+
+| Finding | Umsetzung | Beleg |
+|---|---|---|
+| R19-09 | `endet_gueltig()` ohne 10-Glieder-Deckel, Zyklus über besuchte ids | `--ketten` auf Prod-Kopie: 63 → 1 echter Kandidat; Test mit 12/15-gliedriger Kette |
+| R19-07 | Fixpunkt in `_ohne_belegte_positionen`: Position erst frei, wenn der Batch-Kollege sie wirklich räumt | `[A@0,B@1]`+`add_many([B,C])` → rc=0, keine Doppelbelegung; Tausch und Wachstumsfall bleiben grün |
+| R19-08 | `_local.fremde_tx` + kein Rollback/Retry bei fremder TX | echter `SQLITE_BUSY_SNAPSHOT`: Aufrufer-TX bleibt offen, Batch nicht dauerhaft |
+
+Kennzahlen: 7 neue Tests (`tests/test_r19_fixes.py`), gegen den alten Stand 4× rot; volle Suite rc=0; Coverage TOTAL 95 % (vorher 95 %, 2278 Zeilen); ruff sauber; Version 0.1.48 an vier Stellen; Deploy + `verify.sh` + E2E über `hermes -z` OK.
+
+Offen: Wellen 2 und 3 (R19-01/02/10 Fremd-Commit an drei Stellen, R19-03/04 Zähler und Doku, R19-11/12/14 Quellenvalidierung, R19-06/13/17, R19-15 Testlücken, R19-16 Datenaltlast).
