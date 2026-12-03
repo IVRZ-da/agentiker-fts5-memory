@@ -97,5 +97,21 @@ und Welle 4 (Datenreparatur) stehen.
 | R18-11 IO-Zweig ohne Klassifikation | **gefixt** | IO→Sperre wird wiederholt (3 Aufrufe), zweiter IO-Fehler propagiert |
 | R18-01 add_many-Rollback ungetestet | **Test ergänzt** | `test_add_many_fehler_laesst_keine_offene_transaktion` |
 
-Offen: R18-02/03/12/13/18/21 (Config-Klasse, Welle 3), R18-04/05/14/17/19/20 (Rest-Testlücken),
-R18-15 (48 Altzeiger, Welle 4), R18-22 (tote Zweige).
+## Fixstand 0.1.46 (2026-12-03)
+
+Welle 3 (Config-Klasse) und Welle 4 (Tests, Altzeiger, tote Zweige) sind gefahren.
+
+| Befund | Status | Nachweis |
+|--------|--------|----------|
+| R18-02 includeSources-Liste | **gefixt** | Liste → `skill,memory`; kaputter Altbestand heilt im Filter (prefetch liefert wieder) |
+| R18-03 bool als Zahl | **gefixt** | Loader + `_zahl` weisen bool ab |
+| R18-12 Env ohne Grenzen | **gefixt** | `TOKENS=-5/999999`, `MAX_HITS=999999` → Default |
+| R18-13 dbPath | **gefixt** | Verzeichnis/relativ/`:memory:` → 400 bzw. Default |
+| R18-18 Banner-Kurzform | **gefixt** | 0 = aus, Kurzform gekürzt, Budget in beiden Zweigen gehalten |
+| R18-21 `_int_arg`/`_zahl` | **gefixt** | Decimal, 10**400, unhashbarer Name, bool |
+| R18-22 tote Zweige | **entfernt** | position NOT NULL belegt per Test |
+| R18-14 Testlücken | **10 Tests übernommen** | `tests/test_r18_proposals.py` (Kill-Quote 94,2 %) |
+| R18-15 48 Altzeiger | **Werkzeug + Live-Reparatur** | `tools/relink_superseded.py`, Backup + Vorher/Nachher |
+
+Offen: R18-04/05/17/19/20 (in den übernommenen Tests adressiert, sofern dort abgedeckt),
+R18-21-Rest (Out-of-range bleibt bewusst Default + Warnung, R17-01-Regel).

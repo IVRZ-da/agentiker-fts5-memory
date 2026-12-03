@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.1.46] — 2026-12-03
+
+**Bug-Hunt Runde 18, Fixwelle 3+4: Config-Klasse, Testluecken, Altzeiger (R18-02/03/12/13/18/21/22/15).**
+
+- **R18-02 (P2): `includeSources` als YAML-Liste schaltete den Recall still ab.**
+  `str(['skill','memory'])` ergab `"['skill', 'memory']"`, der Filter splittete an `,` und
+  traf nie — prefetch dauerhaft leer, keine Warnung. Jetzt normalisiert `_quellen_liste()`
+  Listen UND Komma-Strings (auch Klammern/Anfuehrungszeichen) an allen drei Eingaengen;
+  ein kaputter Altbestand in config.yaml heilt beim naechsten Turn.
+- **R18-03 (P3): `bool` ist `int`.** `prefetchTokens: true` wurde zu 1 (prefetch aus),
+  `minScore: true` zu 1.0. Beide Loader-Zweige und `_zahl` weisen bool jetzt ab.
+- **R18-12 (P3): Env-Overrides umgingen alle Grenzen.** `FTS5_MEMORY_TOKENS=-5` schaltete
+  das prefetch dauerhaft still ab, `MAX_HITS=999999` riss den Suchpool auf. Env-Werte gehen
+  jetzt durch dieselbe `_grenzen`-Pruefung wie config.yaml.
+- **R18-13 (P3): `dbPath` ohne Benutzbarkeitspruefung.** Ein Verzeichnis (`/tmp`), ein
+  relativer Pfad oder `:memory:` wurde gespeichert — danach jeder Turn „GEDÆCHTNIS
+  AUSGEFALLEN". Neu `_pruefe_dbpfad()` (expanduser, absolut, kein Verzeichnis, kein
+  `:memory:`) fuer Loader, Env und Setup-Writer.
+- **R18-18 (P3): Banner-Kurzform sprengte das Budget.** `prefetchTokens=0` heisst jetzt AUS
+  (vorher schrieb der Ausfall trotzdem 50 Zeichen), und die Kurzform wird bei kleinen
+  Budgets gekuerzt statt gedehnt. Budget in beiden Zweigen exakt eingehalten.
+- **R18-21 (P3): `_int_arg` und `_zahl`.** bool ueberall abgewiesen; `Decimal`/`np.float32`
+  werden nicht mehr still trunciert; `10**400` meldet „ausserhalb des SQLite-Bereichs"
+  statt einer rohen OverflowError; ein nicht-string `tool_name` liefert sauberes JSON statt
+  TypeError. Out-of-range in config.yaml bleibt bewusst „Default + Warnung" (R17-01-Regel).
+- **R18-22 (INFO): toter Zweig entfernt.** `position` ist `NOT NULL DEFAULT 0`, `add()`
+  schreibt 0 und nicht NULL — der `is None`-Zweig in `_ohne_belegte_positionen` war
+  unerreichbar (Test belegt es).
+- **R18-15 (P2): Altzeiger reparierbar.** Neu `Store.relink_superseded(dry_run=True)`
+  und `tools/relink_superseded.py` (Backup + Dry-Run + Kontrolle): setzt `superseded_by` auf
+  die gueltige Zeile derselben Position, sonst 0. Sammeltoepfe bleiben unberuehrt.
+- **Tests:** +16 in `tests/test_r18_config.py`, +10 uebernommene Mutationstests in
+  `tests/test_r18_proposals.py`, +3 Relink-Tests. Die Vorschlaege toeten die in R18
+  ueberlebenden Mutanten (Kill-Quote 65,4 % → 94,2 % mit dieser Datei).
+
 ## [0.1.45] — 2026-12-03
 
 **Bug-Hunt Runde 18, Fixwelle 1+2: Batch-Pfad und Turn-Latenz (R18-06/07/08/09/16/10/11).**

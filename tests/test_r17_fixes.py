@@ -431,16 +431,23 @@ def test_load_settings_verwirft_unplausible_werte(monkeypatch, caplog):
 
 
 def test_banner_haelt_das_budget_in_beiden_zweigen():
-    """R17-03: der SUCHINDEX-Zweig war ungedeckelt, der except-Zweig erst ab ~31 Tokens."""
+    """R17-03: der SUCHINDEX-Zweig war ungedeckelt, der except-Zweig erst ab ~31 Tokens.
+
+    R18-18: auch die Kurzform ist jetzt gedeckelt — bei Budgets unter 43 Zeichen wird sie
+    gekuerzt, statt das Budget zu sprengen. Der Inhalt ("SUCHINDEX") steht nur, wenn er
+    hineinpasst.
+    """
     rahmen = "<fts5-memory>SUCHINDEX-FEHLER: {g} — die Suche ist ausgefallen, nicht leer.</fts5-memory>"
     lang = "OperationalError: unable to open database file " * 20
     for tokens in (5, 10, 40, 160, 400):
         text = FM.Fts5MemoryProvider._banner(rahmen, lang, tokens,
                                             "<fts5-memory>SUCHINDEX-FEHLER</fts5-memory>")
-        if len(text) > tokens * 4:
-            assert text == "<fts5-memory>SUCHINDEX-FEHLER</fts5-memory>", \
-                f"ueber Budget {tokens*4}: {len(text)} Zeichen"
-        assert "SUCHINDEX" in text
+        assert len(text) <= tokens * 4, f"ueber Budget {tokens*4}: {len(text)} Zeichen"
+        assert text, "ein positives Budget liefert nie ein leeres Banner"
+        if len(text) >= 43:
+            assert "SUCHINDEX" in text
+    # 0 heisst AUS (R18-18), nicht "Kurzform in Minimalform".
+    assert FM.Fts5MemoryProvider._banner(rahmen, lang, 0, "kurz") == ""
     knapp = FM.Fts5MemoryProvider._banner(rahmen, "kaputt", 400, "kurz")
     assert len(knapp) <= 1600 and "kaputt" in knapp
 

@@ -180,3 +180,54 @@ def test_busy_timeout_nach_erschoepften_versuchen(st, geschwind):
     with pytest.raises(sqlite3.OperationalError):
         probe(st)
     assert st._connect().execute("PRAGMA busy_timeout").fetchone()[0] == S.BUSY_TIMEOUT_MS
+
+
+# ------------------------------------------------------------------ R18-15
+def _altzeiger_bauen(st, doc):
+    """Drei Fassungen, dann einen falschen Zeiger wie aus der Zeit vor R17-10."""
+    st.replace_origins({doc: [{"content": "ALT-A"}, {"content": "ALT-B"}]})
+    st.replace_origins({doc: [{"content": "NEU-A"}, {"content": "ALT-B"}]})
+    conn = st._connect()
+    alte_id = conn.execute("SELECT id FROM entries WHERE origin=? AND content='ALT-A'",
+                           (doc,)).fetchone()[0]
+    # Zeiger auf die Zeile an Position 1 statt auf die gueltige an Position 0.
+    conn.execute("UPDATE entries SET superseded_by=(SELECT id FROM entries WHERE origin=? "
+                 "AND content='ALT-B') WHERE id=?", (doc, alte_id))
+    conn.commit()
+    return alte_id
+
+
+def test_relink_dry_run_aendert_nichts(st):
+    doc = "skills/d/dok.md"
+    alt = _altzeiger_bauen(st, doc)
+    vorher = st._connect().execute("SELECT superseded_by FROM entries WHERE id=?",
+                                   (alt,)).fetchone()[0]
+    ergebnis = st.relink_superseded(dry_run=True)
+    assert ergebnis["geprueft"] == 1
+    assert ergebnis["geaendert"] == 0
+    nachher = st._connect().execute("SELECT superseded_by FROM entries WHERE id=?",
+                                    (alt,)).fetchone()[0]
+    assert nachher == vorher
+
+
+def test_relink_setzt_zeiger_auf_dieselbe_position(st):
+    doc = "skills/d/dok.md"
+    alt = _altzeiger_bauen(st, doc)
+    assert st.relink_superseded(dry_run=False)["geaendert"] == 1
+    conn = st._connect()
+    zeiger = conn.execute("SELECT superseded_by FROM entries WHERE id=?", (alt,)).fetchone()[0]
+    ziel = conn.execute("SELECT origin, position, valid_until FROM entries WHERE id=?",
+                        (zeiger,)).fetchone()
+    quelle = conn.execute("SELECT origin, position FROM entries WHERE id=?", (alt,)).fetchone()
+    assert tuple(ziel[:2]) == tuple(quelle)
+    assert ziel[2] == ""
+    assert st.relink_superseded(dry_run=True)["geprueft"] == 0
+
+
+def test_relink_laesst_sammeltopf_in_ruhe(st):
+    st.add("FAKT EINS", origin="tool")
+    conn = st._connect()
+    conn.execute("UPDATE entries SET valid_until='2026-01-01T00:00:00', superseded_by=999 "
+                 "WHERE content='FAKT EINS'")
+    conn.commit()
+    assert st.relink_superseded(dry_run=True)["geprueft"] == 0

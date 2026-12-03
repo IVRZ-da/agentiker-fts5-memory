@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.45"
+PLUGIN_VERSION = "0.1.46"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -330,6 +330,43 @@ def _messages_text(messages: Any) -> str:
     return "\n".join(teile)
 
 
+def _pruefe_dbpfad(wert: Any) -> str:
+    """Ein benutzbarer SQLite-Dateipfad oder ``ValueError`` (R18-13).
+
+    ``isinstance(str)`` reichte nicht: ein Verzeichnis, ein relativer Pfad oder
+    ``:memory:`` wurden gespeichert, und jeder Turn lief danach in das Ausfall-Banner
+    ("GEDAECHTNIS AUSGEFALLEN"). ``:memory:`` ist hier kein gueltiges Ziel — jede
+    Thread-Verbindung haette ihre eigene, leere DB.
+    """
+    if not isinstance(wert, str) or not wert.strip():
+        raise ValueError(f"dbPath muss ein Pfad sein, bekam {wert!r}")
+    pfad = os.path.expanduser(wert.strip())
+    if pfad == ":memory:" or "mode=memory" in pfad:
+        raise ValueError("dbPath muss eine Datei sein, ':memory:' teilt keine Daten zwischen Verbindungen")
+    if not os.path.isabs(pfad):
+        raise ValueError(f"dbPath muss absolut sein, bekam {wert!r}")
+    if os.path.isdir(pfad):
+        raise ValueError(f"dbPath ist ein Verzeichnis, keine Datei: {wert!r}")
+    return pfad
+
+
+def _quellen_liste(wert: Any) -> str:
+    """``includeSources``: Komma-String ODER YAML-Liste -> normalisierter Komma-String.
+
+    ``str(['skill', 'memory'])`` ergab ``"['skill', 'memory']"``; der Filter splittete an
+    ``,`` und verglich ``"['skill'"``/``"'memory']"`` mit den Quellen — 0 Treffer, prefetch
+    dauerhaft leer, ohne Warnung (R18-02). Listen sind die natuerliche YAML-Form.
+    """
+    if isinstance(wert, (list, tuple, set, frozenset)):
+        teile = [str(t) for t in wert]
+    else:
+        teile = str(wert or "").split(",")
+    # Auch Klammern und Anfuehrungszeichen aus einer str()-gewordenen Liste entfernen
+    # ("['skill'" ist ein Token, kein Quellenname).
+    sauber = [t.strip().strip("[]'\"").strip() for t in teile]
+    return ",".join(x for x in sauber if x)
+
+
 def _load_settings() -> dict[str, Any]:
     """Liest memory.fts5Memory aus config.yaml; jeder Fehler faellt auf Defaults zurueck."""
     cfg = dict(DEFAULTS)
@@ -349,11 +386,22 @@ def _load_settings() -> dict[str, Any]:
         for key, value in section.items():
             if key not in cfg or value is None:
                 continue
-            if key == "dbPath" and not isinstance(value, str):
-                # type(str)(123) machte daraus "123" und legte eine DB im CWD an.
-                logger.warning("fts5_memory: dbPath=%r ignoriert (kein String)", value)
+            if key == "dbPath":
+                # R18-13: nicht nur "ist ein String" — benutzbar muss er sein.
+                try:
+                    cfg[key] = _pruefe_dbpfad(value)
+                except ValueError as exc:
+                    logger.warning("fts5_memory: %s — Default bleibt", exc)
                 continue
             ziel = type(DEFAULTS[key])
+            if key == "includeSources":
+                value = _quellen_liste(value)
+            if isinstance(value, bool) and ziel is not bool:
+                # R18-03: bool ist int. prefetchTokens: true wurde zu 1 und schaltete
+                # das prefetch still ab (0..4000 ist fuer 1 formal in Ordnung).
+                logger.warning("fts5_memory: %s=%r ignoriert (bool fuer eine Zahl)",
+                               key, value)
+                continue
             try:
                 if ziel is bool:
                     # YAML liefert echte Bools; ein handgeschriebener String ist
@@ -392,15 +440,27 @@ def _load_settings() -> dict[str, Any]:
         if not val:
             continue
         if key == "dbPath":
-            cfg[key] = val
+            # R18-13: derselbe Benutzbarkeits-Test wie in config.yaml.
+            try:
+                cfg[key] = _pruefe_dbpfad(val)
+            except ValueError as exc:
+                logger.warning("fts5_memory: %s=%r ignoriert (%s)", env, val, exc)
             continue
         # Ein kaputter Env-Wert darf nicht das ganze Plugin ausschalten: register()
         # ruft diese Funktion ohne try, ein ValueError hier verhindert das Laden.
         try:
-            cfg[key] = int(val)
+            zahl = int(val)
         except (TypeError, ValueError):
             logger.warning("fts5_memory: %s=%r ist keine Zahl, bleibe bei %s",
                            env, val, cfg[key])
+            continue
+        # R18-12: Env ueberschreibt Config, aber nicht die Grenzen. Vorher schaltete
+        # FTS5_MEMORY_TOKENS=-5 das prefetch dauerhaft still ab, ohne Warnung.
+        verstoss = _grenzen(key, zahl)
+        if verstoss:
+            logger.warning("fts5_memory: %s — Default %r bleibt", verstoss, DEFAULTS[key])
+            continue
+        cfg[key] = zahl
     return cfg
 
 
@@ -798,6 +858,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             if wert is None:
                 abschnitt.pop(key, None)
                 continue
+            if key == "includeSources":
+                wert = _quellen_liste(wert)
             ziel = type(DEFAULTS[key])
             if ziel is bool:
                 if isinstance(wert, str):
@@ -817,13 +879,9 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 abschnitt[key] = self._zahl(key, wert)
             elif key == "dbPath":
                 # R17-14: str(123) machte daraus "123" und damit eine DB im
-                # Arbeitsverzeichnis des Gateways. Nur echte, absolute Pfade.
-                if not isinstance(wert, str) or not wert.strip():
-                    raise ValueError(f"dbPath muss ein Pfad sein, bekam {wert!r}")
-                pfad = os.path.expanduser(wert.strip())
-                if pfad != ":memory:" and not os.path.isabs(pfad):
-                    raise ValueError(f"dbPath muss absolut sein, bekam {wert!r}")
-                abschnitt[key] = pfad
+                # Arbeitsverzeichnis des Gateways. R18-13: zusaetzlich muss der Pfad
+                # benutzbar sein (absolute Datei, kein Verzeichnis, kein :memory:).
+                abschnitt[key] = _pruefe_dbpfad(wert)
             else:
                 abschnitt[key] = str(wert)
         _save_config(cfg)
@@ -846,7 +904,10 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
 
     @staticmethod
     def _zahl(key: str, wert: Any) -> float:
-        """Fliesstyp aus der Setup-UI: endlich und innerhalb der Grenzen."""
+        """Fliesstyp aus der Setup-UI: kein bool, endlich, innerhalb der Grenzen."""
+        if isinstance(wert, bool):
+            # R18-03: float(True) ist 1.0 und lag fuer minScore formal in den Grenzen.
+            raise ValueError(f"{key} muss eine Zahl sein, bekam {wert!r}")
         try:
             zahl = float(wert)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -1133,7 +1194,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                     return ""
                 query = sauber
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
-            include = str(self._settings.get("includeSources") or "").strip()
+            include = _quellen_liste(self._settings.get("includeSources"))
             allowed = {s.strip() for s in include.split(",") if s.strip()}
             # Der Quellenfilter wird NACH der Suche angewendet. Ohne groesseren Pool waeren
             # die besten `limit` Treffer fremder Quellen und die Antwort leer, obwohl
@@ -1378,10 +1439,17 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         teurer als wertlos, die Kurzform nennt wenigstens die Art des Ausfalls.
         """
         budget = max(0, int(budget_tokens or 0)) * 4
+        if budget <= 0:
+            # R18-18: prefetchTokens=0 heisst AUS. Vorher schrieb der Ausfall trotzdem
+            # die 50-Zeichen-Kurzform in den Turn.
+            return ""
         rest = budget - (len(rahmen) - 3)
-        if rest < 8:
+        if rest >= 8:
+            return rahmen.format(g=grund[:rest])
+        # Die Kurzform ist die Untergrenze — auch sie muss ins Budget passen.
+        if len(kurz) <= budget:
             return kurz
-        return rahmen.format(g=grund[:rest])
+        return kurz[: max(0, budget - 1)] + "…" if budget >= 8 else ""
 
     @staticmethod
     def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
@@ -1393,15 +1461,26 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         # stillschweigend zu 2, inf liess int() mit rohem OverflowError platzen.
         if isinstance(wert, bool):
             raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}")
-        if isinstance(wert, float) and not wert.is_integer():
-            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}")
+        if not isinstance(wert, (int, str)):
+            # R18-21: Decimal/np.float32 sind keine Python-float; vorher truncierte int()
+            # sie still. Jetzt gilt: ganzzahliger Wert ja, Bruchteil nein.
+            try:
+                if wert != int(wert):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from None
         # Ein kaputter Typ ("keine-zahl") ist ein Fehler und soll als solcher ankommen,
         # kein stiller Default werden. Aber mit Parameter-Namen: vorher las der Aufrufer
         # "invalid literal for int() with base 10: 'abc'" (R13-05).
         try:
-            return int(wert)
+            zahl = int(wert)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from None
+        # R18-21: 10**400 ist ein int, aber kein SQLite-INTEGER — die Bindung warf eine
+        # rohe OverflowError-Meldung statt eines Parameter-Fehlers.
+        if abs(zahl) > 2 ** 63 - 1:
+            raise ValueError(f"{key} liegt ausserhalb des SQLite-Bereichs, bekam {wert!r}")
+        return zahl
 
     TOOL_NAMES = frozenset({
         "fts5_memory_search", "fts5_memory_context", "fts5_memory_add",
@@ -1409,7 +1488,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         "fts5_memory_doctor"})
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
-        if tool_name not in self.TOOL_NAMES:
+        if not isinstance(tool_name, str) or tool_name not in self.TOOL_NAMES:
             # R14-P3: Vorher wurde zuerst der Store angelegt. Ein unbekannter Name
             # meldete dann einen Store-Fehler ("database is locked") statt der
             # eigentlichen Ursache.

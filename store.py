@@ -1316,11 +1316,9 @@ class Store:
                     if h in im_batch[origin]:
                         del belegt[pos]
                 belegt_cache[origin] = belegt
-            if r[5] is None:
-                # Ohne Dokumentposition (add() schreibt NULL) gibt es nichts zu
-                # vergleichen — NULL ist keine Position, sondern "kein Dokument".
-                behalten.append(r)
-                continue
+            # R18-22: `position` ist NOT NULL DEFAULT 0 (Produktion: 0 NULLs), add()
+            # schreibt 0 und nicht NULL — der frueher hier stehende `is None`-Zweig war
+            # unerreichbar und ist entfernt.
             vorhanden = belegt_cache[origin].get(r[5])
             if vorhanden is not None and vorhanden != r[-1]:
                 uebersprungen += 1
@@ -2132,6 +2130,48 @@ class Store:
         return conn.execute(
             "UPDATE entries SET superseded_by=0 WHERE superseded_by<>0 AND "
             "superseded_by NOT IN (SELECT id FROM entries)").rowcount
+
+    @_heilt_io_fehler
+    def relink_superseded(self, dry_run: bool = True) -> dict[str, int]:
+        """``superseded_by`` auf die gueltige Zeile DERSELBEN Position setzen (R18-15).
+
+        Altlast aus der Zeit vor R17-10: Zeiger zeigten auf eine Zeile an anderer
+        Position (Produktion 03.12.: 48 Stueck, alle vor dem Fix entstanden) oder auf
+        eine inzwischen selbst geschlossene Zeile. Regel seit R16-16: Ziel ist die
+        gueltige Zeile an der EIGENEN Position; gibt es keine, gehoert der Zeiger auf 0
+        ("ersatzlos verschwunden"). Nur Dokument-Origins — in Sammeltoepfen ist die
+        Position bedeutungslos.
+
+        ``dry_run`` (Default) zaehlt nur. Rueckgabe: geprueft/geaendert/dry_run.
+        """
+        conn = self._connect()
+        kandidaten = conn.execute(
+            "SELECT e.id, e.origin, e.position FROM entries e "
+            "LEFT JOIN entries n ON n.id = e.superseded_by "
+            "WHERE e.valid_until <> '' AND e.superseded_by <> 0 "
+            "  AND e.origin IS NOT NULL AND e.origin <> '' "
+            "  AND (n.id IS NULL OR n.position <> e.position OR n.valid_until <> '')"
+        ).fetchall()
+        # Sammeltoepfe ueber dieselbe Definition wie ueberall (R14-08), nicht per
+        # SQL-Liste: 'tool', 'memory-tool', 'session:*', 'delegation:*'.
+        kandidaten = [k for k in kandidaten if not self.ist_sammeltopf(k[1] or "")]
+        if dry_run or not kandidaten:
+            return {"geprueft": len(kandidaten), "geaendert": 0, "dry_run": int(bool(dry_run))}
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.executemany(
+                "UPDATE entries SET superseded_by=COALESCE(("
+                "  SELECT n.id FROM entries n WHERE n.origin=? AND n.position=? "
+                "  AND n.valid_until='' ORDER BY n.id DESC LIMIT 1), 0) "
+                "WHERE id=? AND valid_until<>''",
+                [(origin, pos, eid) for eid, origin, pos in kandidaten])
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return {"geprueft": len(kandidaten), "geaendert": cur.rowcount, "dry_run": 0}
 
     @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:
