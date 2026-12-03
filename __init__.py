@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.49"
+PLUGIN_VERSION = "0.1.50"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -361,10 +361,50 @@ def _quellen_liste(wert: Any) -> str:
         teile = [str(t) for t in wert]
     else:
         teile = str(wert or "").split(",")
-    # Auch Klammern und Anfuehrungszeichen aus einer str()-gewordenen Liste entfernen
-    # ("['skill'" ist ein Token, kein Quellenname).
-    sauber = [t.strip().strip("[]'\"").strip() for t in teile]
-    return ",".join(x for x in sauber if x)
+    # R19-14: Die Saeuberung laeuft, bis sie stabil ist. Vorher stand ein ``.strip()``
+    # NACH dem Quote-Strip, aber das innere Leerzeichen von ``[ 'skill' , 'memory' ]``
+    # kam erst durch den Klammer-Strip zum Vorschein — der erste Name behielt seine Quote.
+    sauber = []
+    for t in teile:
+        x = str(t).strip()
+        while True:
+            neu = x.strip().strip("[]").strip().strip("'\"").strip()
+            if neu == x:
+                break
+            x = neu
+        if x:
+            sauber.append(x)
+    return ",".join(sauber)
+
+
+# R19-11: Die Quellen, die tatsaechlich als `source` in der DB stehen (Produktion 03.12.:
+# manual 404, memory 70, plan_follow 21, reference 19301, skill 5315, user 9).
+QUELLEN = ("manual", "memory", "skill", "reference", "user", "plan_follow")
+
+
+def _erlaubte_quellen(wert: Any) -> set[str]:
+    """``includeSources`` -> Set bekannter Quellen (R19-11).
+
+    Unbekannte Eintraege (Tippfehler, falsche Gross-/Kleinschreibung, ``true``) fallen mit
+    Warnung weg. Bleibt nichts uebrig, ist das Ergebnis leer — und leer heisst wie bisher
+    "alle Quellen". Ein Tippfehler schaltet den Recall damit nicht still ab, ohne dass
+    jemand es merkt.
+    """
+    roh = _quellen_liste(wert)
+    if not roh:
+        return set()
+    bekannt = {q.lower() for q in QUELLEN}
+    erlaubt: set[str] = set()
+    for teil in roh.split(","):
+        name = teil.strip().lower()
+        if not name:
+            continue
+        if name in bekannt:
+            erlaubt.add(name)
+        else:
+            logger.warning("fts5_memory: includeSources=%r ist keine bekannte Quelle, "
+                           "ignoriert (bekannt: %s)", name, ", ".join(QUELLEN))
+    return erlaubt
 
 
 def _load_settings() -> dict[str, Any]:
@@ -384,7 +424,13 @@ def _load_settings() -> dict[str, Any]:
         section = {}
     if isinstance(section, dict):
         for key, value in section.items():
-            if key not in cfg or value is None:
+            if key not in cfg:
+                # R19-17: Ein Tippfehler (`maxHit`) wurde still verworfen; Zahlenfehler
+                # warnen dagegen. Ohne Warnung sucht man den falschen Abschnitt.
+                logger.warning("fts5_memory: unbekannter Config-Key %r ignoriert "
+                               "(bekannt: %s)", key, ", ".join(sorted(cfg)))
+                continue
+            if value is None:
                 continue
             if key == "dbPath":
                 # R18-13: nicht nur "ist ein String" — benutzbar muss er sein.
@@ -1196,8 +1242,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                     return ""
                 query = sauber
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
-            include = _quellen_liste(self._settings.get("includeSources"))
-            allowed = {s.strip() for s in include.split(",") if s.strip()}
+            allowed = _erlaubte_quellen(self._settings.get("includeSources"))
             # Der Quellenfilter wird NACH der Suche angewendet. Ohne groesseren Pool waeren
             # die besten `limit` Treffer fremder Quellen und die Antwort leer, obwohl
             # passende Eintraege existieren (gemessen: 4x memory + 3x skill, maxHits=4,
@@ -1480,7 +1525,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from None
         # R18-21: 10**400 ist ein int, aber kein SQLite-INTEGER — die Bindung warf eine
         # rohe OverflowError-Meldung statt eines Parameter-Fehlers.
-        if abs(zahl) > 2 ** 63 - 1:
+        # R19-06: -2**63 ist der kleinste gueltige Wert; abs() lehnte ihn ab.
+        if not (-2 ** 63 <= zahl <= 2 ** 63 - 1):
             raise ValueError(f"{key} liegt ausserhalb des SQLite-Bereichs, bekam {wert!r}")
         return zahl
 
@@ -1500,16 +1546,16 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         if not isinstance(args, dict):
             return json.dumps({"error": "args muss ein JSON-Objekt sein"},
                               ensure_ascii=False)
+        # R13-03: str(None) == "None" suchte nach dem Wort "None" und lieferte plausible
+        # falsche Treffer. R19-17: Die Pruefung steht VOR dem Store-Aufbau — sonst meldet
+        # eine kaputte DB "unable to open database file" statt des Argumentfehlers.
+        if tool_name == "fts5_memory_search" and not isinstance(args.get("query"), str):
+            return json.dumps({"results": [], "error": "query muss ein String sein"},
+                              ensure_ascii=False)
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
-                roh = args.get("query")
-                # R13-03: str(None) == "None" suchte nach dem Wort "None" und lieferte
-                # plausible falsche Treffer. Bei content wird derselbe Fall abgefangen.
-                if not isinstance(roh, str):
-                    return json.dumps({"results": [], "error": "query muss ein String sein"},
-                                      ensure_ascii=False)
-                query = roh
+                query = args["query"]
                 # Dieselbe Bereinigung wie im prefetch-Pfad: ein Agent, der einen
                 # System-Block zitiert, sucht sonst mit 30 statt 3 Termen.
                 normalisiert = False
@@ -1537,10 +1583,18 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 limit = self._int_arg(args, "limit", standard_limit)
                 # R13-07: limit=0 meint "Default", nicht "genau ein Treffer".
                 limit = standard_limit if limit <= 0 else min(limit, TOOL_LIMIT_MAX)
+                # R19-12: Dieselbe Quellenfreigabe wie im prefetch. Vorher lieferte das
+                # Tool alle Quellen, auch wenn includeSources etwas anderes sagte — wer
+                # die Freigabe als Scope-Grenze versteht, konnte sie hier umgehen.
+                allowed = _erlaubte_quellen(self._settings.get("includeSources"))
+                pool = limit * 8 if allowed else limit
                 hits = store.search(query,
-                                    limit=limit,
+                                    limit=pool,
                                     scope=str(args.get("scope", "") or ""),
                                     skill=str(args.get("skill", "") or ""))
+                if allowed:
+                    hits = [h for h in hits
+                            if (h.get("source") or "").lower() in allowed][:limit]
                 def _log(n_treffer: int, score: float) -> None:
                     """Loggt, was im Kontext ankommt — nicht, was die Suche gefunden hat."""
                     if not self._settings.get("queryLog", True):

@@ -86,19 +86,34 @@ def _ist_transiente_sperre(exc: Exception) -> bool:
 
 
 def _setze_busy_timeout(store: Any, millisekunden: Optional[int]) -> None:
-    """busy_timeout der Thread-Verbindung setzen (R18-10), ``None`` = Standard.
+    """busy_timeout der Thread-Verbindung setzen (R18-10), ``None`` = zuruecksetzen.
 
     Wird nur vom Retry-Pfad benutzt: nach dem ersten 10-s-Timeout warten die
     Wiederholungen kurz. Fehlertolerant, weil der Dekorator in Tests auch auf
     Dummies laeuft, die keine Verbindung haben.
+
+    R19-13: Der vorher gueltige Wert wird gemerkt und im ``finally`` zurueckgeschrieben.
+    Vorher setzte der Reset hart ``BUSY_TIMEOUT_MS`` (10 s) — ein extern gesetztes
+    30-s-Timeout war nach einem Retry dauerhaft weg.
     """
     local = getattr(store, "_local", None)
-    conn = getattr(local, "conn", None) if local is not None else None
+    if local is None:
+        return
+    conn = getattr(local, "conn", None)
     if conn is None:
         return
     try:
-        wert = BUSY_TIMEOUT_MS if millisekunden is None else millisekunden
-        conn.execute(f"PRAGMA busy_timeout={int(wert)}")
+        if millisekunden is None:
+            vorher = getattr(local, "busy_timeout_vorher", None)
+            if vorher is None:
+                return
+            conn.execute(f"PRAGMA busy_timeout={int(vorher)}")
+            local.busy_timeout_vorher = None
+            return
+        if getattr(local, "busy_timeout_vorher", None) is None:
+            row = conn.execute("PRAGMA busy_timeout").fetchone()
+            local.busy_timeout_vorher = int(row[0]) if row else BUSY_TIMEOUT_MS
+        conn.execute(f"PRAGMA busy_timeout={int(millisekunden)}")
     except sqlite3.Error:
         pass
 
@@ -2170,15 +2185,19 @@ class Store:
 
     # Origins, unter denen viele unabhaengige Fakten liegen und die kein Dokument sind.
     SAMMELTOPF_ORIGINS = frozenset({"tool", "memory-tool"})
-    SAMMELTOPF_PRAEFIXE = ("session:", "delegation:")
+    # R19-16: plan_follow/* sammelt Versionen eines Plans — alle Zeilen stehen auf
+    # position=0 (Produktion 03.12.: 257 Zeilen, 21 Origins). Ohne diesen Eintrag liefen
+    # relink, neighbors und die Positionspruefung ueber Origins ohne Dokumentreihenfolge.
+    SAMMELTOPF_PRAEFIXE = ("session:", "delegation:", "plan_follow/")
 
     @classmethod
     def ist_sammeltopf(cls, origin: str) -> bool:
         """True fuer Origins ohne Dokumentreihenfolge (R14-08).
 
         ``tool`` und ``memory-tool`` sammeln alles, was per Tool geschrieben wurde;
-        ``session:*``/``delegation:*`` alles einer Sitzung. Ein kurzes Dokument mit nur
-        einem Chunk ist ausdruecklich KEIN Sammeltopf — es hat nur keine Nachbarn.
+        ``session:*``/``delegation:*`` alles einer Sitzung, ``plan_follow/*`` die
+        Planstaende. Ein kurzes Dokument mit nur einem Chunk ist ausdruecklich KEIN
+        Sammeltopf — es hat nur keine Nachbarn.
         """
         return (origin in cls.SAMMELTOPF_ORIGINS
                 or origin.startswith(cls.SAMMELTOPF_PRAEFIXE))

@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.1.50] — 2026-12-03
+
+**Bug-Hunt Runde 19, Fixwelle 3: Quellenklasse, Randfaelle, Testluecken (R19-06/11/12/13/14/15/16/17).**
+
+- **R19-11/14** `_quellen_liste` saeubert iterativ — `[ 'skill' , 'memory' ]` verliert jetzt
+  auch das innere Leerzeichen hinter der Klammer. Neu `_erlaubte_quellen` validiert gegen die
+  sechs bekannten Quellen (manual, memory, skill, reference, user, plan_follow) und warnt bei
+  Tippfehlern. Bleibt nichts uebrig, gilt wie bisher "alle Quellen" — ein Tippfehler schaltet
+  den Recall damit nicht still ab.
+- **R19-12** `fts5_memory_search` respektiert `includeSources` wie der prefetch: groesserer
+  Pool, dann filtern. Vorher lieferte das Tool alle Quellen.
+- **R19-06** `_int_arg` akzeptiert -2**63 (kleinster gueltiger SQLite-INTEGER).
+- **R19-13** `_setze_busy_timeout(None)` schreibt den vorher gelesenen Wert zurueck, statt
+  hart 10 s zu setzen.
+- **R19-16** `plan_follow/` gilt als Sammeltopf (Produktion: 257 Zeilen, alle position=0).
+  Datenreparatur: der eine echte Kettenabbruch (id 91848) ist mit Backup repariert
+  (`memory.db.bak-relink-20261203-231211`), `--ketten` meldet danach 0 Kandidaten.
+- **R19-17** Die Argumentpruefung von `fts5_memory_search` laeuft vor dem Store-Aufbau
+  (kaputte DB verdeckt den Argumentfehler nicht mehr); unbekannte Config-Keys warnen.
+  `read_config_fields(hermes_home)` bleibt global — die Host-API `load_config_readonly()`
+  nimmt keinen Pfad. Dokumentierte Grenze, kein Multi-Profil-Read.
+- **R19-15** Testluecken geschlossen: M10 (Hash-Vergleich), M16/M17 (Sammeltopf-Praefixe),
+  M31 (`?mode=memory`), Savepoint-Rollback in fremder TX, busy_timeout-Fehlerzweig, leere
+  Eingaben, `nan`-Config.
+
+Tests: `tests/test_r19_welle3.py` (17 Faelle).
+
 ## [0.1.49] — 2026-12-03
 
 **Bug-Hunt Runde 19, Fixwelle 2: Transaktionsmuster, relink-Zaehler (R19-01/02/03/04/05/10).**

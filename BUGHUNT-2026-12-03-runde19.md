@@ -78,6 +78,29 @@
 | R19-07 | Fixpunkt in `_ohne_belegte_positionen`: Position erst frei, wenn der Batch-Kollege sie wirklich räumt | `[A@0,B@1]`+`add_many([B,C])` → rc=0, keine Doppelbelegung; Tausch und Wachstumsfall bleiben grün |
 | R19-08 | `_local.fremde_tx` + kein Rollback/Retry bei fremder TX | echter `SQLITE_BUSY_SNAPSHOT`: Aufrufer-TX bleibt offen, Batch nicht dauerhaft |
 
-Kennzahlen: 7 neue Tests (`tests/test_r19_fixes.py`), gegen den alten Stand 4× rot; volle Suite rc=0; Coverage TOTAL 95 % (vorher 95 %, 2278 Zeilen); ruff sauber; Version 0.1.48 an vier Stellen; Deploy + `verify.sh` + E2E über `hermes -z` OK.
+Kennzahlen Welle 1: 7 neue Tests (`tests/test_r19_fixes.py`), gegen den alten Stand 4× rot; Deploy + `verify.sh` + E2E über `hermes -z` OK.
 
-Offen: Wellen 2 und 3 (R19-01/02/10 Fremd-Commit an drei Stellen, R19-03/04 Zähler und Doku, R19-11/12/14 Quellenvalidierung, R19-06/13/17, R19-15 Testlücken, R19-16 Datenaltlast).
+**Welle 2 — gefixt in 0.1.49, Commit edb1024.**
+
+| Finding | Umsetzung |
+|---|---|
+| R19-01/02/10 | Ein Transaktionsmuster für alle Schreibpfade: `_betrete_schreib_tx` / `_beende_schreib_tx` / `_brich_schreib_tx_ab` / `_in_schreib_tx`. relink_superseded, replace_origins, add sowie forget, forget_origin, prune_*, purge_missing_origins, set_meta committen keine fremde TX mehr. |
+| R19-03 | `kette` wird immer gezählt, `nicht_angefasst` im Ergebnis. |
+| R19-04 | Docstring 183 → 63 (gemessen). |
+| R19-05 | Env-Log nennt den bleibenden Config-Wert. |
+
+Vertragsänderung: Eine Aufrufer-Transaktion wird gemeldet, nicht geheilt (R19-08-Klasse). R17-07 gilt weiter für die vom Store selbst hängengelassene TX. R17-Tests angepasst. 8 neue Tests in `tests/test_r19_welle2.py`.
+
+**Welle 3 — gefixt in 0.1.50.**
+
+| Finding | Umsetzung |
+|---|---|
+| R19-11/14 | `_quellen_liste` säubert iterativ; `_erlaubte_quellen` validiert gegen die sechs bekannten Quellen und warnt. Leer = alle Quellen. |
+| R19-12 | `fts5_memory_search` respektiert `includeSources` (Pool ×8, dann filtern). |
+| R19-06 | `_int_arg` akzeptiert `-2**63`. |
+| R19-13 | `busy_timeout` wird auf den vorher gelesenen Wert zurückgesetzt. |
+| R19-16 | `plan_follow/` ist Sammeltopf; der eine echte Kettenabbruch (id 91848) ist mit Backup repariert (`memory.db.bak-relink-20261203-231211`). |
+| R19-17 | Argumentprüfung vor dem Store-Aufbau; unbekannte Config-Keys warnen. `read_config_fields(hermes_home)` bleibt global (Host-API ohne Pfad) — dokumentierte Grenze. |
+| R19-15 | Testlücken geschlossen (M10, M16/M17, M25, M31, Savepoint-Rollback, busy-Fehlerzweig, leere Eingaben, nan-Config). |
+
+17 neue Tests in `tests/test_r19_welle3.py`. Alle 17 Findings der Runde sind damit abgearbeitet; R19-17(a) ist eine dokumentierte Grenze (`wont_fix`).
