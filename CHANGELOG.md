@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.1.45] — 2026-12-03
+
+**Bug-Hunt Runde 18, Fixwelle 1+2: Batch-Pfad und Turn-Latenz (R18-06/07/08/09/16/10/11).**
+
+- **R18-06 (P2): `add_many` verwarf neue Chunks, wenn ein Batch-Kollege ihre Zielposition
+  freimachte.** Der Skip-Cache wurde einmal aus der DB gebaut und nicht fortgeschrieben;
+  ein Chunk, der im selben Batch auf eine neue Position wanderte, machte die alte Position
+  frei — der neue Chunk fiel trotzdem weg, Rückgabe 0 („war schon da"). Gemessen: `[A@0]` +
+  `add_many([C,A])` → C fehlte, A@1, Position 0 leer. Jetzt gibt jede Batch-Zeile, deren Hash
+  bereits offen steht, ihre alte Position frei, und der Cache wird je behaltener Zeile
+  fortgeschrieben (Endzustand statt Vorzustand). Sweep „Dokument wächst oben": 6/6 Verluste
+  → 0/6. `replace_origins` war nie betroffen.
+- **R18-09 (P3): reine Umsortierung eines Dokuments wurde komplett verworfen.** Dieselbe
+  Ursache: jede Zielposition trug einen anderen Hash und galt als Konflikt. Jetzt werden die
+  Positionen getauscht (`[M0,M1]` → `[M1,M0]`), ohne Doppelbelegung.
+- **R18-07 (P3): Skip-Abfrage lag vor `BEGIN IMMEDIATE`.** Zwischen Entscheidung und
+  Schreibsperre konnte ein zweiter Prozess schreiben (TOCTOU) — beide schrieben zwei Fassungen
+  auf eine Position. Die Abfrage läuft jetzt IN der Transaktion.
+- **R18-08 (P3): Positionen liefen über alle Origins.** `add_many([dok1, dok2, dok1])` gab
+  dok1 die Positionen 0 und 2, dok2 die 1; `neighbors()` rechnete falsch. Gezählt wird jetzt
+  je Origin (bei `replace_origins`, das je Origin aufruft, unverändert).
+- **R18-16 (P2): `add_many` committete fremde Vorarbeit.** `if conn.in_transaction:
+  conn.commit()` machte ein späteres `rollback()` des Aufrufers unmöglich. Bei offener
+  Transaktion läuft der Batch jetzt als SAVEPOINT darin und wird mit zurückgerollt.
+- **R18-10 (P2): der R17-Retry verdreifachte die Write-Blockade.** 45-s-Fremdsperre blockierte
+  `add()` gemessen 31,5 s (3 × 10 s busy_timeout + Pausen). Ab dem zweiten Versuch gilt
+  `RETRY_BUSY_TIMEOUT_MS=2000`: gemessen 15,5 s, danach sofort schreibfähig (0,0 s). Eine 12-s-
+  Sperre wird weiterhin erfolgreich überbrückt.
+- **R18-11 (P3): IO-Zweig des Dekorators wiederholte inline.** Der Wiederholungsaufruf lief
+  außerhalb der Klassifikation: warf er eine Sperre, propagierte sie roh (kein Reset, kein
+  Retry). Jetzt läuft er durch dieselbe Schleife; der zweite IO-Fehler propagiert wie bisher.
+- Tests: `tests/test_r18_fixes.py` (12 Fälle) — Batch-Move, Umsortierung, echter Konflikt,
+  Position je Origin, fremde Transaktion, Rollback nach Fehler, IO→Sperre, busy_timeout
+  (gesenkt und zurückgestellt), Idempotenz.
+
 ## [0.1.44] — 2026-12-03
 
 **Bug-Hunt Runde 17: 1×P1, 6×P2, 7×P3 (Diff-first auf die R16-Wellen, eigene Proben,

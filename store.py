@@ -70,6 +70,11 @@ _TRANSIENTE_SPERREN = ("database is locked", "database table is locked",
 # fehlgeschlagener Write wert ist; der 10-s-Timeout je Versuch bleibt die harte Grenze.
 WRITE_RETRIES = 3
 WRITE_RETRY_DELAY = 0.5
+# R18-10: Nach dem ersten Timeout ist die Lage klar — weitere Versuche warten nur noch
+# kurz. Vorher addierten sich drei volle 10-s-busy_timeouts zu 31,5 s Blockade im Turn
+# (gemessen bei 45 s Fremdsperre). Mit 2 s ab Versuch 2 sind es ~15,5 s.
+BUSY_TIMEOUT_MS = 10_000
+RETRY_BUSY_TIMEOUT_MS = 2_000
 
 
 def _ist_transiente_sperre(exc: Exception) -> bool:
@@ -78,6 +83,24 @@ def _ist_transiente_sperre(exc: Exception) -> bool:
         return False
     text = str(exc).lower()
     return any(meldung in text for meldung in _TRANSIENTE_SPERREN)
+
+
+def _setze_busy_timeout(store: Any, millisekunden: Optional[int]) -> None:
+    """busy_timeout der Thread-Verbindung setzen (R18-10), ``None`` = Standard.
+
+    Wird nur vom Retry-Pfad benutzt: nach dem ersten 10-s-Timeout warten die
+    Wiederholungen kurz. Fehlertolerant, weil der Dekorator in Tests auch auf
+    Dummies laeuft, die keine Verbindung haben.
+    """
+    local = getattr(store, "_local", None)
+    conn = getattr(local, "conn", None) if local is not None else None
+    if conn is None:
+        return
+    try:
+        wert = BUSY_TIMEOUT_MS if millisekunden is None else millisekunden
+        conn.execute(f"PRAGMA busy_timeout={int(wert)}")
+    except sqlite3.Error:
+        pass
 
 
 def _transaktion_zuruecksetzen(store: Any) -> None:
@@ -430,41 +453,59 @@ def _heilt_io_fehler(methode):
     @functools.wraps(methode)
     def wrapper(self, *args, **kwargs):
         versuch = 0
-        while True:
-            try:
-                ergebnis = methode(self, *args, **kwargs)
-                break
-            except sqlite3.OperationalError as exc:
-                if _ist_io_fehler(exc):
-                    logger.warning("fts5_memory: %s — Verbindung verworfen, neuer Versuch (%s)",
-                                   exc, methode.__name__)
-                    self._verbindung_verwerfen()
+        io_versuch = 0
+        try:
+            while True:
+                try:
                     ergebnis = methode(self, *args, **kwargs)
                     break
-                # R17-07: Eine Sperre ist voruebergehend. Ohne diesen Zweig blieb die
-                # Verbindung mit in_transaction=True zurueck und war nach EINEM Timeout
-                # fuer den Rest der Prozesslebenszeit schreibunfaehig (der naechste
-                # Lesezugriff machte daraus SQLITE_BUSY_SNAPSHOT bei jedem Write).
-                # Erst zuruecksetzen (Pflicht, auch ohne Retry), dann begrenzt wiederholen.
-                _transaktion_zuruecksetzen(self)
-                if not _ist_transiente_sperre(exc) or versuch >= WRITE_RETRIES - 1:
-                    raise
-                versuch += 1
-                time.sleep(WRITE_RETRY_DELAY * versuch)
-                logger.warning("fts5_memory: %s — Versuch %s/%s (%s)",
-                               exc, versuch + 1, WRITE_RETRIES, methode.__name__)
+                except sqlite3.OperationalError as exc:
+                    if _ist_io_fehler(exc):
+                        # R18-11: nicht inline wiederholen. Der Wiederholungsaufruf lief
+                        # vorher AUSSERHALB dieser Klassifikation: warf er eine Sperre,
+                        # propagierte sie roh (kein Transaktionsreset, kein weiterer
+                        # Versuch). Jetzt laeuft er durch dieselbe Schleife; der ZWEITE
+                        # IO-Fehler propagiert wie bisher.
+                        io_versuch += 1
+                        if io_versuch > 1:
+                            raise
+                        logger.warning("fts5_memory: %s — Verbindung verworfen, "
+                                       "neuer Versuch (%s)", exc, methode.__name__)
+                        self._verbindung_verwerfen()
+                        _transaktion_zuruecksetzen(self)
+                        continue
+                    # R17-07: Eine Sperre ist voruebergehend. Ohne diesen Zweig blieb die
+                    # Verbindung mit in_transaction=True zurueck und war nach EINEM Timeout
+                    # fuer den Rest der Prozesslebenszeit schreibunfaehig (der naechste
+                    # Lesezugriff machte daraus SQLITE_BUSY_SNAPSHOT bei jedem Write).
+                    # Erst zuruecksetzen (Pflicht, auch ohne Retry), dann begrenzt wiederholen.
+                    _transaktion_zuruecksetzen(self)
+                    if not _ist_transiente_sperre(exc) or versuch >= WRITE_RETRIES - 1:
+                        raise
+                    versuch += 1
+                    # R18-10: Nach dem ersten Timeout nur noch kurz warten. Drei volle
+                    # 10-s-Timeouts blockierten den Turn gemessen 31,5 s.
+                    _setze_busy_timeout(self, RETRY_BUSY_TIMEOUT_MS)
+                    time.sleep(WRITE_RETRY_DELAY * versuch)
+                    logger.warning("fts5_memory: %s — Versuch %s/%s (%s)",
+                                   exc, versuch + 1, WRITE_RETRIES, methode.__name__)
 
-        # R14-01: Den WAL-Inode merkte sich bisher nur add(). Damit hing der Schutz an
-        # der Aufrufreihenfolge: ein Store, dessen erster Schreibvorgang add_many,
-        # set_meta, log_query oder forget war, hatte gar keinen Stempel. Zentral nach
-        # jedem erfolgreichen Lauf (auch lesend — dann ist der aktuelle Inode der
-        # richtige) statt in jedem der neun Pfade einzeln.
-        # getattr statt self.db_path: der Decorator wird in Tests auf einen Dummy
-        # angewendet, der nur das Retry-Verhalten prueft. Ohne Pfad gibt es keinen Stempel.
-        pfad = getattr(self, "db_path", None)
-        if pfad is not None:
-            self._wal_inode_erwartet = _wal_inode(pfad)
-        return ergebnis
+            # R14-01: Den WAL-Inode merkte sich bisher nur add(). Damit hing der Schutz an
+            # der Aufrufreihenfolge: ein Store, dessen erster Schreibvorgang add_many,
+            # set_meta, log_query oder forget war, hatte gar keinen Stempel. Zentral nach
+            # jedem erfolgreichen Lauf (auch lesend — dann ist der aktuelle Inode der
+            # richtige) statt in jedem der neun Pfade einzeln.
+            # getattr statt self.db_path: der Decorator wird in Tests auf einen Dummy
+            # angewendet, der nur das Retry-Verhalten prueft. Ohne Pfad gibt es keinen Stempel.
+            pfad = getattr(self, "db_path", None)
+            if pfad is not None:
+                self._wal_inode_erwartet = _wal_inode(pfad)
+            return ergebnis
+        finally:
+            # Nur nach einem Retry gesenkt — dann wieder den Normalwert setzen, auch wenn
+            # der letzte Versuch geworfen hat.
+            if versuch:
+                _setze_busy_timeout(self, None)
 
     return wrapper
 
@@ -1187,12 +1228,18 @@ class Store:
     # ----------------------------------------------------------------- writes
     def _rows_for(self, items: Iterable[dict[str, Any]], now: str) -> list[tuple]:
         rows = []
-        # enumerate: die Reihenfolge der Liste IST die Reihenfolge im Quelldokument.
-        for position, item in enumerate(items):
+        # R18-08: Positionen zaehlen JE ORIGIN. `enumerate` ueber die ganze Liste verteilte
+        # sie ueber mehrere Dokumente (gemessen: dok1 -> 0 und 2, dok2 -> 1); neighbors()
+        # und der Skip in add_many rechneten dann mit falschen Positionen. Bei einem
+        # einzelnen Origin (replace_origins ruft je Origin auf) bleibt alles wie vorher.
+        zaehler: dict[str, int] = {}
+        for item in items:
             text = (item.get("content") or "").strip()
             if not text:
                 continue
             origin = item.get("origin", "") or ""
+            position = zaehler.get(origin, 0)
+            zaehler[origin] = position + 1
             rows.append((now, item.get("source", "manual") or "manual", origin,
                          item.get("scope", "") or "", item.get("skill", "") or
                          skill_from_origin(origin), position, text, _norm_hash(text)))
@@ -1236,8 +1283,17 @@ class Store:
         if not rows:
             return rows
         uebersprungen = 0
+        behalten: list[tuple] = []
         belegt_cache: dict[str, dict[int, str]] = {}
-        behalten = []
+        # Hashes des Batches je Origin: eine Bestandszeile mit einem dieser Hashes wandert
+        # per ON CONFLICT auf ihre neue Position — ihre ALTE Position wird damit frei.
+        im_batch: dict[str, set[str]] = {}
+        for r in rows:
+            origin = r[2] or ""
+            if not origin or self.ist_sammeltopf(origin):
+                continue
+            im_batch.setdefault(origin, set()).add(r[-1])
+
         for r in rows:
             origin = r[2] or ""
             if not origin or self.ist_sammeltopf(origin):
@@ -1246,10 +1302,20 @@ class Store:
                 behalten.append(r)
                 continue
             if origin not in belegt_cache:
-                belegt_cache[origin] = {
+                belegt = {
                     pos: h for pos, h in conn.execute(
                         "SELECT position, hash FROM entries WHERE origin=? "
                         "AND valid_until='' AND position IS NOT NULL", (origin,))}
+                # R18-06/R18-09: Der Cache bildet den ENDZUSTAND des Batches, nicht nur den
+                # DB-Vorzustand. Vorher blieb er stehen, sobald er einmal gebaut war: ein
+                # Batch-Kollege, der seine Zeile verschiebt (A: 0 -> 1), machte die
+                # Zielposition von C (0) frei — C fiel trotzdem weg (gemessen 03.12.:
+                # Rueckgabe 0, Inhalt still verloren). Dieselbe Luecke verwarf eine reine
+                # Umsortierung komplett (jede Zielposition trug einen anderen Hash).
+                for pos, h in list(belegt.items()):
+                    if h in im_batch[origin]:
+                        del belegt[pos]
+                belegt_cache[origin] = belegt
             if r[5] is None:
                 # Ohne Dokumentposition (add() schreibt NULL) gibt es nichts zu
                 # vergleichen — NULL ist keine Position, sondern "kein Dokument".
@@ -1259,6 +1325,8 @@ class Store:
             if vorhanden is not None and vorhanden != r[-1]:
                 uebersprungen += 1
                 continue
+            # Fortschreiben: der naechste Batch-Kollege sieht diese Position als belegt.
+            belegt_cache[origin][r[5]] = r[-1]
             behalten.append(r)
         if uebersprungen:
             # Nicht still: der Aufrufer bekommt 0 zurueck (das heisst sonst "war schon
@@ -1354,29 +1422,49 @@ class Store:
         rows = self._rows_for(items, time.strftime("%Y-%m-%dT%H:%M:%S"))
         if not rows:
             return 0
-        # R16-01/R17-08/R17-09: nur für den Batch-Pfad. replace_origins bringt den
-        # Bestand selbst in Ordnung und darf neue Chunks auf belegte Positionen setzen.
-        rows = self._ohne_belegte_positionen(conn, rows)
-        if not rows:
-            return 0
-        # COUNT-Differenz statt cursor.rowcount/total_changes: die FTS-Trigger zaehlen
-        # sonst mit und liefern ein Vielfaches der echten Einfuegungen.
-        # R17-15: Beide Zaehlungen INNERHALB der Transaktion — und die Transaktion holt
-        # die Schreibsperre SOFORT (BEGIN IMMEDIATE). Ein `with conn:` ist DEFERRED: es
-        # nimmt beim Lesen nur eine SHARED-Sperre, ein fremder Commit zwischen den beiden
-        # COUNT(*) landete in der Differenz (gemessen: 2 gemeldet, 1 geschrieben; der
-        # Importer uebernahm den Wert als `added`). Dieselbe Begruendung wie in
-        # replace_origins.
-        if conn.in_transaction:
-            conn.commit()          # offene Vorarbeit dieses Threads zuerst sichern
-        conn.execute("BEGIN IMMEDIATE")
+        # R18-16: Eine bereits offene Transaktion ist FREMDE Arbeit. Sie wird nicht mehr
+        # committet (`if conn.in_transaction: conn.commit()` machte ein spaeteres
+        # rollback() des Aufrufers unmoeglich); der Batch laeuft als SAVEPOINT darin und
+        # bleibt Teil der fremden Transaktion.
+        eigene_tx = not conn.in_transaction
+        if eigene_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            conn.execute("SAVEPOINT fts5_add_many")
         try:
+            # COUNT-Differenz statt cursor.rowcount/total_changes: die FTS-Trigger zaehlen
+            # sonst mit und liefern ein Vielfaches der echten Einfuegungen.
+            # R17-15: Beide Zaehlungen INNERHALB der Transaktion — und die Transaktion holt
+            # die Schreibsperre SOFORT (BEGIN IMMEDIATE). Ein `with conn:` ist DEFERRED: es
+            # nimmt beim Lesen nur eine SHARED-Sperre, ein fremder Commit zwischen den beiden
+            # COUNT(*) landete in der Differenz (gemessen: 2 gemeldet, 1 geschrieben; der
+            # Importer uebernahm den Wert als `added`). Dieselbe Begruendung wie in
+            # replace_origins.
             before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-            self._insert_rows(conn, rows)
+            # R18-07: Der Skip gehoert IN die Schreibtransaktion. Vorher lief er davor:
+            # zwischen Entscheidung und BEGIN IMMEDIATE konnte ein zweiter Prozess
+            # schreiben — beide entschieden auf demselben Stand und schrieben zwei
+            # Fassungen auf eine Position (TOCTOU).
+            # R16-01/R17-08/R17-09: nur für den Batch-Pfad. replace_origins bringt den
+            # Bestand selbst in Ordnung und darf neue Chunks auf belegte Positionen setzen.
+            rows = self._ohne_belegte_positionen(conn, rows)
+            if rows:
+                self._insert_rows(conn, rows)
             after = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-            conn.commit()
+            if eigene_tx:
+                conn.commit()
+            else:
+                conn.execute("RELEASE fts5_add_many")
         except BaseException:
-            conn.rollback()
+            if eigene_tx:
+                conn.rollback()
+            else:
+                try:
+                    conn.execute("ROLLBACK TO fts5_add_many")
+                    conn.execute("RELEASE fts5_add_many")
+                except sqlite3.Error:
+                    # SQLite hat die Transaktion bereits selbst zurueckgerollt.
+                    pass
             raise
         return after - before
 
