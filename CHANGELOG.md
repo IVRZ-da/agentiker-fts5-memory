@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.1.44] — 2026-12-03
+
+**Bug-Hunt Runde 17: 1×P1, 6×P2, 7×P3 (Diff-first auf die R16-Wellen, eigene Proben,
+drei parallele Tiefenanalysen, Mutations-Suite).**
+
+- **R17-07 (P1): Ein Lock-Timeout machte die Verbindung dauerhaft schreibunfähig.**
+  `add()` committete am Ende ohne `with`-Block: nach `database is locked` blieb
+  `in_transaction=True`; der nächste Lesezugriff (search/prefetch/stats — im Turn der
+  Normalfall) machte daraus eine echte offene Transaktion, danach scheiterte JEDER
+  Schreibversuch sofort (SQLITE_BUSY_SNAPSHOT, 0,00 s), auch nach Ende der Sperre.
+  Messung: 10,0 s Timeout → search() → 0,00 s bei jedem weiteren Write. Jetzt: `add()`
+  schreibt in einem `with conn:`; der zentrale Dekorator setzt bei jedem
+  `OperationalError` die Transaktion zurück und wiederholt vorübergehende Sperren
+  (`locked`/`busy`) bis zu `WRITE_RETRIES=3` mal mit 0,5 s/1,0 s Pause. `readonly`,
+  `disk is full` und `I/O error` werden NICHT blind wiederholt.
+- **R17-08/R17-09 (P2): `add_many` auf Dokument-Origins.** Die R16-01-Skip-Liste war mit
+  `(hash, origin)` verschlüsselt, die Bedingung aber positionsbezogen: ein Chunk, der im
+  Dokument nur weiterwanderte, fiel weg (Rückgabe 0 — das heißt sonst „war schon da“).
+  Und ein NEUER Hash auf belegter Position wurde gar nicht geprüft, sodass zwei gültige
+  Fassungen nebeneinander standen und `search` beide lieferte. Neu:
+  `_ohne_belegte_positionen()` prüft die ZIEL-Position des eintreffenden Chunks; die
+  gültige Fassung des letzten Reindex gewinnt (R16-01-Regel), und der Skip landet als
+  Warnung im Log statt still zu verschwinden. Leerer Origin (Standard von `add()`) und
+  Sammeltöpfe bleiben ungeprüft, `position IS NULL` ist keine Position.
+- **R17-10 (P2): `superseded_by` zeigte nach Reorder auf die falsche Zeile.**
+  `_verlinke_abgeloeste()` lief VOR dem Positionsabgleich und suchte den Nachfolger über
+  die alte Position. Gemessen: nach `[A,B] → [C,B] → [B,A]` zeigte C auf A, obwohl auf
+  Position 0 B stand; im zweiten Fall fehlte der Zeiger ganz. Die Verlinkung sammelt
+  jetzt und läuft nach dem Abgleich.
+- **R17-15 (P3): `add_many` zählte fremde Commits mit.** `COUNT(*)` vor und nach der
+  Transaktion: ein fremder Commit im Fenster landete in der Differenz (2 gemeldet, 1
+  geschrieben) und der Importer übernahm den Wert als `added`. Beide Zählungen laufen
+  jetzt INNERHALB einer `BEGIN IMMEDIATE`-Transaktion (wie `replace_origins`), die den
+  Schreiblock sofort hält.
+- **R17-01/R17-04/R17-14 (P2/P3): Config-Writer ohne Grenzen.** `write_config_fields()`
+  prüfte nur Typen: `minScore: 7` oder `prefetchTokens: -5000` schalteten den Recall
+  still ab, `maxHits: 999` wurde gespeichert. `int(float('inf'))` warf `OverflowError`
+  (500 statt 400 laut ABC-Vertrag), `dbPath: 123` wurde zu `"123"` und legte eine DB im
+  Arbeitsverzeichnis an. Jetzt: Grenzen aus `CONFIG_FELDER` werden geprüft (auch beim
+  LESEN von config.yaml, mit Warnung und Default), `bool`/`2.9`/`inf`/`nan` werden als
+  `ValueError` abgewiesen, `dbPath` muss ein absoluter Pfad sein (`~` wird expandiert).
+- **R17-03 (P3): Ausfall-Banner sprengte das Budget.** Die R16-08-Deckelung saß im
+  `except`-Zweig, der bei gesetztem `store.last_error` nie erreicht wird — der
+  tatsächlich feuernde SUCHINDEX-Zweig war ungedeckelt (169 Zeichen bei Budget 40), und
+  die Untergrenze `max(20, …)` sprengte jedes Budget unter ~31 Tokens. Beide Zweige
+  benutzen jetzt `_banner()`; passt der Rahmen nicht ins Budget, bleibt die Kurzform.
+- **R17-06/R17-19 (P3/INFO): Tool-Argumente.** `id=true` löschte Eintrag 1, `id=2.9`
+  wurde zu 2, `snippet=inf` lieferte rohen Python-Text. `_int_arg()` weist `bool` und
+  nicht-ganzzahlige Floats mit Feldfehlermeldung ab.
+- **R17-02 (P2, außerhalb des Repos):** `create_backup()` im Cron-Reindex öffnete die
+  Produktions-DB im RW-Modus (`sqlite3.connect(DEFAULT_DB)`), genau das Muster, das
+  R14-04 in `wal_ursache.py`/`verify.sh` auf `mode=ro` gestellt hat. Umgestellt.
+
+Bewusst offen: `read/write_config_fields(hermes_home)` ignorieren den Parameter weiter
+(R17-12, heute kein erreichbarer Cross-Profil-Pfad) und es gibt kein
+`config_schema.py` (R17-13) — das Dashboard-Panel ist damit noch nicht verdrahtet.
+
+Tests: 23 neue in `tests/test_r17_fixes.py` (Lock-Timeout + Read → Write gelingt,
+Retry-Obergrenze, Rollback bei nicht-transienten Fehlern, add_many-Skip/Sammeltopf,
+Reorder-Verkettung, Config-Grenzen, Banner-Budget, Argument-Typen). Volle Suite: 623
+grün, Coverage 95,3 %, Ruff sauber.
+
+
 ## [0.1.43] — 2026-12-02
 
 **Runde 16, Nachtrag 2: ABC-Vertrag und Setup-UI (R16-18).**

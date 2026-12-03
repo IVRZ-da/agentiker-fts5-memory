@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -22,7 +23,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.43"
+PLUGIN_VERSION = "0.1.44"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -364,7 +365,20 @@ def _load_settings() -> dict[str, Any]:
                     elif str(value).strip().lower() in ("0", "false", "no", "off"):
                         cfg[key] = False
                 else:
-                    cfg[key] = ziel(value)
+                    wert = ziel(value)
+                    # R17-01: Auch der WERT muss passen, nicht nur der Typ. Ein
+                    # minScore: 7 oder prefetchTokens: -5000 in config.yaml schaltete
+                    # den Recall still ab (prefetch lieferte dauerhaft '').
+                    if isinstance(wert, float) and not math.isfinite(wert):
+                        logger.warning("fts5_memory: %s=%r ignoriert (nicht endlich)",
+                                       key, value)
+                        continue
+                    verstoss = _grenzen(key, wert)
+                    if verstoss:
+                        logger.warning("fts5_memory: %s — Default %r bleibt",
+                                       verstoss, DEFAULTS[key])
+                        continue
+                    cfg[key] = wert
             except (TypeError, ValueError, ArithmeticError):
                 # Ungeprueft uebernommen hiess: prefetchTokens: "400 Tokens" liess
                 # prefetch() in JEDEM Turn mit ValueError abbrechen (die Konvertierung
@@ -699,6 +713,22 @@ CONFIG_FELDER: dict[str, tuple[str, dict[str, Any]]] = {
 }
 
 
+def _grenzen(key: str, wert: Any) -> Optional[str]:
+    """Verletzt ``wert`` die in CONFIG_FELDER deklarierten Grenzen? Klartext oder None.
+
+    R17-01: Schema und Laufzeit muessen dieselben Grenzen kennen. Die Setup-UI schreibt
+    nur, was das Schema erlaubt — wer daneben in config.yaml schreibt, wurde nicht
+    geprueft (minScore: 7 schaltete den Recall still ab).
+    """
+    _, grenzen = CONFIG_FELDER.get(key, ("", {}))
+    minimum, maximum = grenzen.get("minimum"), grenzen.get("maximum")
+    if minimum is not None and wert < minimum:
+        return f"{key}={wert!r} liegt unter dem Minimum {minimum}"
+    if maximum is not None and wert > maximum:
+        return f"{key}={wert!r} liegt ueber dem Maximum {maximum}"
+    return None
+
+
 class Fts5MemoryProvider(_MemoryProviderBasis):
     """MemoryProvider-Implementierung. Haelt genau eine Store-Instanz pro Agent."""
 
@@ -780,19 +810,53 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                         raise ValueError(f"{key} muss true oder false sein, bekam {wert!r}")
                 abschnitt[key] = bool(wert)
             elif ziel is int:
-                try:
-                    abschnitt[key] = int(wert)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from exc
+                # R17-04: OverflowError bei float('inf') gehoert als ValueError (400)
+                # gemeldet; R17-01: Grenzen aus CONFIG_FELDER werden geprueft.
+                abschnitt[key] = self._ganzzahl(key, wert)
             elif ziel is float:
-                try:
-                    abschnitt[key] = float(wert)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"{key} muss eine Zahl sein, bekam {wert!r}") from exc
+                abschnitt[key] = self._zahl(key, wert)
+            elif key == "dbPath":
+                # R17-14: str(123) machte daraus "123" und damit eine DB im
+                # Arbeitsverzeichnis des Gateways. Nur echte, absolute Pfade.
+                if not isinstance(wert, str) or not wert.strip():
+                    raise ValueError(f"dbPath muss ein Pfad sein, bekam {wert!r}")
+                pfad = os.path.expanduser(wert.strip())
+                if pfad != ":memory:" and not os.path.isabs(pfad):
+                    raise ValueError(f"dbPath muss absolut sein, bekam {wert!r}")
+                abschnitt[key] = pfad
             else:
                 abschnitt[key] = str(wert)
         _save_config(cfg)
+
+    @staticmethod
+    def _ganzzahl(key: str, wert: Any) -> int:
+        """Ganzzahl aus der Setup-UI: kein bool, kein 2.9, kein inf, in den Grenzen."""
+        if isinstance(wert, bool):
+            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}")
+        if isinstance(wert, float) and not wert.is_integer():
+            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}")
+        try:
+            zahl = int(wert)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from exc
+        verstoss = _grenzen(key, zahl)
+        if verstoss:
+            raise ValueError(verstoss)
+        return zahl
+
+    @staticmethod
+    def _zahl(key: str, wert: Any) -> float:
+        """Fliesstyp aus der Setup-UI: endlich und innerhalb der Grenzen."""
+        try:
+            zahl = float(wert)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} muss eine Zahl sein, bekam {wert!r}") from exc
+        if not math.isfinite(zahl):
+            raise ValueError(f"{key} muss eine endliche Zahl sein, bekam {wert!r}")
+        verstoss = _grenzen(key, zahl)
+        if verstoss:
+            raise ValueError(verstoss)
+        return zahl
 
     def save_config(self, values: dict[str, Any], hermes_home: str = "") -> None:
         """CLI-Pfad von ``hermes memory setup``: gleiche Semantik wie die UI."""
@@ -1094,20 +1158,23 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             grund = grund.replace(os.path.expanduser("~"), "~")
             rahmen = ("<fts5-memory>GEDAECHTNIS AUSGEFALLEN: {g} — es wird nichts "
                       "gesucht. Fakten anders pruefen.</fts5-memory>")
-            # R16-08: Der Banner lief bisher am Budget vorbei (183 Zeichen bei
-            # prefetchTokens=40). Dieselbe Deckelung wie fuer Treffer.
-            platz = max(20, budget_tokens * 4 - (len(rahmen) - 2))
-            if len(grund) > platz:
-                grund = grund[:platz - 1] + "…"
-            return rahmen.format(g=grund)
+            # R16-08/R17-03: derselbe Deckel fuer BEIDE Ausfall-Banner.
+            return self._banner(rahmen, grund, budget_tokens,
+                                "<fts5-memory>GEDAECHTNIS AUSGEFALLEN</fts5-memory>")
         if store.last_error:
             # Gestoerter Index: eine leere Trefferliste heisst hier NICHT "nichts gespeichert".
             # Der Hinweis kostet ~25 Tokens und verhindert, dass der Agent auf einer
             # ausgefallenen Suche weiterraet. Bewusst ohne Miss-Log-Eintrag: ein Ausfall ist
             # keine unbeantwortete Frage und wuerde das Gold-Set verfaelschen.
             self._last_hits = 0
-            return (f"<fts5-memory>SUCHINDEX-FEHLER: {store.last_error} — die Suche ist "
-                    f"ausgefallen, nicht leer.</fts5-memory>")
+            # R17-03: Der Deckel aus R16-08 stand nur im except-Zweig — und der ist bei
+            # gesetztem last_error unerreichbar. Genau dieser Zweig feuerte gemessen mit
+            # 169 Zeichen bei einem Budget von 40.
+            return self._banner(
+                "<fts5-memory>SUCHINDEX-FEHLER: {g} — die Suche ist ausgefallen, "
+                "nicht leer.</fts5-memory>",
+                str(store.last_error), budget_tokens,
+                "<fts5-memory>SUCHINDEX-FEHLER</fts5-memory>")
         # Quellenfilter VOR minScore: sonst normiert minScore gegen einen Treffer, den
         # der Filter im naechsten Schritt wegwirft. Gemessen: 2x memory (bester bm25) +
         # 2x skill, includeSources="skill" -> 98 Zeichen, mit minScore=0.7 zusaetzlich
@@ -1303,17 +1370,37 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         ]
 
     @staticmethod
+    def _banner(rahmen: str, grund: str, budget_tokens: int, kurz: str) -> str:
+        """Ausfall-Banner in das Token-Budget zwingen (R16-08/R17-03).
+
+        ``rahmen`` enthaelt ``{g}`` (drei Zeichen) fuer den Grund. Passt der Rahmen
+        nicht ins Budget, bleibt nur die Kurzform — ein halber Satz ohne Ursache waere
+        teurer als wertlos, die Kurzform nennt wenigstens die Art des Ausfalls.
+        """
+        budget = max(0, int(budget_tokens or 0)) * 4
+        rest = budget - (len(rahmen) - 3)
+        if rest < 8:
+            return kurz
+        return rahmen.format(g=grund[:rest])
+
+    @staticmethod
     def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
         """Optionale Integer-Parameter: fehlend UND explizit null heisst Default."""
         wert = args.get(key)
         if wert is None:
             return default
+        # R17-06: bool ist in Python ein int — id=true loeschte Eintrag 1. 2.9 wurde
+        # stillschweigend zu 2, inf liess int() mit rohem OverflowError platzen.
+        if isinstance(wert, bool):
+            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}")
+        if isinstance(wert, float) and not wert.is_integer():
+            raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}")
         # Ein kaputter Typ ("keine-zahl") ist ein Fehler und soll als solcher ankommen,
         # kein stiller Default werden. Aber mit Parameter-Namen: vorher las der Aufrufer
         # "invalid literal for int() with base 10: 'abc'" (R13-05).
         try:
             return int(wert)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{key} muss eine ganze Zahl sein, bekam {wert!r}") from None
 
     TOOL_NAMES = frozenset({

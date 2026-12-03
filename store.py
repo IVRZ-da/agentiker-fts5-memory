@@ -61,6 +61,45 @@ def _ist_sperre(exc: Exception) -> bool:
     text = str(exc).lower()
     return any(meldung in text for meldung in _SPERRE_MELDUNGEN)
 
+
+# R17-07: Nur diese beiden Meldungen sind voruebergehend — ein Retry kann sie loesen.
+# "readonly", "disk is full" und "unable to open" wiederholt man nicht, die bleiben Fehler.
+_TRANSIENTE_SPERREN = ("database is locked", "database table is locked",
+                       "database schema is locked", "database is busy")
+# Begrenzt: drei Versuche mit 0,5 s / 1,0 s Pause. Mehr kostet im Turn mehr, als ein
+# fehlgeschlagener Write wert ist; der 10-s-Timeout je Versuch bleibt die harte Grenze.
+WRITE_RETRIES = 3
+WRITE_RETRY_DELAY = 0.5
+
+
+def _ist_transiente_sperre(exc: Exception) -> bool:
+    """Voruebergehende Sperre (SQLITE_BUSY/SQLITE_LOCKED) — Kandidat fuer einen Retry."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return any(meldung in text for meldung in _TRANSIENTE_SPERREN)
+
+
+def _transaktion_zuruecksetzen(store: Any) -> None:
+    """Offene Transaktion der Thread-Verbindung zuruecknehmen (R17-07).
+
+    Nach ``database is locked`` bleibt die Verbindung mit ``in_transaction=True``
+    zurueck. Der naechste Lesezugriff macht daraus eine echte offene Transaktion und
+    danach scheitert JEDER Schreibversuch sofort mit SQLITE_BUSY_SNAPSHOT — auch wenn
+    die Sperre laengst weg ist. Gemessen 03.12.2026: add() 10,0 s Timeout, ein
+    search(), danach 0,00 s bei jedem weiteren Write.
+    """
+    local = getattr(store, "_local", None)
+    conn = getattr(local, "conn", None) if local is not None else None
+    if conn is None:
+        return
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+    except sqlite3.Error:
+        pass
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -390,15 +429,31 @@ def _heilt_io_fehler(methode):
     """
     @functools.wraps(methode)
     def wrapper(self, *args, **kwargs):
-        try:
-            ergebnis = methode(self, *args, **kwargs)
-        except sqlite3.OperationalError as exc:
-            if not _ist_io_fehler(exc):
-                raise
-            logger.warning("fts5_memory: %s — Verbindung verworfen, neuer Versuch (%s)",
-                           exc, methode.__name__)
-            self._verbindung_verwerfen()
-            ergebnis = methode(self, *args, **kwargs)
+        versuch = 0
+        while True:
+            try:
+                ergebnis = methode(self, *args, **kwargs)
+                break
+            except sqlite3.OperationalError as exc:
+                if _ist_io_fehler(exc):
+                    logger.warning("fts5_memory: %s — Verbindung verworfen, neuer Versuch (%s)",
+                                   exc, methode.__name__)
+                    self._verbindung_verwerfen()
+                    ergebnis = methode(self, *args, **kwargs)
+                    break
+                # R17-07: Eine Sperre ist voruebergehend. Ohne diesen Zweig blieb die
+                # Verbindung mit in_transaction=True zurueck und war nach EINEM Timeout
+                # fuer den Rest der Prozesslebenszeit schreibunfaehig (der naechste
+                # Lesezugriff machte daraus SQLITE_BUSY_SNAPSHOT bei jedem Write).
+                # Erst zuruecksetzen (Pflicht, auch ohne Retry), dann begrenzt wiederholen.
+                _transaktion_zuruecksetzen(self)
+                if not _ist_transiente_sperre(exc) or versuch >= WRITE_RETRIES - 1:
+                    raise
+                versuch += 1
+                time.sleep(WRITE_RETRY_DELAY * versuch)
+                logger.warning("fts5_memory: %s — Versuch %s/%s (%s)",
+                               exc, versuch + 1, WRITE_RETRIES, methode.__name__)
+
         # R14-01: Den WAL-Inode merkte sich bisher nur add(). Damit hing der Schutz an
         # der Aufrufreihenfolge: ein Store, dessen erster Schreibvorgang add_many,
         # set_meta, log_query oder forget war, hatte gar keinen Stempel. Zentral nach
@@ -1162,6 +1217,56 @@ class Store:
             "WHERE origin=? AND hash=? AND valid_until!='' AND superseded_by=0",
             [(origin, pos, origin, h) for pos, h in hashes]).rowcount
 
+    def _ohne_belegte_positionen(self, conn: sqlite3.Connection,
+                                 rows: list[tuple]) -> list[tuple]:
+        """R16-01/R17-08/R17-09: Für Dokument-Origins darf pro Position nur EINE gültige
+        Zeile stehen — die Fassung, die der letzte abgeschlossene Reindex geschrieben hat.
+        Ein eintreffender Chunk, dessen ZIEL-Position bereits eine ANDERE gültige Fassung
+        trägt, wird nicht geschrieben (sonst standen zwei gültige Antworten nebeneinander,
+        gemessen 03.12.).
+
+        Geprüft wird die Ziel-Position des eintreffenden Chunks, nicht irgendeine Position
+        seiner geschlossenen Zeile: vorher fiel ein Chunk weg, der im Dokument nur
+        weitergewandert war (stiller Verlust, Rückgabe 0).
+
+        Nur für add_many: replace_origins bringt den Bestand selbst in Ordnung (der
+        Positionsabgleich schiebt die bestehenden Zeilen nach) und darf einen neuen Chunk
+        auf eine noch belegte Position setzen.
+        """
+        if not rows:
+            return rows
+        uebersprungen = 0
+        belegt_cache: dict[str, dict[int, str]] = {}
+        behalten = []
+        for r in rows:
+            origin = r[2] or ""
+            if not origin or self.ist_sammeltopf(origin):
+                # Kein Dokument: leerer Origin ist der Standard fuer add() (dort gilt
+                # `if not origin or ist_sammeltopf`), jede Zeile ist ihr eigener Fakt.
+                behalten.append(r)
+                continue
+            if origin not in belegt_cache:
+                belegt_cache[origin] = {
+                    pos: h for pos, h in conn.execute(
+                        "SELECT position, hash FROM entries WHERE origin=? "
+                        "AND valid_until='' AND position IS NOT NULL", (origin,))}
+            if r[5] is None:
+                # Ohne Dokumentposition (add() schreibt NULL) gibt es nichts zu
+                # vergleichen — NULL ist keine Position, sondern "kein Dokument".
+                behalten.append(r)
+                continue
+            vorhanden = belegt_cache[origin].get(r[5])
+            if vorhanden is not None and vorhanden != r[-1]:
+                uebersprungen += 1
+                continue
+            behalten.append(r)
+        if uebersprungen:
+            # Nicht still: der Aufrufer bekommt 0 zurueck (das heisst sonst "war schon
+            # da") — der Grund gehoert ins Log, sonst ist der Verlust unsichtbar.
+            logger.warning("fts5_memory: %s Chunk(s) nicht geschrieben — an ihrer "
+                           "Position steht bereits eine gueltige Fassung", uebersprungen)
+        return behalten
+
     def _insert_rows(self, conn: sqlite3.Connection, rows: list[tuple]) -> None:
         """Fuegt vorbereitete Zeilen ein, OHNE zu committen (Aufrufer besitzt die Transaktion).
 
@@ -1171,25 +1276,6 @@ class Store:
         draussen, waehrend der Aufrufer "war schon da" hoerte. Eine OFFENE Zeile bleibt
         unberuehrt (die WHERE-Klausel verhindert das Update) — add() bleibt idempotent.
         """
-        if rows:
-            # R16-01: Reaktivieren ist nur dann richtig, wenn an derselben Position des
-            # Dokuments keine gueltige Fassung mehr steht. Sonst existieren zwei
-            # widersprechende gueltige Antworten (R15-03 hat genau das in add()
-            # abgestellt, add_many lief daran vorbei). Die betroffenen Zeilen werden
-            # vorher aussortiert — ein UPSERT-CASE koennte die Position nicht pruefen.
-            ueberspringen: set[tuple[str, str]] = set()
-            for origin in {r[2] or "" for r in rows}:
-                if self.ist_sammeltopf(origin):
-                    continue    # dort ist jede Zeile ihr eigener Fakt
-                offen = {pos if pos is not None else 0 for (pos,) in conn.execute(
-                    "SELECT position FROM entries WHERE origin=? AND valid_until=''",
-                    (origin,))}
-                for h, pos in conn.execute(
-                        "SELECT hash, position FROM entries WHERE origin=? "
-                        "AND valid_until<>''", (origin,)):
-                    if (pos if pos is not None else 0) in offen:
-                        ueberspringen.add((h, origin))
-            rows = [r for r in rows if (r[-1], r[2] or "") not in ueberspringen]
         if rows:
             # R15-04: Eine reaktivierte Zeile uebernahm bisher nur valid_until/superseded_by.
             # Der Chunk kann im Dokument aber verschoben sein (position) oder unter einem
@@ -1235,24 +1321,29 @@ class Store:
             # offene bleibt unberuehrt (kein RETURNING-Treffer) -> add() bleibt idempotent.
             # R15-04: scope/skill/source der reaktivierten Zeile folgen dem Aufrufer,
             # leere Werte ueberschreiben nichts.
-            cur = conn.execute(
-                "INSERT INTO entries(created_at, source, origin, scope, skill, content, hash) "
-                "VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0, "
-                "scope=CASE WHEN excluded.scope<>'' THEN excluded.scope ELSE entries.scope END, "
-                "skill=CASE WHEN excluded.skill<>'' THEN excluded.skill ELSE entries.skill END, "
-                "source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE entries.source END "
-                "WHERE entries.valid_until <> '' "
-                "RETURNING id",
-                werte)
+            #
+            # R17-07: der Schreibvorgang laeuft in einem with-Block. Ein nacktes
+            # conn.commit() am Ende liess die Transaktion bei einem Fehler (z. B.
+            # "database is locked") offen — danach war der Thread dauerhaft
+            # schreibunfaehig (SQLITE_BUSY_SNAPSHOT bei jedem weiteren Write).
+            with conn:
+                cur = conn.execute(
+                    "INSERT INTO entries(created_at, source, origin, scope, skill, "
+                    "content, hash) VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(hash, origin) DO UPDATE SET valid_until='', superseded_by=0, "
+                    "scope=CASE WHEN excluded.scope<>'' THEN excluded.scope ELSE entries.scope END, "
+                    "skill=CASE WHEN excluded.skill<>'' THEN excluded.skill ELSE entries.skill END, "
+                    "source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE entries.source END "
+                    "WHERE entries.valid_until <> '' "
+                    "RETURNING id",
+                    werte)
+                zeile = cur.fetchone()
         else:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
-                "content, hash) VALUES(?,?,?,?,?,?,?) RETURNING id", werte)
-        zeile = cur.fetchone()
-        conn.commit()
-        # Der WAL-Stempel wird seit R14-01 zentral im _heilt_io_fehler-Decorator gesetzt;
-        # eine zweite Messung hier kostete nur einen zusaetzlichen stat() pro add().
+            with conn:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
+                    "content, hash) VALUES(?,?,?,?,?,?,?) RETURNING id", werte)
+                zeile = cur.fetchone()
         return zeile[0] if zeile else None
 
     @_heilt_io_fehler
@@ -1263,12 +1354,31 @@ class Store:
         rows = self._rows_for(items, time.strftime("%Y-%m-%dT%H:%M:%S"))
         if not rows:
             return 0
+        # R16-01/R17-08/R17-09: nur für den Batch-Pfad. replace_origins bringt den
+        # Bestand selbst in Ordnung und darf neue Chunks auf belegte Positionen setzen.
+        rows = self._ohne_belegte_positionen(conn, rows)
+        if not rows:
+            return 0
         # COUNT-Differenz statt cursor.rowcount/total_changes: die FTS-Trigger zaehlen
         # sonst mit und liefern ein Vielfaches der echten Einfuegungen.
-        before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-        with conn:  # eine Transaktion statt commit pro Zeile
+        # R17-15: Beide Zaehlungen INNERHALB der Transaktion — und die Transaktion holt
+        # die Schreibsperre SOFORT (BEGIN IMMEDIATE). Ein `with conn:` ist DEFERRED: es
+        # nimmt beim Lesen nur eine SHARED-Sperre, ein fremder Commit zwischen den beiden
+        # COUNT(*) landete in der Differenz (gemessen: 2 gemeldet, 1 geschrieben; der
+        # Importer uebernahm den Wert als `added`). Dieselbe Begruendung wie in
+        # replace_origins.
+        if conn.in_transaction:
+            conn.commit()          # offene Vorarbeit dieses Threads zuerst sichern
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
             self._insert_rows(conn, rows)
-        return conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - before
+            after = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return after - before
 
     # ---------------------------------------------------------- reconciliation
     # Origins, die der Reindex nie anfassen darf. "memory-tool" ist der Origin, den
@@ -1335,6 +1445,8 @@ class Store:
                                "SELECT hash, position, scope, valid_until, skill FROM entries "
                                "WHERE origin=?", (origin,))}
                 have = set(bestand)
+                # R17-10: Verlinkung erst NACH dem Positionsabgleich (siehe unten).
+                zu_verlinken: list[tuple[int, str]] = []
                 # row[-1] statt fester Index: der Hash ist immer das letzte Feld von
                 # _rows_for(); eine zusaetzliche Spalte (position) hat den festen Index
                 # 6 sonst still auf `content` verschoben.
@@ -1368,12 +1480,11 @@ class Store:
                          for h in zurueck])
                     reactivated += len(zurueck)
                     # R16-17: Die Rueckrollung schliesst die zwischenzeitliche Fassung
-                    # (in `weg`), verlinkte sie aber nie — "wodurch wurde B abgeloest"
-                    # blieb unbeantwortet. Ziel ist die reaktivierte Zeile derselben
-                    # Position.
-                    if weg:
-                        self._verlinke_abgeloeste(
-                            conn, origin, [(bestand[h][0], h) for h in weg])
+                    # (in `weg`). Verlinkt wird sie aber erst nach dem Positionsabgleich
+                    # (R17-10): vorher suchte der Subselect den Nachfolger an der ALTEN
+                    # Position, waehrend alle Zeilen noch ihre alten Positionen trugen —
+                    # Ergebnis war ein Zeiger auf die falsche Zeile.
+                    zu_verlinken.extend((bestand[h][0], h) for h in weg)
                 neu = [row for row in rows if row[-1] not in have]
                 if neu:
                     before = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
@@ -1386,8 +1497,7 @@ class Store:
                     # Inhalt geschlossen hat. Der alte positionsweite UPDATE traf auch
                     # Zeilen aus frueheren Laeufen, deren Chunk ersatzlos verschwand.
                     zu = [(bestand[h][0], h) for h in weg if bestand[h][0] in neue_pos]
-                    if zu:
-                        self._verlinke_abgeloeste(conn, origin, zu)
+                    zu_verlinken.extend(zu)
                 # Position und Scope angleichen.
                 # Position, weil ein neuer Block am Dateianfang sonst auf 0 landet und die
                 # alten Positionen stehen bleiben (gemessen: A,X,B -> 0,0,1; neighbors()
@@ -1412,6 +1522,14 @@ class Store:
                         "skill=CASE WHEN ?<>'' THEN ? ELSE skill END "
                         "WHERE origin=? AND hash=?",
                         verschoben)
+                if zu_verlinken:
+                    # R17-10: erst jetzt verlinken. Der Positionsabgleich oben hat die
+                    # Zeilen an ihren neuen Platz geschrieben; der Subselect in
+                    # _verlinke_abgeloeste findet damit die tatsaechliche Nachfolgerin
+                    # derselben Position. Vorher lief er VOR dem Abgleich und zeigte auf
+                    # die falsche Zeile (gemessen 03.12.: C -> id=1, obwohl auf Position 0
+                    # B stand) oder gar nicht (B ohne Nachfolger nach A,B -> C,B -> B,A).
+                    self._verlinke_abgeloeste(conn, origin, sorted(set(zu_verlinken)))
             # Origins, die es noch gibt, aber die jetzt null Chunks liefern (Datei auf
             # "nur Ueberschriften" geschrumpft, geleert, oder alle Chunks gefiltert):
             # sie fehlen in `mapping` und wuerden von purge_missing_origins() als
