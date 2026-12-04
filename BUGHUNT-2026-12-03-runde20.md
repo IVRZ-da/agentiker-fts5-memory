@@ -127,9 +127,34 @@ verloren, nur Telemetrie. Kein VACUUM, kein Restore, keine Datei-Umschreibung n�
 
 ## Status
 
-14 Findings erfasst (3× P1, 5× P2, 6× P3), **kein Fix vorgenommen** — Repo-HEAD unverändert,
-Live-DB unverändert. R20-03 und R20-02 sind betrieblich dringend: der WAL-Wechsel läuft weiter
-und jede neue Generation kann erneut Seiten mischen.
+15 Findings (3× P1, 5× P2, 7× P3 — R20-15 kam beim Fixen hinzu: derselbe COMMIT-Defekt steckte
+auch in add, add_many, replace_origins und relink).
+
+**Behoben in 0.1.51 (Commit 8f123f0, deployt, `verify.sh` → Ergebnis OK):**
+- **R20-01 / R20-15** `_beende_schreib_tx` rollt einen gescheiterten COMMIT zurück; `log_query`
+  und `optimize` laufen über `_in_schreib_tx`. Belegt mit einer Connection-Klasse, deren
+  `commit()` „database or disk is full" wirft: vorher `in_transaction` True und der Folge-Write
+  unsichtbar, danach False und sichtbar. 6 Tests in `tests/test_r20_fixes.py`.
+- **R20-04** Der IO-Zweig prüft `fremde_tx` und wirft, statt auf einer neuen Verbindung „ok" zu
+  melden. Zwei Alt-Tests (test_io_retry, test_r17_fixes) deckten dabei auf, dass die Verbindung
+  doppelt verworfen wurde — mitkorrigiert.
+- **R20-05** `integrity_check()` liefert `db_ok`/`db_detail` aus `PRAGMA quick_check`;
+  `verify.sh` meldet „DB-Struktur". Auf der kaputten Kopie: FTS-Check `ok`, `db_ok` False mit
+  der echten Fehlermeldung — genau die Lücke, die das Gate vorher grün ließ. Live jetzt:
+  `Integritaet: ok · DB-Struktur: ok`.
+- **R20-06** `forget_content` committet keine fremde Arbeit mehr.
+
+**Datenreparatur (04.12. 10:10):** `query_log`-Baum per `REINDEX` + `DELETE` der zwei
+Blob-Zeilen im laufenden Betrieb repariert (0,01 s), Sicherung
+`memory.db.bak-r20-repair-20261204-101006` (43 MB, 26.363 Einträge, Zeilenzahl vor/nach gleich).
+`integrity_check` ok, `quick_check` ok, `miss_report.py --days 30` läuft wieder (402 Anfragen).
+Korrektur zur ersten Fassung: die „138 kaputten created_at-Werte" waren Phantom-Zellen des
+defekten B-Trees — nach dem Reindex sind alle 402 Restzeilen regulär, die Telemetrie ist
+vollständig.
+
+**Offen (Welle 2/3):** R20-03 (WAL-Generationsverlust — die Ursache, weiterhin aktiv; Log zeigt
+Wechsel 23:32 und 23:37), R20-07 (Phantom-dbPath), R20-08 (stiller IO-Retry ohne `quick_check`),
+R20-09 bis R20-14 (P3).
 
 ## Artefakte
 
