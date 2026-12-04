@@ -152,9 +152,25 @@ Korrektur zur ersten Fassung: die „138 kaputten created_at-Werte" waren Phanto
 defekten B-Trees — nach dem Reindex sind alle 402 Restzeilen regulär, die Telemetrie ist
 vollständig.
 
-**Offen (Welle 2/3):** R20-03 (WAL-Generationsverlust — die Ursache, weiterhin aktiv; Log zeigt
-Wechsel 23:32 und 23:37), R20-07 (Phantom-dbPath), R20-08 (stiller IO-Retry ohne `quick_check`),
-R20-09 bis R20-14 (P3).
+**Welle 2 — behoben in 0.1.52 (Commit 0f6d5ba, deployt, `verify.sh` → OK):**
+- **R20-03** Die Messung hat die Annahme widerlegt: nicht fremde Prozesse, sondern der eigene
+  Prozess. `lsof`/`/proc` zeigten nur den Gateway; ein kurzlebiger RW-Store änderte den
+  WAL-Inode in 60 s nicht. Im `agent.log` folgt jeder der sieben Wechsel 130 ms nach
+  `reason=agent close`/`memory trim`: `Store.close()` schließt alle Verbindungen, SQLite löscht
+  beim letzten Close die `-wal`, andere Agenten bauen lazy auf — in der Lücke hält niemand die
+  Datei, der nächste `_connect()` legt eine neue Generation an, während ein Thread noch auf dem
+  alten Pager steht. Fix: `_anker_halten()` hält eine dauerhafte Verbindung pro DB-Pfad
+  (Modul-Ebene, `atexit`), damit gibt es keinen letzten Close mehr. Nur für bestehende Dateien.
+- **R20-08** Nach einem IO-Fehler läuft `PRAGMA quick_check`; ein Schaden wird als
+  `DB-STRUKTUR: …` in `last_error` und im ERROR-Log gemeldet statt still wiederholt.
+- **R20-07** Ein `dbPath` ohne Bestand wird gemeldet (Warnung + `db_neu_angelegt` in `stats`).
+- 6 neue Tests in `tests/test_r20_welle2.py`, Suite grün, Coverage 95,33 %.
+
+**Offen (Welle 3):** R20-09 bis R20-14 (P3), darunter `relink_superseded.py` ohne
+Store-Buchführung und die 47-MB-`-wal`-Altlast im DB-Verzeichnis.
+Beobachtung nach dem Deploy: WAL-Inode 25843093 seit 10:28 stabil, 7 Wechsel im Log gesamt
+(Stand 10:38). Der Live-Beweis für den Anker ist das Ausbleiben weiterer Wechsel beim nächsten
+Agent-Ende.
 
 ## Artefakte
 
