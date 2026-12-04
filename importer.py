@@ -26,9 +26,9 @@ import time
 from typing import Iterator
 
 try:  # als Paket
-    from .store import DEFAULT_DB, Store, skill_from_origin
+    from .store import DEFAULT_DB, Store, scope_from_origin, skill_from_origin
 except ImportError:  # standalone
-    from store import DEFAULT_DB, Store, skill_from_origin  # type: ignore
+    from store import DEFAULT_DB, Store, scope_from_origin, skill_from_origin  # type: ignore
 
 HERMES_HOME = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
 
@@ -309,15 +309,19 @@ def iter_sources(verbose: bool = False, seen: set[str] | None = None,
     ref_files = sorted(p for p in _iter_md_unter(SKILLS_ROOT, unlesbar)
                        if "references" in p.split(os.sep) and os.path.basename(p) != "SKILL.md")
     for path in skill_files + ref_files:
-        # scope bleibt der Ordnername (bei references also "references"): er steht im
-        # FTS5-Index und wirkt als Ranking-Anker. Ihn auf den Skill-Namen umzuschreiben
-        # senkt den Recall (gemessen 86,7 % -> 82,2 %, siehe MEASUREMENT.md). Der echte
-        # Skill-Name steht darum in der nicht indexierten Spalte `skill`.
-        scope = os.path.basename(os.path.dirname(path))
+        # scope steht im FTS5-Index und wirkt als Ranking-Anker. Ihn auf den Skill-Namen
+        # umzuschreiben senkt den Recall (gemessen 86,7 % -> 82,2 %, siehe MEASUREMENT.md;
+        # in Runde 21 erneut: 91,1 % -> 88,9 %). Der echte Skill-Name steht darum in der
+        # nicht indexierten Spalte `skill`, der Scope bleibt strukturell ("references"
+        # bzw. Kategorie-Ordner).
         _, _, tail = path.partition(os.sep + "skills" + os.sep)
         # Tag nur fuer fremde Homes (siehe _home_tag): Default bleibt "skills/..."
         praefix = f"{HOME_TAG}/" if HOME_TAG else ""
         origin = f"{praefix}skills/{tail}" if tail else path
+        # R21-35: scope kommt aus dem Origin (Referenzen -> "references"), damit
+        # references/<unterordner>/x.md nicht den Unterordner als Scope traegt. Fuer
+        # SKILL.md bleibt der Kategorie-Ordner (Ranking-Anker; Bench: neutral bis besser).
+        scope = scope_from_origin(origin) or os.path.basename(os.path.dirname(path))
         skill = skill_from_origin(origin)
         source = "skill" if path.endswith("SKILL.md") else "reference"
         if verbose:

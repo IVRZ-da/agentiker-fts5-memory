@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.56] — 2026-12-04
+
+**Runde-21-Nachlauf: R21-01 gelöst (Startstempel ohne WAL-Groesse), R21-35 gefixt (scope).**
+
+- **R21-01 (P2, gelöst)** Der Startstempel bestand aus mtime/Groesse von DB und `-wal`.
+  Seit dem WAL-Anker (0.1.52) hält der Anker die `-wal` am Leben, ihr Löschen beim
+  Prozessende änderte die Größe — und der nächste Start prüfte den kompletten FTS-Index
+  (gemessen 390–865 ms auf 43 MB, bei jedem Tool-Aufruf im Cron/importer). Der
+  TRUNCATE-Checkpoint als Heilung (0.1.54) wurde verworfen, weil er laufende Leser bricht.
+  Neuer Stempel:
+  * `meta.clean_shutdown` — `close()` setzt `1`, der **erste echte Write** im Prozess `0`
+    (`add`, `add_many`, `replace_origins`, `forget*`, `prune_*`, `relink --apply`).
+    Ein Absturz lässt die `0` stehen, ein sauberer Lauf die `1`. WAL-Größen sind egal.
+  * `.fts-check` enthält nur noch `v2:<schema_version>` (DDL von außen fällt weiter auf,
+    Löschen der Datei erzwingt eine Vollprüfung).
+  Messung auf einer Live-Kopie: Open 1 = 811 ms (Backfill+Prüfung), Open 2 und 3 = **1 ms**.
+- **R21-35 (P3, gelöst)** `scope` trug bei verschachtelten Referenzen den Unterordner
+  (`video`, `archive`, `layouts`, `styles`, `components`, `tones`; live 1.773 Zeilen).
+  Neu: `scope_from_origin()` → `references` für alles unter `.../references/`, sonst der
+  bisherige Wert. Eigener Marker `SCOPE_BACKFILL_VERSION` (getrennt vom Skill-Backfill).
+  Gemessen mit `tests/bench.py` (K=4, Live-Kopie): Basis 91,1 % → normalisiert 91,1 %
+  (neutral); Scope = Skillname 88,9 % / Prefetch 86,7 % (deshalb NICHT gemacht).
+  Auf der Kopie: 1.780 Zeilen in 651 ms korrigiert, `by_scope` danach nur noch `references`.
+- Tests: `tests/test_r22_scope.py` (11) und `tests/test_r22_cleanflag.py` (6) —
+  inklusive Nachweis, dass ein Leselauf keine Vollprüfung auslöst und ein Absturz sie
+  erzwingt. Suite grün (759 Tests, Coverage 93,7 %).
+
+**Betriebsregel (aus dem Vorfall in 0.1.54/0.1.55):** Die Live-DB wird nie aus einem
+zweiten Prozess RW geöffnet — auch nicht "kurz zum Migrieren". Backfills laufen im
+importer/Cron oder nach einem Gateway-Neustart.
+
 ## [0.1.55] — 2026-12-04
 
 **R21-01 zurueckgenommen (TRUNCATE-Checkpoint in `close()`), Befund P2 bleibt offen.**

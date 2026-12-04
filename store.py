@@ -342,6 +342,9 @@ SPLIT_CHARS = "-_./:"  # Komposita zerlegen: "SearXNG-JSON-API" -> searxng, json
 # Schema-Version des skill-Backfills. Bei Aenderung von skill_from_origin hochzaehlen,
 # damit bestehende Stores ihre skill-Spalte einmalig neu berechnen.
 SKILL_BACKFILL_VERSION = "3"
+# R21-35: eigener Marker fuer die scope-Spalte. Getrennt vom Skill-Backfill, weil beide
+# unabhaengig laufen sollen (ein Skill-Bump darf den Scope-Backfill nicht erneut ausloesen).
+SCOPE_BACKFILL_VERSION = "1"
 
 # OperationalError-Meldungen, die auf einen kaputten MATCH-Ausdruck hindeuten. Sie sind
 # erwartbar (der Aufrufer probiert eine zweite Variante) und duerfen kein Alarm sein.
@@ -454,6 +457,24 @@ def _unter_pfad(origin: str, wurzel: str, basis: str = "") -> bool:
     # commonpath gegen die unnormalisierte Form und war falsch-negativ — als Wurzel eine
     # Leiche, als Sperrverzeichnis ein ungeschuetzter Origin.
     return _unter_pfad_norm(_norm_pfad(_origin_ohne_home(origin), basis), wurzel)
+
+
+def scope_from_origin(origin: str) -> str:
+    """Scope fuer Import-Origins: ``"references"`` unterhalb ``.../references/``, sonst ``""``.
+
+    R21-35: Der Importer nahm bisher den Ordnernamen der Datei. Bei
+    ``references/<unterordner>/x.md`` wurde daraus der Unterordner — Live-Bestand
+    04.12.: 1.773 Zeilen mit ``video`` 557, ``archive`` 307, ``layouts`` 191,
+    ``styles`` 167, ``components`` 161, ``tones`` 81. ``scope`` ist eine FTS-Spalte und
+    wirkt als Ranking-Anker, deshalb wurde bewusst gemessen (``tests/bench.py``, K=4,
+    Live-Kopie): Basis 91,1 %, alle Referenzen auf ``references`` 91,1 % (gleich),
+    Scope = Skillname 88,9 % / Prefetch 86,7 % (schlechter). Die Normalisierung ist
+    also qualitaetsneutral; der Unterordner ist reines Rauschen im Filter.
+    """
+    pfad = (origin or "").replace("\\", "/")
+    if "/references/" in pfad:
+        return "references"
+    return ""
 
 
 def skill_from_origin(origin: str) -> str:
@@ -849,12 +870,13 @@ class Store:
         # der naechste Start uebersprang integrity_check() dauerhaft — ein kaputter
         # Index blieb unsichtbar (R6-3, gemessen: 0 Treffer, last_error None).
         self._index_geprueft = False
+        # R21-01: einmal pro Prozess gesetzt, sobald ein Schreibpfad die DB veraendert hat.
+        self._dirty_marked = False
+        # schema_version fuer die Diagnose-Datei (wird in close() vor dem Schliessen gelesen).
+        self._stamp_schema: Optional[int] = None
         # Der SUCHINDEX-Alarm aus einer blockierten Schema-Init ist erledigt, sobald
         # eine MATCH-Query nachweislich laeuft (R6-4).
         self._init_alarm = False
-        # Fingerabdruck VOR dem Oeffnen: nach dem Connect existiert die WAL bereits und
-        # ihre Groesse waere nicht mehr mit "sauber beendet" vergleichbar.
-        self._open_stamp = self._stamp_token()
         if self.read_only:
             # Kein Schema, keine Migration, kein Backup, kein Stempel: ein Leser aendert
             # nichts. Fehlt die DB oder das Schema, scheitert die erste Query — das ist
@@ -1076,42 +1098,103 @@ class Store:
                 stamp.extend((0, 0))
         return tuple(stamp)
 
-    def _stamp_token(self) -> str:
-        """Billiger Fingerabdruck der Dateien, ohne die DB zu oeffnen.
+    def _stamp_token(self, schema_version: Optional[int] = None) -> str:
+        """Inhalt der Diagnose-Datei ``.fts-check`` (R21-01, Format v2).
 
-        Bewusst OHNE mtime der WAL: die entsteht bei jedem Oeffnen neu, ihre mtime ist
-        damit immer "jetzt". Die Groesse ist die belastbare Aussage — eine WAL mit
-        Inhalt heisst, dass seit dem letzten Checkpoint geschrieben wurde oder ein
-        Prozess abgestuerzt ist. Nur dann ist die teure Pruefung faellig.
+        Frueher war das ein Fingerabdruck aus mtime/Groesse von DB und ``-wal``. Mit dem
+        WAL-Anker taugt er nicht mehr: der Anker haelt die ``-wal`` am Leben, ihr Loeschen
+        beim Prozessende aendert mtime und Groesse der Hauptdatei, und der naechste Start
+        haette JEDEN Index neu geprueft (390–865 ms auf 43 MB). ``PRAGMA schema_version``
+        steht dagegen IN der Datei und aendert sich nur bei DDL — also genau dann, wenn ein
+        Fremdprozess am Schema dreht (z. B. ein DROP TABLE wie in R5-9).
         """
-        try:
-            info = os.stat(self.db_path)
-            teile = [f"{info.st_mtime_ns}:{info.st_size}"]
-        except OSError:
-            teile = ["0:0"]
-        # Von der WAL zaehlt nur die Groesse: die Datei wird bei jedem Oeffnen neu
-        # angelegt, ihre mtime ist damit immer "jetzt" und als Kriterium wertlos.
-        try:
-            teile.append(str(os.stat(self.db_path + "-wal").st_size))
-        except OSError:
-            teile.append("0")
-        return "|".join(teile)
+        if schema_version is None:
+            try:
+                wert = self._connect().execute("PRAGMA schema_version").fetchone()
+            except sqlite3.Error:
+                return "v2:?"
+            if wert is None or wert[0] is None:
+                return "v2:?"
+            schema_version = int(wert[0])
+        return f"v2:{int(schema_version)}"
 
     def _stamp_matches(self) -> bool:
+        """True, wenn der Vorlauf sauber beendet wurde (R21-01).
+
+        Drei Bedingungen: ``meta.clean_shutdown='1'`` (close() setzt sie, der erste echte
+        Write im Prozess loescht sie), die Diagnose-Datei hat das aktuelle Format und ihre
+        ``schema_version`` passt zur DB (DDL von aussen faellt damit auf; wer die Datei
+        loescht, erzwingt eine Vollpruefung).
+        """
         if self.db_path == ":memory:":
             return False
         try:
             with open(self.db_path + ".fts-check", encoding="utf-8") as fh:
-                return fh.read().strip() == getattr(self, "_open_stamp", "")
+                datei = fh.read().strip()
         except OSError:
             return False
+        try:
+            conn = self._connect()
+            if datei != self._stamp_token(conn.execute(
+                    "PRAGMA schema_version").fetchone()[0]):
+                return False
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='clean_shutdown'").fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None and str(row[0]) == "1"
 
-    def _write_stamp(self) -> None:
-        if self.db_path == ":memory:":
+    def _mark_dirty(self, conn: Optional[sqlite3.Connection] = None) -> None:
+        """Merkt "nicht sauber beendet" in der DB — einmal pro Prozess (R21-01).
+
+        Wird von den Schreibpfaden aufgerufen, die ``entries``/den FTS-Index veraendern.
+        Fehlt der Aufruf in einem Pfad, ist die Folge harmlos: der naechste Start prueft
+        dann, wie vor 0.1.56 immer.
+        """
+        if self.read_only or self._dirty_marked:
+            return
+        self._dirty_marked = True
+        try:
+            conn = conn or self._connect()
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '0')")
+            if not conn.in_transaction:
+                conn.commit()
+        except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
+            logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
+
+    def _set_clean_flag(self, conns: Optional[list] = None) -> None:
+        """Setzt ``clean_shutdown='1'`` auf einer noch offenen Verbindung (R21-01).
+
+        Muss VOR dem Schliessen laufen: danach existiert keine Verbindung mehr, und eine
+        neue wuerde die WAL wieder anlegen — genau der Zustand, den der Anker verhindern
+        soll. Der Commit landet in der WAL und wird beim Loeschen derselben (letzter
+        Closer) in die Hauptdatei gecheckpointet.
+        """
+        kandidaten = [c for c in (conns or []) if self._conn_usable(c)]
+        if not kandidaten:
+            c = getattr(self._local, "conn", None)
+            if c is not None and self._conn_usable(c):
+                kandidaten = [c]
+        if not kandidaten:
             return
         try:
+            kandidaten[0].execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '1')")
+            kandidaten[0].commit()
+            # Fuer die Diagnose-Datei, die erst NACH dem Schliessen geschrieben wird.
+            self._stamp_schema = kandidaten[0].execute(
+                "PRAGMA schema_version").fetchone()[0]
+        except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
+            logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
+
+    def _write_stamp(self) -> None:
+        """Schreibt den Diagnose-Stempel ``.fts-check`` (nur Datei, keine DB-Verbindung)."""
+        if self.db_path == ":memory:" or self.read_only:
+            return
+        token = self._stamp_token(self._stamp_schema)
+        try:
             with open(self.db_path + ".fts-check", "w", encoding="utf-8") as fh:
-                fh.write(self._stamp_token())
+                fh.write(token)
         except OSError:
             pass
 
@@ -1421,6 +1504,14 @@ class Store:
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('skill_backfill_version', ?)",
                 (SKILL_BACKFILL_VERSION,))
+        # R21-35: scope der Referenz-Origins normalisieren (eigener Marker, eigene Messung).
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='scope_backfill_version'").fetchone()
+        if row is None or str(row[0]) != SCOPE_BACKFILL_VERSION:
+            backfilled += self._backfill_scope(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('scope_backfill_version', ?)",
+                (SCOPE_BACKFILL_VERSION,))
         # origin-Index: der Importer fragt je Quelldatei die vorhandenen Hashes ab. Ohne
         # Index ist das ein Full Table Scan pro Datei (1.891 x 21.000 Zeilen = 15 s).
         conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_idx ON entries(origin)")
@@ -1481,6 +1572,23 @@ class Store:
             # Stempel passt: der Vorlauf hat geprueft, seither hat sich nichts geaendert.
             self._index_geprueft = True
         return backfilled
+
+    def _backfill_scope(self, conn: sqlite3.Connection) -> int:
+        """Normalisiert den Scope aller Referenz-Origins auf ``"references"`` (R21-35).
+
+        Nur Origins unterhalb ``references/`` werden angefasst: Sammeltoepfe tragen
+        ``tool``/``session:…``, MEMORY/USER ``memory:0`` — alles bedeutungstragend.
+        Idempotent: bereits richtige Zeilen zaehlen nicht als Aenderung.
+        """
+        updates = []
+        for entry_id, origin, scope in conn.execute(
+                "SELECT id, origin, scope FROM entries WHERE origin LIKE '%/references/%'"):
+            soll = scope_from_origin(origin)
+            if soll and scope != soll:
+                updates.append((soll, entry_id))
+        if updates:
+            conn.executemany("UPDATE entries SET scope=? WHERE id=?", updates)
+        return len(updates)
 
     def _backfill_skill(self, conn: sqlite3.Connection, force: bool = False) -> int:
         """Setzt ``skill`` aus dem Origin. ``force`` rechnet auch vorhandene Werte neu.
@@ -1645,6 +1753,7 @@ class Store:
         unberuehrt (die WHERE-Klausel verhindert das Update) — add() bleibt idempotent.
         """
         if rows:
+            self._mark_dirty(conn)
             # R15-04: Eine reaktivierte Zeile uebernahm bisher nur valid_until/superseded_by.
             # Der Chunk kann im Dokument aber verschoben sein (position) oder unter einem
             # anderen scope/skill/source stehen — neighbors() sortierte dann nach der alten
@@ -1696,6 +1805,10 @@ class Store:
         eigene_tx = _betrete_schreib_tx(self, conn)
         if not eigene_tx:
             conn.execute("SAVEPOINT fts5_add")
+        # R21-01: ab dem ersten echten Write gilt der Index als "nicht sauber geprueft".
+        # Erst NACH dem SAVEPOINT: ein INSERT vorher beginnt eine implizite Transaktion
+        # und "SAVEPOINT/BEGIN inside a transaction" scheitert.
+        self._mark_dirty(conn)
         try:
             if not origin or self.ist_sammeltopf(origin):
                 # R14-06: eine geschlossene Zeile wird reaktiviert statt verschluckt; eine
@@ -1837,6 +1950,8 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
         else:
             conn.execute("SAVEPOINT fts5_replace")
+        # R21-01: nach der Transaktion setzen, nicht davor (siehe add()).
+        self._mark_dirty(conn)
         try:
             for origin, items in mapping.items():
                 if not origin or origin in self.PROTECTED_ORIGINS:
@@ -2540,6 +2655,8 @@ class Store:
         ("ersatzlos verschwunden"). ``dry_run`` (Default) zaehlt nur.
         """
         conn = self._connect()
+        if not dry_run:
+            self._mark_dirty(conn)
         zeilen = conn.execute(
             "SELECT e.id, e.origin, e.position, e.superseded_by, "
             "       CASE WHEN n.id IS NULL THEN 'tot' "
@@ -2630,6 +2747,7 @@ class Store:
     @_heilt_io_fehler
     def forget(self, entry_id: int) -> bool:
         conn = self._connect()
+        self._mark_dirty(conn)
         ziel = int(entry_id)
         # R14-P3: sonst blieb ein toter Verweis stehen — superseded_by zeigte auf eine
         # geloeschte id, jeder spaetere Blick auf die Historie lief ins Leere.
@@ -2656,6 +2774,7 @@ class Store:
         grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
                                time.localtime(time.time() - tage * 86400))
         conn = self._connect()
+        self._mark_dirty(conn)
         # R19-10: eigene Transaktion oder SAVEPOINT in der des Aufrufers.
         def arbeit():
             weg = conn.execute(
@@ -2685,6 +2804,7 @@ class Store:
             raise ValueError("forget_origin braucht einen Origin — '' wuerde alle "
                              "Eintraege ohne Dokumentbezug loeschen")
         conn = self._connect()
+        self._mark_dirty(conn)
         cur = _in_schreib_tx(self, conn, "fts5_forget_origin", lambda: conn.execute(
             "DELETE FROM entries WHERE origin=?", (ziel,)))
         return cur.rowcount
@@ -2707,6 +2827,7 @@ class Store:
             return 0
         h = _norm_hash(text)
         conn = self._connect()
+        self._mark_dirty(conn)
 
         def arbeit() -> int:
             if origin is None:
@@ -2891,6 +3012,7 @@ class Store:
         grenze = time.strftime("%Y-%m-%dT%H:%M:%S",
                                time.localtime(time.time() - int(max_days) * 86400 - 3600))
         conn = self._connect()
+        self._mark_dirty(conn)
         cur = _in_schreib_tx(self, conn, "fts5_prune_superseded", lambda: conn.execute(
             "DELETE FROM entries WHERE valid_until<>'' AND valid_until < ?", (grenze,)))
         self._stats_cache = None
@@ -3005,6 +3127,11 @@ class Store:
         # danach bekam JEDER neue Connect im Gateway "disk I/O error", weil der Anker die
         # alte WAL-Generation festhielt. Ein Checkpoint aus einem zweiten Prozess ist
         # nicht sicher; der Preis fuer den ehrlichen Stempel (~0,4 s Startpruefung) bleibt.
+        # R21-01: Marker VOR dem Schliessen setzen (danach gaebe es keine Verbindung mehr,
+        # und eine neue wuerde die WAL wieder anlegen).
+        sauber = bool(write_stamp) and not self.read_only and self._index_geprueft
+        if sauber:
+            self._set_clean_flag(conns)
         for conn in conns:
             try:
                 conn.close()

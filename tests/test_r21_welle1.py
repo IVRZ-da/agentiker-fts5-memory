@@ -33,15 +33,16 @@ def test_r21_01_anker_laesst_die_wal_stehen(tmp_path):
 
 
 def test_r21_01_stempel_im_gleichen_prozess_passt(tmp_path):
-    """Solange der Anker lebt, passt der Stempel samt WAL-Groesse (R21-01)."""
+    """Sauberer Lauf -> Marker 1 und passende Diagnose-Datei (R21-01, 0.1.56)."""
     pfad = str(tmp_path / "memory.db")
     try:
         Store(pfad).close()                   # Datei anlegen
         st = Store(pfad)                      # Anker
         st.add(content="zweiter lauf", origin="probe/stempel")
         st.close()
-        stempel = open(pfad + ".fts-check", encoding="utf-8").read()
-        assert not stempel.endswith("|0"), "Stempel ohne WAL-Groesse erwartet"
+        stempel = open(pfad + ".fts-check", encoding="utf-8").read().strip()
+        assert stempel.startswith("v2:"), f"Stempelformat: {stempel!r}"
+        assert "|" not in stempel, "Stempel traegt wieder eine WAL-Groesse"
         st = Store(pfad)
         assert st._stamp_matches() is True
         st.close()
