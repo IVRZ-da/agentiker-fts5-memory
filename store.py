@@ -2980,30 +2980,6 @@ class Store:
         row = self._connect().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
 
-    def _wal_leeren_fuer_stempel(self) -> None:
-        """WAL vor dem Schreiben des Stempels auf 0 Frames bringen (R21-01).
-
-        ``_stamp_token()`` enthaelt die WAL-Groesse, damit ein Absturz mit committeten,
-        noch nicht gecheckpointeten Frames auffaellt. Seit dem WAL-Anker (R20-03) bleibt
-        die ``-wal`` bis zum Prozessende bestehen: der Stempel eines Schreiblaufs trug
-        eine Groesse, die beim naechsten Start (WAL weg) nie mehr passte, und
-        ``integrity_check()`` lief bei JEDEM Start (gemessen 390-865 ms statt 4-5 ms).
-        Ein TRUNCATE-Checkpoint ist der Weg zurueck zu einem ehrlichen Stempel; bleibt er
-        belegt (fremder Leser), wird der echte Zustand gestempelt und der naechste Start
-        prueft — korrekt, nur teuer.
-        """
-        conn = getattr(self._local, "conn", None)
-        if conn is None or not self._conn_usable(conn):
-            return
-        try:
-            busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
-        except sqlite3.Error as exc:
-            logger.debug("fts5_memory: Checkpoint vor dem Stempel nicht moeglich: %s", exc)
-            return
-        if busy:
-            logger.debug("fts5_memory: WAL blieb belegt (%s) — naechster Start prueft "
-                         "den Index erneut", busy)
-
     def close(self, write_stamp: bool = True) -> None:
         """Schliesst ALLE Verbindungen dieses Stores, nicht nur die des Aufrufers.
 
@@ -3023,12 +2999,12 @@ class Store:
         with self._conn_lock:
             conns, self._all_conns = self._all_conns, []
             self._conn_owner.clear()
-        # R21-01: Vor dem Schliessen die WAL leeren. Der Anker haelt sie am Leben, also
-        # checkpointet der letzte Close sie nicht mehr; der Stempel traege dann eine
-        # WAL-Groesse, die nach dem atexit-Loeschen nicht mehr stimmt, und der naechste
-        # Start liefe in die volle FTS-Pruefung (gemessen 390-865 ms statt 4-5 ms).
-        if write_stamp and not self.read_only and self._index_geprueft:
-            self._wal_leeren_fuer_stempel()
+        # R21-01 (VERWORFEN 0.1.55): Hier stand ein TRUNCATE-Checkpoint, damit der Stempel
+        # ohne WAL-Groesse passt. Er ist am 04.12. live gescheitert: ein Fremdprozess
+        # (Migration) leerte die WAL, waehrend der Gateway eine Lesetransaktion hielt —
+        # danach bekam JEDER neue Connect im Gateway "disk I/O error", weil der Anker die
+        # alte WAL-Generation festhielt. Ein Checkpoint aus einem zweiten Prozess ist
+        # nicht sicher; der Preis fuer den ehrlichen Stempel (~0,4 s Startpruefung) bleibt.
         for conn in conns:
             try:
                 conn.close()

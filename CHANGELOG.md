@@ -1,16 +1,31 @@
 # Changelog
 
+## [0.1.55] — 2026-12-04
+
+**R21-01 zurueckgenommen (TRUNCATE-Checkpoint in `close()`), Befund P2 bleibt offen.**
+
+Der Versuch aus 0.1.54, den Startstempel per `PRAGMA wal_checkpoint(TRUNCATE)` ehrlich zu
+machen, ist am 04.12. live gescheitert: Ein Fremdprozess (die Migrationsoeffnung) leerte die
+WAL, waehrend der Gateway eine Lesetransaktion hielt. Danach bekam JEDER neue Connect im
+Gateway `disk I/O error`, weil dessen Anker die alte WAL-Generation festhielt (genau der
+Mechanismus aus R21-02). Lehre: ein Checkpoint aus einem zweiten Prozess ist nicht sicher,
+auch wenn er `busy` meldet. Der Fix ist entfernt; der Preis bleibt — ein Starter mit
+WAL-Groesse im Stempel prueft den Index einmal (~0,4 s auf 43 MB).
+
+Was bleibt: R21-02 (Anker wird beim Verbindungsverwurf erneuert, sonst ist der Prozess nach
+einem WAL-Verlust dauerhaft blind), R21-03, R21-05. `tests/test_r21_welle1.py` haelt den
+Zustand fest: die WAL MUSS nach `close()` stehen bleiben.
+
 ## [0.1.54] — 2026-12-04
 
 **Bug-Hunt Runde 21: 9 P2, 16 P3, 9 INFO — 30 Fixes, 2 als Design dokumentiert.**
 
 Schwerpunkt 1 — der WAL-Anker aus 0.1.52 hatte zwei neue Fehlerklassen erzeugt:
-- **R21-01** Der Anker entwertete den Clean-Shutdown-Stempel: `close()` checkpointet nicht
-  mehr, der Stempel trug eine WAL-Groesse, die beim naechsten Start nie mehr passte, und
-  `integrity_check()` lief bei JEDEM Start. Gemessen auf dem Live-Bestand 390–865 ms statt
-  4–5 ms. `close()` leert die WAL jetzt per `PRAGMA wal_checkpoint(TRUNCATE)` vor dem
-  Stempel; bleibt sie belegt (fremder Leser), wird der echte Zustand gestempelt und der
-  naechste Start prueft — korrekt, nur teuer.
+- **R21-01** (in 0.1.55 zurueckgenommen) Der Anker entwertete den Clean-Shutdown-Stempel:
+  `close()` checkpointet nicht mehr, der Stempel trug eine WAL-Groesse, die beim naechsten
+  Start nie mehr passte, und `integrity_check()` lief bei JEDEM Start — gemessen auf dem
+  Live-Bestand 390–865 ms statt 4–5 ms. Der TRUNCATE-Checkpoint-Fix brach laufende Leser
+  (siehe 0.1.55); offen.
 - **R21-02** Der Anker hielt nach externem Verlust von `-wal`/`-shm` die geloeschten Inodes
   und meldete Gesundheit (`SELECT 1`, `quick_check` ok), waehrend jede andere Verbindung im
   Prozess dauerhaft `disk I/O error` bekam — auch ein frisches `sqlite3.connect`. Die

@@ -12,11 +12,13 @@ def _aufraeumen(pfad):
 
 
 # ---------------------------------------------------------------- R21-01
-def test_r21_01_close_leert_die_wal_fuer_den_stempel(tmp_path):
-    """Der Stempel eines Schreiblaufs passt im Folgeprozess (R21-01).
+def test_r21_01_anker_laesst_die_wal_stehen(tmp_path):
+    """Der Anker haelt die WAL — genau deshalb ist der Startstempel mit WAL-Groesse (R21-01).
 
-    Vor dem Fix hielt der Anker die WAL am Leben, der Stempel trug ihre Groesse, und
-    nach dem atexit-Loeschen passte er nie wieder — jeder Start lief in integrity_check.
+    Ein TRUNCATE-Checkpoint in close() hat das am 04.12. live geheilt, aber einen
+    laufenden Leser im Gateway zerstoert ("disk I/O error" bei jedem neuen Connect).
+    Der Fix wurde in 0.1.55 verworfen; dieser Test haelt den Zustand fest, den er
+    erzeugen muesste, damit niemand ihn versehentlich wieder einbaut.
     """
     pfad = str(tmp_path / "memory.db")
     try:
@@ -25,17 +27,13 @@ def test_r21_01_close_leert_die_wal_fuer_den_stempel(tmp_path):
         st.add(content="stempel-probe", origin="probe/stempel")
         st.close()
         assert os.path.exists(pfad + "-wal"), "ohne Anker gibt es keine WAL zu pruefen"
-        assert os.path.getsize(pfad + "-wal") == 0, "WAL wurde nicht geleert"
-
-        st = Store(pfad)
-        assert st._stamp_matches() is True, "Stempel passt nicht — Vollpruefung faellig"
-        st.close()
+        assert os.path.getsize(pfad + "-wal") > 0, "WAL wurde geleert (TRUNCATE?)"
     finally:
         _aufraeumen(pfad)
 
 
-def test_r21_01_stempel_ueberlebt_prozessende(tmp_path):
-    """Nach dem Schliessen entspricht der Stempel dem Zustand ohne WAL (R21-01)."""
+def test_r21_01_stempel_im_gleichen_prozess_passt(tmp_path):
+    """Solange der Anker lebt, passt der Stempel samt WAL-Groesse (R21-01)."""
     pfad = str(tmp_path / "memory.db")
     try:
         Store(pfad).close()                   # Datei anlegen
@@ -43,11 +41,10 @@ def test_r21_01_stempel_ueberlebt_prozessende(tmp_path):
         st.add(content="zweiter lauf", origin="probe/stempel")
         st.close()
         stempel = open(pfad + ".fts-check", encoding="utf-8").read()
-        assert stempel.endswith("|0"), f"Stempel traegt WAL-Groesse: {stempel!r}"
-        # Die WAL existiert weiter (Anker), ist aber leer — genau der Zustand, den der
-        # naechste Prozess nach dem atexit-Close vorfindet.
-        assert os.path.exists(pfad + "-wal")
-        assert os.path.getsize(pfad + "-wal") == 0
+        assert not stempel.endswith("|0"), "Stempel ohne WAL-Groesse erwartet"
+        st = Store(pfad)
+        assert st._stamp_matches() is True
+        st.close()
     finally:
         _aufraeumen(pfad)
 
