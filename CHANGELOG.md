@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.53] — 2026-12-04
+
+**Bug-Hunt Runde 20, Welle 3: die P3-Reste (R20-09, R20-10, R20-12, R20-13, R20-14).**
+
+- **R20-09** `stats()` und `doctor()` gaben `db_path` roh zurueck. Ein Lone-Surrogat aus
+  `os.fsdecode` ist kein gueltiges UTF-8 — `json.dumps(..., ensure_ascii=False)` liefert dann
+  einen str, der beim Transport wirft, und die Tool-Antwort ist dauerhaft kaputt.
+  Neu: `_pfad_anzeigbar()` entschaerft per `backslashreplace` (`\udcff`).
+- **R20-14** `busy_timeout_vorher` blieb im thread-local stehen, wenn die Verbindung ersetzt
+  wurde. Der naechste Retry schrieb den ALTEN Wert auf die neue Verbindung und verwarf ein
+  extern gesetztes Timeout, das nie gelesen wurde. `_verbindung_verwerfen()` loescht den
+  gemerkten Wert jetzt mit der Verbindung.
+- **R20-12** `tools/relink_superseded.py` nutzte den Store, aber `backup()` oeffnete die
+  Live-DB als RW-Rohverbindung — der vierte Schreiber ohne Buchfuehrung. Jetzt
+  `mode=ro` per URI (`pathname2url` haelt Sonderzeichen aus der URI).
+- **R20-13** Die 47,3-MB-`memory.db-wal.bak-pre-migration` (19.11., fremde Generation) lag im
+  DB-Verzeichnis und war eine Falle beim Zurueckbenennen. Verschoben, nicht geloescht
+  (`~/.hermes/cache/scratch/r20c/alt-wal/`).
+- **R20-10** Fehler- und Fremd-TX-Zweige der Helfer getestet: `_beende_schreib_tx` nach
+  Commit-Fehler (Rollback, kein Maskieren), `_brich_schreib_tx_ab` bei bereits verworfener TX,
+  `_in_schreib_tx` mit eigener und fremder TX plus Exception.
+- **R20-11** war bereits in 0.1.51 erledigt (Docstring `log_query` beschreibt den Rahmen jetzt
+  korrekt) — im Report nachgetragen.
+- 9 neue Tests in `tests/test_r20_welle3.py`, Suite gruen, Coverage 94,57 %.
+
 ## [0.1.52] — 2026-12-04
 
 **Bug-Hunt Runde 20, Welle 2: WAL-Generationsverlust (R20-03), stiller IO-Retry (R20-08), Phantom-dbPath (R20-07).**

@@ -24,6 +24,21 @@ logger = logging.getLogger(__name__)
 _TRACE = os.environ.get("FTS5_MEMORY_TRACE", "") not in ("", "0", "false", "False")
 
 
+def _pfad_anzeigbar(pfad: str) -> str:
+    """Pfade fuer JSON/Transport entschaerfen (R20-09).
+
+    ``os.fsdecode`` kann undekodierbare Bytes als Lone-Surrogat zurueckgeben. Ein solcher
+    ``dbPath`` ist kein gueltiges UTF-8; ``json.dumps(..., ensure_ascii=False)`` liefert dann
+    einen str, der beim Kodieren fuer den Transport wirft — die Tool-Antwort waere dauerhaft
+    kaputt. ``backslashreplace`` macht daraus lesbaren ASCII (``\\udcff``) und bleibt stabil.
+    """
+    try:
+        pfad.encode("utf-8")
+        return pfad
+    except UnicodeEncodeError:
+        return pfad.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _wal_inode(db_path: str) -> Optional[int]:
     """Inode der WAL-Datei, oder None wenn sie fehlt. Nur fuer den Trace."""
     try:
@@ -824,6 +839,10 @@ class Store:
         conn = getattr(self._local, "conn", None)
         self._local.conn = None
         self._local.generation = None
+        # R20-14: Der gemerkte Vorher-Wert gehoert zu DIESER Verbindung. Bleibt er stehen,
+        # schreibt der naechste Retry ihn auf die neue Verbindung und verwirft ein extern
+        # gesetztes Timeout, das nie gelesen wurde.
+        self._local.busy_timeout_vorher = None
         if conn is not None:
             try:
                 conn.close()
@@ -2122,7 +2141,7 @@ class Store:
             wal_inode = None
         tote = sorted({z for z in eigene.values() if "(deleted)" in z})
         return {
-            "db": self.db_path,
+            "db": _pfad_anzeigbar(self.db_path),
             "conns_registriert": len(self._all_conns),
             "threads_registriert": len(self._conn_owner),
             "fds_auf_db": len(eigene),
@@ -2797,7 +2816,7 @@ class Store:
                   # Gesamtzahlen stehen daneben, sonst liest ein Aufrufer die Liste als
                   # Bestand (verify.sh meldete "Skills: 15" bei 175).
                   "scopes_gesamt": scopes_gesamt, "skills_gesamt": skills_gesamt,
-                  "db_path": self.db_path, "db_bytes": size,
+                  "db_path": _pfad_anzeigbar(self.db_path), "db_bytes": size,
                   # R20-07: meldet, dass diese Datei in diesem Lauf neu angelegt wurde
                   # (Tippfehler im dbPath) — sonst wirkt das leere Gedaechtnis wie "nichts
                   # gespeichert" statt wie "falsche Datei".

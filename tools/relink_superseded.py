@@ -15,6 +15,7 @@ import os
 import sqlite3
 import sys
 import time
+from urllib.request import pathname2url
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,7 +24,10 @@ from store import DEFAULT_DB, Store  # noqa: E402
 
 def backup(db: str) -> str:
     ziel = db + ".bak-relink-" + time.strftime("%Y%m%d-%H%M%S")
-    src = sqlite3.connect(db)
+    # R20-12: Die Quelle wird nur gelesen. Eine RW-Verbindung auf der Live-DB war der
+    # vierte Schreiber ohne Store-Buchfuehrung — sie konnte als „letzter Schliesser" die
+    # -wal loeschen. pathname2url haelt Sonderzeichen im Pfad aus der URI.
+    src = sqlite3.connect("file:" + pathname2url(db) + "?mode=ro", uri=True)
     dst = sqlite3.connect(ziel)
     try:
         with dst:

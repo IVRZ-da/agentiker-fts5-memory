@@ -166,10 +166,22 @@ vollständig.
 - **R20-07** Ein `dbPath` ohne Bestand wird gemeldet (Warnung + `db_neu_angelegt` in `stats`).
 - 6 neue Tests in `tests/test_r20_welle2.py`, Suite grün, Coverage 95,33 %.
 
-**Offen (Welle 3):** R20-09 bis R20-14 (P3), darunter `relink_superseded.py` ohne
-Store-Buchführung und die 47-MB-`-wal`-Altlast im DB-Verzeichnis.
-Beobachtung nach dem Deploy: WAL-Inode 25843093 seit 10:28 stabil, 7 Wechsel im Log gesamt
-(Stand 10:38). Der Live-Beweis für den Anker ist das Ausbleiben weiterer Wechsel beim nächsten
+**Welle 3 — behoben in 0.1.53:**
+- **R20-09** `stats`/`doctor` entschaerfen `db_path` per `_pfad_anzeigbar()` (`backslashreplace`)
+  — ein Lone-Surrogat aus `os.fsdecode` machte die Tool-Antwort dauerhaft nicht transportfaehig.
+- **R20-14** `busy_timeout_vorher` wird mit der Verbindung geloescht; vorher schrieb der naechste
+  Retry den alten Wert auf die neue Verbindung und verwarf ein extern gesetztes Timeout.
+- **R20-12** `relink_superseded.py:backup()` liest die Live-DB per `mode=ro`-URI; die RW-
+  Rohverbindung war der vierte Schreiber ohne Buchfuehrung. Das Werkzeug selbst nutzte schon
+  den Store.
+- **R20-13** Die 47,3-MB-`memory.db-wal.bak-pre-migration` (19.11., Inode 25834675, fremde
+  Generation) wurde verschoben, nicht geloescht: `~/.hermes/cache/scratch/r20c/alt-wal/`.
+- **R20-10** Fehler- und Fremd-TX-Zweige der Helfer getestet (Commit-Fehler mit Rollback,
+  bereits verworfene TX, eigene und fremde TX plus Exception) — 9 Tests.
+- **R20-11** war bereits in 0.1.51 erledigt (Docstring beschreibt den R20-01-Rahmen korrekt).
+
+**Offen:** nichts aus Runde 20. Beobachtung: WAL-Inode 25843093 unveraendert, 7 Wechsel im Log
+gesamt; der Live-Beweis fuer den Anker bleibt das Ausbleiben weiterer Wechsel beim naechsten
 Agent-Ende.
 
 ## Artefakte
