@@ -195,3 +195,28 @@ nach `--apply` steht „offen danach: 0" bei Exit 0.
   `p3_readonly.py`, `p4_misc.py`, `p5_fuzz.py`, `p8_setupui.py`
 - Skript-Detailreport des Subagenten: `BUGHUNT-2026-12-04-skripte.md` (unversioniert)
 - Live-DB in dieser Runde nur lesend geöffnet (`mode=ro` bzw. `sqlite3.backup`).
+
+## Abschluss — Fixwelle 0.1.55 (04.12.2026)
+
+31 von 34 Findings behoben, 2 als Design abgelehnt, 1 offen. Commits `8dbf461` (0.1.54),
+`4d21cf9` (0.1.55). Suite 743 Tests grün, Coverage 93,8 %, Pre-Commit grün.
+Live: `fts5_memory` 0.1.55, `verify.sh` OK, Skill-Backfill v3 gelaufen (13 falsche Skills
+entfernt, `skills_gesamt` 175 → 162).
+
+**Vorfall beim Live-Ausrollen (wichtig für die nächste Runde).** Der R21-01-Fix aus 0.1.54
+(`wal_checkpoint(TRUNCATE)` in `close()`) hat die Produktion kurzzeitig lahmgelegt: Die
+Migrationsöffnung leerte die WAL, während der Gateway eine Lesetransaktion hielt. Danach
+bekam JEDER neue Connect im laufenden Gateway `disk I/O error` — der 0.1.53-Anker hielt die
+alte WAL-Generation (exakt R21-02, live reproduziert). Ein Gateway-Neustart war nicht
+nötig: Der Austausch der Hauptdatei auf einen neuen Inode (`memory.db` neu aus einer
+`quick_check`-sauberen Kopie, Original als `memory.db.alt-20261204-181810`) heilte den
+Prozess sofort — im Labor vorher verifiziert. Lehren:
+- Ein Checkpoint aus einem Fremdprozess ist nicht sicher, auch wenn er `busy` meldet.
+- **Die Live-DB darf während des Betriebs nicht von einem zweiten Prozess RW geöffnet
+  werden** — auch nicht "nur kurz zum Migrieren". Migrationen gehören in den Cron/importer
+  oder in ein Wartungsfenster.
+- Datei-Swap ist der Notausgang für einen Prozess mit totem Anker (Anker überlebt, neue
+  Verbindungen arbeiten wieder).
+
+**Offen:** R21-01 (Stempel vs. Anker, Optionen im Finding), R21-35 (scope-Spalte trägt
+weiter die Unterordner — neu, nach der Migration in `by_scope` sichtbar).
