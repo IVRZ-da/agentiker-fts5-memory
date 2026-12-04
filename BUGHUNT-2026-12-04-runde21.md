@@ -220,3 +220,19 @@ Prozess sofort — im Labor vorher verifiziert. Lehren:
 
 **Offen:** R21-01 (Stempel vs. Anker, Optionen im Finding), R21-35 (scope-Spalte trägt
 weiter die Unterordner — neu, nach der Migration in `by_scope` sichtbar).
+
+## Nachtrag 0.1.56 (04.12.2026) — R21-01 und R21-35 gelöst
+
+- **R21-01**: Stempel ist jetzt `meta.clean_shutdown` (close=1, erster echter Write=0) plus
+  `.fts-check` im Format `v2:<schema_version>`. Der TRUNCATE-Checkpoint bleibt verworfen.
+  Gemessen auf einer Live-Kopie: Open 1 = 811 ms (Backfill + Prüfung), Open 2/3 = 1 ms.
+- **R21-35**: `scope_from_origin()` → `references`; Bench K=4 91,1 % → 91,1 % (neutral),
+  Scope=Skillname 88,9 % (verworfen). Kopie: 1.780 Zeilen in 651 ms korrigiert.
+- Commit `4e95456`, live 0.1.56, `verify.sh` OK.
+
+**Wichtig für den Betrieb:** Der laufende Gateway hält noch den alten Modulstand (0.1.53/55).
+Solange beide Versionen abwechselnd die DB öffnen, schreibt die ALTE `SKILL_BACKFILL_VERSION`
+(2) die Skill-Spalte wieder auf ihre fehlerhafte Logik zurück (live beobachtet:
+`skills_gesamt` 162 → 175, `by_skill` wieder `video 557`). Die Daten sind dabei nicht kaputt,
+aber erst nach einem **Gateway-Neustart** bleibt der korrigierte Stand stabil. Backfills
+niemals von Hand in einem zweiten Prozess nachziehen (siehe Vorfall oben).
