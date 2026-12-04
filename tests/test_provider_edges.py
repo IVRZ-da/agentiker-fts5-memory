@@ -112,8 +112,13 @@ class TestProviderRandfaelle:
     def test_unavailable_reason_varianten(self, tmp_path):
         disabled = Fts5MemoryProvider({**DEFAULTS, "enabled": False})
         assert "enabled" in disabled.unavailable_reason()
+        # R21-33: Der Grund ist nicht mehr fest verdrahtet. Nach einem gescheiterten
+        # is_available() steht der ECHTE Fehler drin; ohne Fehler nennt die Meldung den
+        # Zustand neutral.
         other = Fts5MemoryProvider({**DEFAULTS, "dbPath": str(tmp_path / "x.db")})
-        assert other.unavailable_reason() == "SQLite-Datei nicht beschreibbar"
+        assert other.unavailable_reason() == "fts5_memory ist nicht verfuegbar"
+        other._store_fehler = "OperationalError: unable to open database file"
+        assert other.unavailable_reason().startswith("OperationalError")
 
     def test_system_prompt_block_meldet_diagnosefehler(self, provider):
         """R16-09: Frueher setzte der Zweig store=None, danach griff `if not total: ""`.

@@ -78,9 +78,12 @@ printf '   Version         : %s\n' "$(grep -o 'version: .*' "$PLUGIN_DIR/plugin.
 if [ -n "$FTS5_VERIFY_DB" ]; then
   echo
   echo "== 2. Store (Inhalt und Frische) =="
-  "$PY" - "$DB" <<'PY' || fehler=1
-import os, sys
-sys.path.insert(0, os.path.expanduser("~/.hermes/plugins/fts5_memory"))
+  "$PY" - "$DB" "$PLUGIN_DIR" <<'PY' || fehler=1
+import os, sys, time
+# R21-25: die zu PRUEFENDE Installation kommt vom Skript (PLUGIN_DIR), nicht fest aus
+# ~/.hermes/plugins. Vorher meldete das Skript die Workspace-Version, importierte aber den
+# Live-Code — ein gruenes Ergebnis belegte nichts ueber den geprueften Stand.
+sys.path.insert(0, os.path.abspath(sys.argv[2]))
 from store import Store
 store = Store(sys.argv[1])
 probleme = []
@@ -98,6 +101,19 @@ try:
           f"(Scopes: {stats.get('scopes_gesamt', len(stats['by_scope']))}, "
           f"Zeilen scope='references': {refs}, ohne skill: {ohne_skill})")
     print(f"   Letzter Index: {stats['last_indexed'] or 'nie'}")
+    # R21-20: Die Zeile stand bisher nur da. "letzter Index < 24 h" ist aber eine der
+    # Zusagen in der Erwartungszeile — jetzt wird sie auch geprueft.
+    _li = stats["last_indexed"] or ""
+    _alter = None
+    if _li:
+        try:
+            _alter = (time.time() - time.mktime(time.strptime(_li, "%Y-%m-%dT%H:%M:%S"))) / 3600.0
+        except ValueError:
+            _alter = None
+    if _alter is None:
+        probleme.append("last_indexed fehlt oder ist unlesbar")
+    elif _alter > 24:
+        probleme.append(f"letzter Index {_alter:.1f} h alt (erwartet < 24 h)")
     seiten = conn.execute("PRAGMA page_count").fetchone()[0]
     frei = conn.execute("PRAGMA freelist_count").fetchone()[0]
     print(f"   Seiten       : {seiten} (frei {frei}, {frei / max(seiten, 1) * 100:.1f} %)")
@@ -178,6 +194,12 @@ echo "== 4. Reindex =="
 cron_out="$(hermes cron list 2>/dev/null || true)"
 if grep -qi "fts5" <<<"$cron_out"; then
   grep -i "fts5" <<<"$cron_out" | sed 's/^/   /'
+  # R21-20: Die Erwartungszeile sagt "Reindex-Cron taeglich 04:30". Geprueft wurde
+  # bisher nur, dass irgendwo "fts5" steht — ein Cron auf "0 3 * * *" galt als ok.
+  reindex="$(grep -i -A3 "Name:.*fts5" <<<"$cron_out" || true)"
+  if ! grep -qE "30 4 \* \* \*" <<<"$reindex"; then
+    defekt "fts5-Reindex laeuft nicht taeglich 04:30 (Schedule: $(grep -iE 'Schedule:' <<<"$reindex" | head -1 | sed 's/^ *//'))"
+  fi
 else
   defekt "kein fts5-Cronjob eingetragen"
 fi

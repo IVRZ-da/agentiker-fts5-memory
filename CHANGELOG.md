@@ -1,5 +1,94 @@
 # Changelog
 
+## [0.1.54] — 2026-12-04
+
+**Bug-Hunt Runde 21: 9 P2, 16 P3, 9 INFO — 30 Fixes, 2 als Design dokumentiert.**
+
+Schwerpunkt 1 — der WAL-Anker aus 0.1.52 hatte zwei neue Fehlerklassen erzeugt:
+- **R21-01** Der Anker entwertete den Clean-Shutdown-Stempel: `close()` checkpointet nicht
+  mehr, der Stempel trug eine WAL-Groesse, die beim naechsten Start nie mehr passte, und
+  `integrity_check()` lief bei JEDEM Start. Gemessen auf dem Live-Bestand 390–865 ms statt
+  4–5 ms. `close()` leert die WAL jetzt per `PRAGMA wal_checkpoint(TRUNCATE)` vor dem
+  Stempel; bleibt sie belegt (fremder Leser), wird der echte Zustand gestempelt und der
+  naechste Start prueft — korrekt, nur teuer.
+- **R21-02** Der Anker hielt nach externem Verlust von `-wal`/`-shm` die geloeschten Inodes
+  und meldete Gesundheit (`SELECT 1`, `quick_check` ok), waehrend jede andere Verbindung im
+  Prozess dauerhaft `disk I/O error` bekam — auch ein frisches `sqlite3.connect`. Die
+  Selbstheilung aus R13-01/R14-01 war damit tot. `_verbindung_verwerfen()` erneuert den
+  Anker jetzt; `_anker_halten()` legt nie einen Anker auf eine fehlende Datei.
+- **R21-05** Anker-Erzeugung war unsynchronisiert: N Threads oeffneten N Verbindungen, nur
+  eine blieb erreichbar. Jetzt `_ANKER_LOCK` (8 Threads → 1 Anker).
+- **R21-03** `close()` liess `busy_timeout_vorher` im thread-local stehen (Luecke neben
+  dem R20-14-Fix in `_verbindung_verwerfen`).
+
+Schwerpunkt 2 — Datenlogik:
+- **R21-08** `relink_superseded` bog Zeiger auf eine GUELTIGE Fassung an fremder Position um.
+  Nach einem Reorder ist das kein Defekt: im Live-Bestand traf es 38 von 38 funktionierende
+  Zeiger. `fremde_pos` wird jetzt nur gezaehlt; `fremde_pos=True` holt das alte Verhalten
+  (und `tools/relink_superseded.py --fremde-pos`).
+- **R21-07** `skill_from_origin` filterte das Segment `references` heraus statt dort
+  abzuschneiden — bei `references/<unterordner>/x.md` wurde der UNTERORDNER zum Skillnamen
+  (1.780 Zeilen, u. a. `video` 557, `archive` 314). `SKILL_BACKFILL_VERSION` 3 rechnet den
+  Bestand beim naechsten Open einmalig neu.
+- **R21-11** `_backfill_skill(force=True)` korrigiert jetzt auch falsche Skills auf Origins
+  ohne Skill-Pfad (2 Zeilen `('tool','bug-hunt-ivory-green')`).
+
+Schwerpunkt 3 — Gates, die gruen meldeten, ohne zu pruefen:
+- **R21-20** `verify.sh` prueft jetzt Index-Alter (< 24 h) und Reindex-Cron (`30 4 * * *`);
+  beides stand bisher nur in der Erwartungszeile.
+- **R21-18** `v11_diagnose.py` bricht bei fehlender DB/Fragen-Datei mit Exit 2 ab, statt
+  40 Zeilen Fehldiagnose ("Index/Tokenisierung") mit Exit 0 zu liefern.
+- **R21-21** `relink_superseded` meldet offene Kettenenden und gibt Exit 1.
+- **R21-19** Der Dry-Run oeffnet nur noch lesend (`Store(read_only=True)`); vorher lief ein
+  RW-Store (WAL-Modus, Checkpoint, neuer Stempel) unter dem Label "aendert nichts".
+- **R21-26** `restart-and-verify.sh` prueft die ANTWORTZEILE (numerische id + text=) statt
+  Substrings im Gesamt-Output, die der Prompt selbst enthaelt.
+- **R21-25** `verify.sh` importiert den Store aus dem VERZEICHNIS des Skripts, nicht hart aus
+  `~/.hermes/plugins` — vorher pruefte es den Live-Code und meldete die Workspace-Version.
+
+Pfad-/URI-Klasse:
+- **R21-16** `'#'` (und `'?'`) im DB-Pfad hob `mode=ro` auf: ohne `pathname2url` begann ein
+  URI-Fragment, der Pfad wurde abgeschnitten und SQLite legte eine Phantom-Datei an. Fix in
+  `Store`, `tools/konflikt_inventur.py`, `tools/wal_ursache.py`.
+- **R21-17** `importer.py` legt das Zielverzeichnis vor der Lock-Datei an (vorher
+  "Lock-Datei nicht schreibbar" fuer ein neues Verzeichnis).
+- **R21-22** `~` wird in `--db` expandiert (relink, konflikt_inventur).
+- **R21-23** `miss_report.py` meldet eine DB ohne `query_log` als leeres Log statt
+  abzustuerzen. **R21-24** `gate_messung.py` prueft `questions.json` vor dem Store und haelt
+  ihn in try/finally.
+
+Tool-/Config-Schicht:
+- **R21-27** `snippetAnchor` und `answerTypeAnchor` standen im Code, aber nicht in DEFAULTS
+  und im Schema — `_load_settings` verwarf sie als unbekannt. Jetzt echte Schalter.
+- **R21-28** `is_available()` prueft bei `readOnly` wirklich lesend; vorher aktivierte der
+  Core den Provider mit fehlender DB und jeder Turn zeigte ein SUCHINDEX-Banner.
+- **R21-29** `scope`/`skill`/`source` als Nicht-String werden abgewiesen statt per `str()`
+  als Repr in den Index geschrieben.
+- **R21-30** Der Quellenfilter im Prefetch vergleicht kleingeschrieben wie `search`
+  (`source='Skill'` war im Tool sichtbar, im Kontext nicht).
+- **R21-31** `dbPath` mit Lone-Surrogat wird abgelehnt (R20-09 entschaerfte nur die Ausgaben).
+- **R21-32** Schreib-Hooks (Delegation, Session-Ende, Pre-Compress, Memory-Write) sind
+  ausserhalb des Primaerkontexts stumm (`agent_context`).
+- **R21-33** `unavailable_reason()` nennt den echten Fehler statt "nicht beschreibbar".
+- **R21-34** `read_config_fields()` liefert nur gespeicherte Keys in `values`, die effektiven
+  Werte in `placeholders` (Vertrag: fehlend = unset).
+
+Weitere Logik-Punkte: **R21-04** Der DB-STRUKTUR-Alarm wird nur noch von einem erfolgreichen
+`quick_check` widerrufen, nicht von der naechsten Suche. **R21-12** `query_log`-Rollover
+loescht nach Anzahl statt nach id-Schwelle. **R21-13** gekappte Queries tragen ein
+Hash-Kuerzel als Gruppierungsschluessel. **R21-14** `valid_until`-Lauf-Stempel sind
+eindeutig (`…:38.2`), `neighbors()` mischt keine Versionen mehr. **R21-15**
+`forget_origin('')` wird verweigert. **R21-06** `tools/wal_ursache.py` unterscheidet
+Ursache und Folge und "nicht getestet".
+
+Bewusst NICHT geaendert:
+- **R21-09** `purge_missing_origins` schuetzt Bestaende unter 20 Origins absichtlich nicht
+  per Anteil (Entscheidung aus Runde 8, `test_r8_2_kleiner_bestand_bleibt_ungeschuetzt`).
+- **R21-10** `add()` auf Dokument-Origins vergibt weiter keine Position — der API-Vertrag
+  fuer Dokumente ist `add_many`/`replace_origins`; ueber die Tools nicht erreichbar.
+
+18 neue Tests (`tests/test_r21_welle1..6.py`), Suite gruen (743 Tests, Coverage 93,8 %).
+
 ## [0.1.53] — 2026-12-04
 
 **Bug-Hunt Runde 20, Welle 3: die P3-Reste (R20-09, R20-10, R20-12, R20-13, R20-14).**

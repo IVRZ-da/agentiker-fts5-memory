@@ -860,7 +860,11 @@ class TestMissLog:
         assert s.query_log_stats()["queries"] == 0
         s.log_query("x" * 500, 1)
         zeile = s.query_log(limit=1)[0]
-        assert len(zeile["query"]) == s.QUERY_LOG_MAX_CHARS
+        # R21-13: Der gespeicherte Text ist der Gruppierungsschluessel; gekappte Queries
+        # tragen ein Hash-Kuerzel, damit zwei lange Fragen nicht zu einer Zeile verschmelzen.
+        assert zeile["query"].startswith("x" * s.QUERY_LOG_MAX_CHARS)
+        assert "…" in zeile["query"]
+        assert len(zeile["query"]) <= s.QUERY_LOG_MAX_CHARS + 9
         s.close()
 
     def test_stats(self, tmp_path):

@@ -24,6 +24,7 @@ import re
 import sqlite3
 import sys
 import time
+from urllib.request import pathname2url
 
 STOPWORDS = {
     "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "eines",
@@ -58,9 +59,12 @@ def main() -> int:
                     help="Term muss in so vielen Chunks vorkommen, um als Subjekt zu zaehlen")
     args = ap.parse_args()
 
-    if not os.path.exists(args.db):
+    if not os.path.exists(os.path.expanduser(args.db)):
         raise SystemExit(f"keine DB: {args.db}")
-    conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    # R21-16/22: '~' expandieren und den Pfad fuer die URI kodieren. Ohne pathname2url
+    # begann ein '#' ein Fragment, mode=ro fiel weg und SQLite legte eine Phantom-Datei an.
+    pfad = os.path.abspath(os.path.expanduser(args.db))
+    conn = sqlite3.connect("file:" + pathname2url(pfad) + "?mode=ro", uri=True)
     # R14-09: nur gueltige Fassungen zaehlen. Vorher lief die Inventur ueber die
     # Historie: eine geschlossene Fassung erzeugte denselben Port-Konflikt wie die
     # offene und blies duplikate_hash/by_source auf. Der Spaltencheck haelt alte DBs

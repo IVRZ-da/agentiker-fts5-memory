@@ -124,7 +124,20 @@ def main():
     ap = argparse.ArgumentParser(description="Gate-Messung (nur lesend)")
     ap.add_argument("--db", default=DB, help="Pfad zur DB (Standard: Produktions-DB, read-only)")
     args = ap.parse_args()
+    # R21-24: Gold-Datei VOR dem Store pruefen und den Store in try/finally halten.
+    # Vorher brach ein fehlendes questions.json mit FileNotFoundError ab und liess die
+    # read-only-Verbindung offen (Exit 1 ohne erkennbare Ursache).
+    if not os.path.exists(GOLD):
+        print(f"Gold-Datei fehlt: {GOLD}", file=sys.stderr)
+        return 2
     store = Store(args.db, read_only=True)
+    try:
+        return _lauf(store, args)
+    finally:
+        store.close()
+
+
+def _lauf(store, args) -> int:
     gold = json.load(open(GOLD, encoding="utf-8"))["questions"]
     fragen = [g["question"] for g in gold]
 
@@ -210,8 +223,8 @@ def main():
           % (bester_schnitt, _auc(gs, rs),
              "Gate ueber Score/Coverage TRAGFAEHIG" if bester_schnitt >= 0.70
              else "Score/Coverage trennen NICHT — Gate muss auf Prompt-Typ oder Redundanz"))
-    store.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

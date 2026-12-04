@@ -62,8 +62,11 @@ def test_r18_read_config_fields_liefert_werte_und_platzhalter():
         aus = p.read_config_fields("/home/jo/.hermes")
     finally:
         p.shutdown()
-    assert set(aus["values"]) == set(DEFAULTS)
-    assert aus["placeholders"]["dbPath"] == aus["values"]["dbPath"]
+    # R21-34: values enthaelt nur explizit gespeicherte Keys (Vertrag: fehlend = unset);
+    # die effektiven Werte stehen in placeholders, dbPath immer.
+    assert set(aus["values"]) <= set(DEFAULTS)
+    assert aus["placeholders"]["dbPath"]
+    assert set(aus["placeholders"]) | set(aus["values"]) >= set(DEFAULTS) - {"dbPath"}
 
 
 def _fake_config(monkeypatch, loader):

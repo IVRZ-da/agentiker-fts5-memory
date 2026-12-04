@@ -17,6 +17,13 @@ loescht. Der reale Ausfall (R13-09, 02.12.2026) war ein Halter, dessen WAL-Verbi
 schon tot war — dann loescht der naechste Schliessende die neue WAL. ``connect_close``
 wird deshalb hier widerlegt, obwohl es live gewirkt hat.
 
+R21-02/R21-06: Seit dem WAL-Anker (0.1.52) heilt sich ein Halter nach einem
+WAL-Verlust NICHT mehr von selbst — jede neue Verbindung bekommt dauerhaft
+``disk I/O error``, bis der Anker erneuert oder der Prozess beendet wird. Der
+Halter-Fehler ist damit wieder ein Befund und nicht nur die Folge; er wird getrennt
+ausgegeben ("Halter blind geworden"). Scheitert ein Kandidat selbst (z. B. ``database
+is locked``), gilt er als "nicht getestet", nicht als widerlegt.
+
 Aufruf:  python3 tools/wal_ursache.py --labor [--keep]
          python3 tools/wal_ursache.py --inventur
 """
@@ -30,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.request import pathname2url
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_DIR = os.path.dirname(HERE)
@@ -116,7 +124,7 @@ def labor(keep: bool = False) -> int:
     # R14-04: mode=ro. Vorher war das ein RW-Open der Produktions-DB — genau das
     # Zugriffsmuster, das R13-09 als Ausfallursache fuehrt (der Docstring behauptete
     # das Gegenteil). Die Kopie entsteht weiter ueber die Backup-API.
-    quelle = sqlite3.connect("file:" + os.path.abspath(LIVE_DB) + "?mode=ro", uri=True)
+    quelle = sqlite3.connect("file:" + pathname2url(os.path.abspath(LIVE_DB)) + "?mode=ro", uri=True)
     ziel = sqlite3.connect(db)
     quelle.backup(ziel)
     ziel.close()
@@ -143,16 +151,25 @@ def labor(keep: bool = False) -> int:
         proc.wait(timeout=10)
         zeilen = open(log, encoding="utf-8").read().splitlines()
         fehler = [z for z in zeilen if z.startswith("FEHLER")]
-        ok_vorher = any(z.startswith("OK") for z in zeilen)
         # Zwei getrennte Signale: hat der Kandidat die WAL entfernt/ersetzt (die Ursache),
-        # und ist der Halter dadurch blind geworden (die Folge)? Seit 0.1.33 heilt der
-        # Halter — die Folge bleibt aus, die Ursache ist trotzdem messbar.
+        # und ist der Halter dadurch blind geworden (die Folge)? R21-06: Die Folge ist
+        # seit dem WAL-Anker (0.1.52) wieder real — die Auswertung sagt das getrennt,
+        # statt beides in "bestaetigt" zu mischen. Ein Kandidat, der selbst scheitert,
+        # hat NICHTS getestet.
         wal_weg = vor is not None and nach != vor
-        bestaetigt = wal_weg or (bool(fehler) and ok_vorher)
+        nicht_getestet = beschreibung.startswith("Kandidat selbst scheiterte")
+        bestaetigt = wal_weg
         ergebnis[name] = {"beschreibung": beschreibung, "fehler": fehler[:2],
                           "bestaetigt": bestaetigt, "wal_weg": wal_weg,
+                          "nicht_getestet": nicht_getestet,
                           "wal_vorher": vor, "wal_nachher": nach}
-        print(f"{'KANDIDAT BESTAETIGT' if bestaetigt else 'KANDIDAT widerlegt  '}  {name}")
+        if nicht_getestet:
+            status = "KANDIDAT NICHT GETESTET"
+        elif bestaetigt:
+            status = "KANDIDAT BESTAETIGT"
+        else:
+            status = "KANDIDAT widerlegt  "
+        print(f"{status}  {name}")
         print(f"    {beschreibung}")
         print(f"    WAL-Inode: {vor} -> {nach}"
               + ("   (geloescht/ersetzt)" if wal_weg else "   (unveraendert)"))
@@ -162,8 +179,11 @@ def labor(keep: bool = False) -> int:
     print()
     geloescht = [k for k, v in ergebnis.items() if v["wal_weg"]]
     blind = [k for k, v in ergebnis.items() if v["fehler"]]
+    offen = [k for k, v in ergebnis.items() if v["nicht_getestet"]]
     print("WAL geloescht/ersetzt:", geloescht or "keiner")
     print("Halter blind geworden:", blind or "keiner")
+    if offen:
+        print("nicht getestet (Kandidat scheiterte):", offen)
     if keep:
         print("Labor-Verzeichnis behalten:", tmp)
     else:

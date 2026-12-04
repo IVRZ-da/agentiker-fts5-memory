@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.53"
+PLUGIN_VERSION = "0.1.54"
 INDICATOR = "FTS5"
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
@@ -50,6 +50,13 @@ DEFAULTS = {
     "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
     "answerTypeBoost": True,  # Frage nach Port/Unit -> Treffer mit Zahl/.service bevorzugen
+    # R21-27: Beide wurden von prefetch() gelesen, standen aber nicht in DEFAULTS —
+    # _load_settings verwarf sie als "unbekannt", das Schema kannte sie nicht. Ein
+    # Schalter, den man setzen kann und der nie wirkt, ist schlimmer als keiner.
+    #   snippetAnchor: "coverage" (Termzahl, alt) | "seltenheit" (Seltenheitsgewicht)
+    #   answerTypeAnchor: Fenster an den Antworttyp (Port/Unit/Pfad) haengen
+    "snippetAnchor": "coverage",
+    "answerTypeAnchor": True,
     # System-Bloecke (Cron-Auftrag, Background-Prozess, Skill-Aufruf) vor der Suche aus der
     # Anfrage entfernen. Gemessen: eine Praeambel senkt den Recall von 86,7 % auf 15,6 %,
     # die Bereinigung stellt 86,7 % wieder her (ANALYSE-2026-11-30.md, Abschnitt 10/11).
@@ -340,6 +347,11 @@ def _pruefe_dbpfad(wert: Any) -> str:
     """
     if not isinstance(wert, str) or not wert.strip():
         raise ValueError(f"dbPath muss ein Pfad sein, bekam {wert!r}")
+    # R21-31: os.environ dekodiert per PEP 383; undekodierbare Bytes werden zu
+    # Lone-Surrogaten. So ein Pfad ist kein gueltiges UTF-8 und laesst die Tool-Antwort
+    # beim Transport werfen (R20-09 entschaerfte nur die Store-Ausgaben).
+    if any("\ud800" <= z <= "\udfff" for z in wert):
+        raise ValueError("dbPath enthaelt undekodierbare Bytes (Lone-Surrogat)")
     pfad = os.path.expanduser(wert.strip())
     if pfad == ":memory:" or "mode=memory" in pfad:
         raise ValueError("dbPath muss eine Datei sein, ':memory:' teilt keine Daten zwischen Verbindungen")
@@ -813,6 +825,11 @@ CONFIG_FELDER: dict[str, tuple[str, dict[str, Any]]] = {
                      {"type": "integer", "minimum": 200, "maximum": 200000, "step": 100}),
     "includeSources": ("Nur diese Quellen, Komma-Liste (leer = alle)", {"type": "text"}),
     "answerTypeBoost": ("Treffer nach Antworttyp umsortieren", {"type": "boolean"}),
+    # R21-27: beide wurden von prefetch() gelesen, fehlten aber hier und in DEFAULTS.
+    "snippetAnchor": ("Fenster-Anker im Snippet: coverage (Termzahl) oder seltenheit",
+                      {"type": "text"}),
+    "answerTypeAnchor": ("Snippet-Fenster an den Antworttyp haengen (Port/Unit/Pfad)",
+                         {"type": "boolean"}),
     "queryNormalize": ("Anfragen normalisieren (System-Bloecke entfernen)",
                        {"type": "boolean"}),
     "profileIsolation": ("Profile getrennt halten", {"type": "boolean"}),
@@ -854,6 +871,9 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         # eigener Schema-/Integritaetspruefung auf derselben Datei.
         self._store_lock = threading.Lock()
         self._session_id = ""
+        # R21-32: "primary" | "subagent" | "cron" | "flush". Gesetzt in initialize();
+        # Schreib-Hooks sind ausserhalb des Primaerkontexts stumm (Prefetch bleibt lesend).
+        self._agent_context = "primary"
         self._turns = 0
         self._last_hits = 0
 
@@ -880,9 +900,29 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         return felder
 
     def read_config_fields(self, hermes_home: str) -> dict[str, Any]:
-        """Aktuelle Werte fuer die Setup-UI; ``placeholders`` zeigt den effektiven Pfad."""
-        werte = dict(_load_settings())
-        return {"values": werte, "placeholders": {"dbPath": werte.get("dbPath", DEFAULT_DB)}}
+        """Aktuelle Werte fuer die Setup-UI; ``placeholders`` zeigt den effektiven Pfad.
+
+        R21-34: ``values`` enthaelt nur, was WIRKLICH in config.yaml steht. Der Vertrag
+        (agent/memory_provider.py) sagt: ein fehlender Key gilt als unset. Vorher kamen
+        alle DEFAULTS als "gespeichert" zurueck — jedes Feld wirkte explizit gesetzt, und
+        ein Speichern aus dem Panel schrieb alle Defaults fest, sodass spaetere
+        Default-Aenderungen den Nutzer nie mehr erreichten.
+        """
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            cfg = load_config_readonly() or {}
+            roh = (cfg.get("memory") or {}).get("fts5Memory") or {}
+            werte = {k: v for k, v in roh.items() if k in DEFAULTS}
+        except Exception as exc:  # pragma: no cover - Host ohne Config-Modul
+            logger.debug("fts5_memory read_config_fields: %s", exc)
+            werte = {}
+        effektiv = dict(DEFAULTS)
+        effektiv.update(_load_settings())
+        return {"values": werte,
+                "placeholders": {k: v for k, v in effektiv.items()
+                                 if k not in werte and k != "dbPath"}
+                | {"dbPath": effektiv.get("dbPath", DEFAULT_DB)}}
 
     def write_config_fields(self, values: dict[str, Any], hermes_home: str) -> None:
         """Schreibt die uebergebenen Felder nach ``memory.fts5Memory``.
@@ -975,19 +1015,37 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         if not self._settings.get("enabled", True):
             return False
         try:
-            self._store_instance()
-            return True
+            store = self._store_instance()
         except Exception as exc:  # pragma: no cover - Umgebungsfehler
+            self._store_fehler = f"{type(exc).__name__}: {exc}"
             logger.debug("fts5_memory nicht verfuegbar: %s", exc)
             return False
+        if self._settings.get("readOnly"):
+            # R21-28: Ein read-only-Store baut nur den URI; ein fehlender oder unlesbarer
+            # Pfad faellt erst bei der ersten Query auf. Ohne diese Probe aktiviert der
+            # Core den Provider und jeder Turn zeigt ein SUCHINDEX-Banner.
+            try:
+                store._connect().execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            except Exception as exc:
+                self._store_fehler = f"{type(exc).__name__}: {exc}"
+                logger.debug("fts5_memory nicht verfuegbar (Leseprobe): %s", exc)
+                return False
+        return True
 
     def unavailable_reason(self) -> str:
         if not self._settings.get("enabled", True):
             return "fts5Memory.enabled ist false"
-        return "SQLite-Datei nicht beschreibbar"
+        # R21-33: Vorher stand hier immer "SQLite-Datei nicht beschreibbar" — auch bei
+        # fehlender Datei, fehlender Tabelle oder Korruption. Der echte Text liegt laengst
+        # in _store_fehler.
+        return self._store_fehler or "fts5_memory ist nicht verfuegbar"
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id or ""
+        # R21-32: Der Vertrag von agent/memory_provider.py erlaubt Schreibzugriffe nur im
+        # Primaerkontext. Ohne dieses Merkmal schrieben auch Subagenten, Cron-Laeufe und
+        # Flush-Hooks in den gemeinsamen Index.
+        self._agent_context = str(kwargs.get("agent_context") or "primary")
         self._bind_profile(kwargs.get("hermes_home"))
         try:
             stats = self._store_instance().stats()
@@ -1066,6 +1124,29 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         self._session_id = new_session_id or ""
         self._last_hits = 0
 
+    @staticmethod
+    def _text_arg(args: dict[str, Any], key: str) -> str:
+        """String-Argument oder ``''``; alles andere ist ein Aufruffehler (R21-29).
+
+        ``str(args.get(...) or '')`` schrieb ``"['alpha', 'beta']"`` bzw. ``"{'k': 'v'}"``
+        in den Index. Der Wert ist danach ueber den exakten Filter unerreichbar und
+        erscheint als Pseudowert in ``stats.by_source``.
+        """
+        wert = args.get(key)
+        if wert is None:
+            return ""
+        if not isinstance(wert, str):
+            raise ValueError(f"{key} muss ein String sein, bekam {type(wert).__name__}")
+        return wert
+
+    def _darf_schreiben(self) -> bool:
+        """R21-32: Schreib-Hooks nur im Primaerkontext (Vertrag von memory_provider).
+
+        Subagenten, Cron-Laeufe und Flush-Hooks haben eigene Sessions und wuerden sonst
+        ihre Zwischenstaende dauerhaft in den gemeinsamen Index schreiben.
+        """
+        return getattr(self, "_agent_context", "primary") in ("", "primary")
+
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "",
                       **kwargs) -> None:
         """Ergebnis einer Delegation in den Store schreiben.
@@ -1075,7 +1156,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         Gekuerzt auf MAX_DELEGATION_CHARS und an Zeilengrenzen gestueckelt.
         """
         text = (result or "").strip()
-        if not text:
+        if not text or not self._darf_schreiben():
             return
         try:
             store = self._store_instance()
@@ -1097,7 +1178,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         """
         try:
             fakten = _extract_identifiers(_messages_text(messages))
-            if fakten:
+            if fakten and self._darf_schreiben():
                 self._store_instance().add(
                     "Session-Bezeichner vor Kompression: " + ", ".join(fakten),
                     source="manual", origin=f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}",
@@ -1115,7 +1196,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         """
         try:
             fakten = _extract_identifiers(_messages_text(messages))
-            if fakten:
+            if fakten and self._darf_schreiben():
                 self._store_instance().add(
                     "Session-Bezeichner am Ende: " + ", ".join(fakten),
                     source="manual", origin=f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}",
@@ -1289,7 +1370,10 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         # -> 0 Zeichen, weil die skill-Treffer unter 50 % des memory-Scores lagen (R6-5).
         # Die beiden R5-Fixes (Filter, relative Schwelle) neutralisierten sich damit.
         if allowed:
-            hits = [h for h in hits if h["source"] in allowed]
+            # R21-30: allowed ist kleingeschrieben (search vergleicht ebenfalls so). Hier
+            # wurde direkt verglichen — ein Eintrag mit source='Skill' war im Tool
+            # sichtbar, im automatisch injizierten Kontext aber unsichtbar.
+            hits = [h for h in hits if (h.get("source") or "").lower() in allowed]
         # minScore ist RELATIV zum besten Treffer (0..1): bm25 liefert Rohwerte um 1e-6,
         # ein absoluter Schwellwert wie 1.0 war damit unerreichbar und schaltete den
         # Recall komplett ab (gemessen: 0.001 -> 0 Treffer, 0.0 -> 184 Zeichen).
@@ -1389,6 +1473,9 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         Fakten haben keine Quelldatei und wuerden vom Reindex sonst geloescht.
         """
         try:
+            if not self._darf_schreiben():
+                # R21-32: Writes des memory-Tools aus Subagenten/Cron nicht spiegeln.
+                return
             store = self._store_instance()
             scope = target or "memory"
             source = target or "memory"
@@ -1590,8 +1677,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 pool = limit * 8 if allowed else limit
                 hits = store.search(query,
                                     limit=pool,
-                                    scope=str(args.get("scope", "") or ""),
-                                    skill=str(args.get("skill", "") or ""))
+                                    scope=self._text_arg(args, "scope"),
+                                    skill=self._text_arg(args, "skill"))
                 if allowed:
                     hits = [h for h in hits
                             if (h.get("source") or "").lower() in allowed][:limit]
@@ -1743,9 +1830,9 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                     return json.dumps({"added": False, "id": None, "reason": "empty"},
                                       ensure_ascii=False)
                 new_id = store.add(inhalt,
-                                   source=str(args.get("source") or "manual"),
-                                   scope=str(args.get("scope") or ""), origin="tool",
-                                   skill=str(args.get("skill") or ""))
+                                   source=self._text_arg(args, "source") or "manual",
+                                   scope=self._text_arg(args, "scope"), origin="tool",
+                                   skill=self._text_arg(args, "skill"))
                 return json.dumps({"added": new_id is not None, "id": new_id}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_list":
@@ -1756,8 +1843,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 # R13-07: 0 heisst Default, nicht "genau ein Eintrag".
                 limit = 20 if limit <= 0 else min(limit, TOOL_LIMIT_MAX)
                 rows = store.list_recent(limit=limit,
-                                         scope=str(args.get("scope", "") or ""),
-                                         skill=str(args.get("skill", "") or ""))
+                                         scope=self._text_arg(args, "scope"),
+                                         skill=self._text_arg(args, "skill"))
                 rows, _budget, omitted = _cap_rows(rows, budget_max)
 
                 def bau_list(es: list[dict[str, Any]]) -> str:

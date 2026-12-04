@@ -23,7 +23,12 @@ def _lies(pfad):
 def test_r14_11_restart_and_verify_prueft_die_ausgabe():
     quelle = _lies(os.path.join(ROOT, "restart-and-verify.sh"))
     assert "PROBLEM=" in quelle, "E2E-Problem wird nicht geprueft"
-    assert "grep -q 'PROBLEM='" in quelle
+    # R21-26: Der alte Substring-Test lief ueber den GESAMTEN Output und traf die Marker
+    # im Prompt selbst ("PROBLEM=<Fehlertext>", "id=unbekannt"). Geprueft wird jetzt die
+    # Antwortzeile mit verankertem Muster und einer numerischen id.
+    assert "antwort=" in quelle, "Antwortzeile wird nicht isoliert"
+    assert "(^|[[:space:]])PROBLEM=" in quelle
+    assert "id=[0-9]+" in quelle, "id wird nicht numerisch geprueft"
     assert "exit 1" in quelle, "kein Fehler-Exit"
     # Der alte Fehler: Ausgabe nur durch tail, ohne Zuweisung an eine Variable.
     assert 'out="$(timeout 180 hermes' in quelle, "Output wird nicht eingesammelt"

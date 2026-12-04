@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Iterable, Optional
+from urllib.request import pathname2url
 
 logger = logging.getLogger(__name__)
 
@@ -340,7 +341,7 @@ AND_MAX_TERMS = 5  # ab 6 Termen ist der AND-Pool praktisch immer leer (gemessen
 SPLIT_CHARS = "-_./:"  # Komposita zerlegen: "SearXNG-JSON-API" -> searxng, json, api
 # Schema-Version des skill-Backfills. Bei Aenderung von skill_from_origin hochzaehlen,
 # damit bestehende Stores ihre skill-Spalte einmalig neu berechnen.
-SKILL_BACKFILL_VERSION = "2"
+SKILL_BACKFILL_VERSION = "3"
 
 # OperationalError-Meldungen, die auf einen kaputten MATCH-Ausdruck hindeuten. Sie sind
 # erwartbar (der Aufrufer probiert eine zweite Variante) und duerfen kein Alarm sein.
@@ -478,8 +479,19 @@ def skill_from_origin(origin: str) -> str:
         parts = parts[parts.index("skills"):]
     else:
         return ""
-    # Dateiname (letztes Segment mit Punkt) und reine Struktur-Segmente entfernen.
-    segs = [p for p in parts[1:] if p != "references" and "." not in p]
+    # R21-07: Am Struktur-Segment ABSCHNEIDEN, nicht herausfiltern. Der Filter
+    # (``p != "references"``) entfernte nur ``references`` selbst; bei
+    # ``skills/<cat>/<skill>/references/<unterordner>/x.md`` blieb der UNTERORDNER
+    # stehen und wurde als Skillname gespeichert (real 1.780 Zeilen, u. a. ``video``
+    # 557, ``archive`` 314, ``layouts`` 191). Mit Abschneiden gilt wieder die Regel
+    # "hinterstes Segment vor ``references`` ist der Skill".
+    segs: list[str] = []
+    for p in parts[1:]:
+        if p in ("references", "scripts", "templates", "assets"):
+            break
+        if "." in p:            # Dateiname beendet den Pfad
+            break
+        segs.append(p)
     if not segs:
         return ""
     # Hinterstes verbleibendes Segment ist der Skill-Name (bei Kategorie: parts[2],
@@ -645,6 +657,10 @@ def _heilt_io_fehler(methode):
 
 
 _ANKER: dict[str, sqlite3.Connection] = {}
+# R21-05: Pruefen und Anlegen muessen zusammen atomar sein. Ohne Lock sahen zwei
+# gleichzeitig anlegende Threads ein leeres Dict und oeffneten je eine Verbindung; nur
+# die letzte blieb erreichbar, die anderen hielten je 3 FDs bis zum Prozessende.
+_ANKER_LOCK = threading.Lock()
 
 
 def _anker_halten(db_path: str) -> None:
@@ -660,28 +676,64 @@ def _anker_halten(db_path: str) -> None:
     Ein Anker verhindert den „letzten Close" fuer die Lebensdauer des Prozesses. Er haelt
     keine Transaktion und blockiert daher kein VACUUM. Beim Prozessende schliesst ihn
     ``_anker_schliessen``.
+
+    R21-01/02: Der Anker ist keine Einbahnstrasse. Er wird beim Verwerfen der
+    Verbindungen erneuert (``_anker_erneuern``) und nie auf eine Datei gelegt, die es
+    nicht gibt — sonst legte ``sqlite3.connect`` eine leere DB an oder der Anker hielte
+    einen geloeschten Inode, den die Selbstheilung nicht mehr loswird.
     """
-    if db_path in _ANKER:
+    if db_path == ":memory:" or not os.path.exists(db_path):
         return
-    try:
-        conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+    with _ANKER_LOCK:
+        if db_path in _ANKER:
+            return
+        try:
+            conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error as exc:
+            # Kein Anker ist kein Grund, den Store zu verweigern: dann gilt wieder der
+            # bisherige Weg mit _wal_besitz_pruefen.
+            logger.debug("fts5_memory: WAL-Anker nicht moeglich (%s): %s", db_path, exc)
+            return
         _ANKER[db_path] = conn
-    except sqlite3.Error as exc:
-        # Kein Anker ist kein Grund, den Store zu verweigern: dann gilt wieder der
-        # bisherige Weg mit _wal_besitz_pruefen.
-        logger.debug("fts5_memory: WAL-Anker nicht moeglich (%s): %s", db_path, exc)
 
 
-@atexit.register
-def _anker_schliessen() -> None:
-    for conn in list(_ANKER.values()):
+def _anker_erneuern(db_path: str) -> None:
+    """Anker nach WAL-Verlust neu aufsetzen (R21-02).
+
+    Der Anker haelt die Datei-Handles der Generation, mit der er angelegt wurde. Wird die
+    ``-wal``/``-shm`` von aussen entfernt oder ersetzt (Restore, ``rm``, Reparatur), bleibt
+    seine Verbindung auf den geloeschten Inodes stehen und meldet Gesundheit
+    (``SELECT 1``, ``quick_check`` ok), waehrend jede ANDERE Verbindung im Prozess
+    dauerhaft ``disk I/O error`` bekommt — auch ein frisches ``sqlite3.connect``. Genau
+    das macht die Selbstheilung aus R13-01/R14-01 unwirksam. Deshalb: Anker schliessen
+    und auf der aktuellen Datei neu legen.
+    """
+    _anker_freigeben(db_path)
+    _anker_halten(db_path)
+
+
+def _anker_freigeben(db_path: str) -> None:
+    with _ANKER_LOCK:
+        conn = _ANKER.pop(db_path, None)
+    if conn is not None:
         try:
             conn.close()
         except sqlite3.Error:
             pass
-    _ANKER.clear()
+
+
+@atexit.register
+def _anker_schliessen() -> None:
+    with _ANKER_LOCK:
+        conns = list(_ANKER.values())
+        _ANKER.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
 
 def _struktur_alarm(store: Any, grund: str) -> None:
@@ -848,6 +900,12 @@ class Store:
                 conn.close()
             except sqlite3.Error:
                 pass
+        # R21-02: Der Anker dieser DB haelt die Datei-Handles der alten WAL-Generation.
+        # Bleibt er stehen, bekommt JEDE neue Verbindung dieses Prozesses dauerhaft
+        # "disk I/O error" (auch ein frisches sqlite3.connect) — die Selbstheilung waere
+        # damit tot. Also: Anker schliessen und auf der aktuellen Datei neu legen.
+        if not self.read_only and self.db_path != ":memory:":
+            _anker_erneuern(self.db_path)
 
     def _wal_besitz_pruefen(self) -> None:
         """Besitz an der aktuellen WAL verloren? Dann alle Verbindungen neu aufbauen.
@@ -922,8 +980,12 @@ class Store:
                 # WAL des laufenden Gateways (R13-09); ein Leser braucht das nicht und
                 # darf es nicht ausloesen. Kein PRAGMA journal_mode/synchronous: beide
                 # fassen die Datei an.
-                conn = sqlite3.connect("file:" + os.path.abspath(self.db_path) + "?mode=ro",
-                                       uri=True, timeout=10.0, check_same_thread=False)
+                # R21-16: pathname2url haelt '#' und '?' im Pfad aus der URI. Vorher
+                # begann ein '#' ein Fragment: der Pfad wurde abgeschnitten, mode=ro fiel
+                # weg und SQLite legte eine Phantom-Datei an ("no such table").
+                conn = sqlite3.connect(
+                    "file:" + pathname2url(os.path.abspath(self.db_path)) + "?mode=ro",
+                    uri=True, timeout=10.0, check_same_thread=False)
             else:
                 conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -1433,7 +1495,13 @@ class Store:
         for entry_id, origin, current in conn.execute(query):
             skill = skill_from_origin(origin)
             if not skill:
-                continue
+                # R21-11: Ohne force ist ein leerer Wert "keine Aussage" (Erstmigration) —
+                # nichts zu tun. Mit force heisst er "dieser Origin hat keinen Skill":
+                # ein falsch gesetzter Name (real: 2 Zeilen ('tool',
+                # 'bug-hunt-ivory-green')) bliebe sonst fuer immer stehen und der
+                # skill-Filter lieferte sachfremde Tool-Fakten.
+                if not force or not current:
+                    continue
             if force and skill == (current or ""):
                 continue
             updates.append((skill, entry_id))
@@ -1600,6 +1668,11 @@ class Store:
         """Fuegt einen Eintrag hinzu. Idempotent ueber sha1(content).
 
         Rueckgabe: id bei neuem Eintrag, None wenn bereits vorhanden oder leer.
+
+        Grenze (R21-10, bewusst): ``add()`` ist fuer Einzel-Fakten gedacht. Auf einem
+        DOKUMENT-Origin setzt es KEINE Position (alle Zeilen landen auf 0) und ersetzt
+        keine Fassung — fuer Dokumente ist ``add_many``/``replace_origins`` der Vertrag.
+        Ueber die Tools ist der Fall nicht erreichbar (``origin='tool'``).
         """
         text = (content or "").strip()
         if not text:
@@ -1710,6 +1783,26 @@ class Store:
     IMPORT_SOURCES = frozenset({"memory", "user", "skill", "reference"})
 
     @_heilt_io_fehler
+    def _lauf_stempel(self, conn: sqlite3.Connection) -> str:
+        """Eindeutigen Lauf-Stempel fuer ``valid_until`` bilden (R21-14).
+
+        ``valid_until`` ist sekundengenau und dient neben der Historie auch
+        ``neighbors()`` als Lauf-Identitaet: alle Zeilen, die ein ``replace_origins``
+        schliesst, tragen denselben Wert. Zwei Laeufe in derselben Sekunde erzeugten
+        identische Stempel, danach mischte die Nachbarschaft zwei Versionen (gemessen:
+        drei Laeufe -> ein Stempel, neighbors(1) lieferte den Nachbarn der falschen
+        Fassung). Ein Anhaengsel ``.2``/``.3`` macht ihn eindeutig; alle Vergleiche im
+        Code sind ``=``, ``<> ''`` oder ``<`` gegen ein Praefix — die Ordnung bleibt.
+        """
+        basis = time.strftime("%Y-%m-%dT%H:%M:%S")
+        kandidat, nummer = basis, 1
+        while conn.execute("SELECT 1 FROM entries WHERE valid_until=? LIMIT 1",
+                           (kandidat,)).fetchone():
+            nummer += 1
+            kandidat = f"{basis}.{nummer}"
+        return kandidat
+
+    @_heilt_io_fehler
     def replace_origins(self, mapping: dict[str, list[dict[str, Any]]],
                         seen: Optional[set[str]] = None) -> dict[str, int]:
         """Bringt je origin den Bestand auf den Stand der Quelle (Diff, nicht Blind-Replace).
@@ -1728,7 +1821,7 @@ class Store:
         Inhalt einer geschrumpften oder geleerten Datei dauerhaft im Index.
         """
         conn = self._connect()
-        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        now = self._lauf_stempel(conn)
         added = removed = superseded = reactivated = 0
         # BEGIN IMMEDIATE statt der impliziten DEFERRED-Transaktion von `with conn:`.
         # DEFERRED nimmt beim Lesen nur eine SHARED-Sperre; zwei Prozesse (Importer und
@@ -2236,6 +2329,11 @@ class Store:
             db_ok, db_detail = False, f"nicht pruefbar: {type(exc).__name__}: {exc}"
         if not db_ok:
             self.last_error = f"DB-STRUKTUR: {db_detail}"
+        elif (self.last_error or "").startswith("DB-STRUKTUR"):
+            # R21-04: Der Alarm wird nur durch einen erfolgreichen quick_check
+            # widerrufen — nicht mehr von der naechsten Suche (die Treffer liefert,
+            # obwohl einzelne Seiten defekt sind).
+            self.last_error = None
         return {"ok": ok, "detail": detail, "rebuilt": rebuilt, "checked": pruefbar,
                 "db_ok": db_ok, "db_detail": db_detail}
 
@@ -2262,9 +2360,17 @@ class Store:
         Fehlschlag zurueckrollt: vorher blieb die Transaktion offen, und der naechste
         Schreibpfad hielt sie fuer fremd und committete nie wieder.
         """
-        text = (query or "").strip()[:self.QUERY_LOG_MAX_CHARS]
-        if not text:
+        roh = (query or "").strip()
+        if not roh:
             return
+        text = roh[:self.QUERY_LOG_MAX_CHARS]
+        if len(roh) > self.QUERY_LOG_MAX_CHARS:
+            # R21-13: Der gespeicherte Text ist der Gruppierungsschluessel von query_log().
+            # Zwei lange Fragen, die sich erst hinter dem Cap unterscheiden, verschmolzen
+            # sonst zu einer Zeile (n=2, gemischtes best_score). Der Hash macht die Zeile
+            # eindeutig, ohne den Report mit 1000-Zeichen-Anfragen zu fuellen.
+            kuerzel = hashlib.sha1(roh.encode("utf-8", "backslashreplace")).hexdigest()[:8]
+            text = f"{text}…{kuerzel}"
         try:
             conn = self._connect()
 
@@ -2280,8 +2386,14 @@ class Store:
                 # waechst sie um bis zu 100 Zeilen ueber die Grenze hinaus.
                 anzahl = conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0]
                 if anzahl > self.query_log_max_rows:
-                    conn.execute("DELETE FROM query_log WHERE id <= ?",
-                                 (neue_id - self.query_log_max_rows,))
+                    # R21-12: nach ANZAHL loeschen, nicht nach id-Schwelle. Die Schwelle
+                    # unterstellte dichte ids; nach Restore oder manuellem Aufraeumen
+                    # traf sie mehr Zeilen als noetig (gemessen: ids 1,2,100 -> Cap 3,
+                    # danach 2 Zeilen statt 3).
+                    conn.execute(
+                        "DELETE FROM query_log WHERE id IN ("
+                        "  SELECT id FROM query_log ORDER BY id LIMIT ?)",
+                        (anzahl - self.query_log_max_rows,))
                 return neue_id
 
             # R20-01: Commit-Fehler (SQLITE_FULL/IOERR) liessen die Transaktion offen; der
@@ -2402,7 +2514,8 @@ class Store:
             "superseded_by NOT IN (SELECT id FROM entries)").rowcount
 
     @_heilt_io_fehler
-    def relink_superseded(self, dry_run: bool = True, ketten: bool = False) -> dict[str, int]:
+    def relink_superseded(self, dry_run: bool = True, ketten: bool = False,
+                          fremde_pos: bool = False) -> dict[str, int]:
         """``superseded_by`` reparieren: Ziel muss eine gueltige Zeile sein (R18-15).
 
         Drei Kategorien, nur Dokument-Origins (in Sammeltoepfen ist die Position
@@ -2419,6 +2532,10 @@ class Store:
           ``nicht_angefasst`` nennt die Luecken, die ein Dry-Run ohne ``ketten=True``
           gesehen, aber nicht in die Kandidatenliste genommen hat.
 
+        ``fremde_pos`` (Zeiger auf eine gueltige Zeile an anderer Position) wird seit
+        R21-08 nur gezaehlt, nie umgebogen: nach einem Reorder ist der Zeiger richtig,
+        und ein Umbiegen traf 38 von 38 funktionierende Zeiger im Live-Bestand.
+
         Gesetzt wird die gueltige Zeile an der EIGENEN Position; gibt es keine, 0
         ("ersatzlos verschwunden"). ``dry_run`` (Default) zaehlt nur.
         """
@@ -2426,6 +2543,7 @@ class Store:
         zeilen = conn.execute(
             "SELECT e.id, e.origin, e.position, e.superseded_by, "
             "       CASE WHEN n.id IS NULL THEN 'tot' "
+            "            WHEN n.valid_until <> '' THEN 'kette' "
             "            WHEN n.position <> e.position THEN 'fremde_pos' "
             "            ELSE 'kette' END "
             "FROM entries e LEFT JOIN entries n ON n.id = e.superseded_by "
@@ -2467,6 +2585,19 @@ class Store:
                 # "Kettenenden 0", obwohl in der Produktion 63 Luecken liegen; der
                 # Operator las daraus "nichts zu tun". Angefasst wird weiterhin nichts.
                 zaehler["kette"] += 1
+                nicht_angefasst += 1
+                continue
+            if art == "fremde_pos" and not fremde_pos:
+                # R21-08: Der Zeiger zeigt auf eine GUELTIGE Fassung. Nach einem Reorder
+                # in replace_origins bleibt die geschlossene Zeile auf ihrer alten
+                # ``position``, der Nachfolger wandert — der Zeiger ist semantisch richtig
+                # und wird hier NICHT angefasst. Ihn auf "die Zeile an meiner Position"
+                # umzubiegen traf im Live-Bestand 38 von 38 funktionierende Zeiger und
+                # setzte sie auf einen fremden Absatz. Ohne diese Trennung kann das
+                # Werkzeug eine echte Fehlverdrahtung nicht von einer Positionsdifferenz
+                # unterscheiden — beides sieht in der DB identisch aus.
+                # ``fremde_pos=True`` holt das alte Verhalten bewusst zurueck.
+                zaehler["fremde_pos"] += 1
                 nicht_angefasst += 1
                 continue
             zaehler[art] += 1
@@ -2543,10 +2674,19 @@ class Store:
 
     @_heilt_io_fehler
     def forget_origin(self, origin: str) -> int:
-        """Loescht alles, was aus einer bestimmten Quelle importiert wurde (Re-Import)."""
+        """Loescht alles, was aus einer bestimmten Quelle importiert wurde (Re-Import).
+
+        Ein leerer Origin ist kein Bestand, sondern die Vorgabe von ``add()``: ``DELETE
+        WHERE origin=''`` traefe alle Fakten ohne Dokumentbezug (R21-15). Deshalb
+        verweigert der Pfad ihn, wie die anderen destruktiven Pfade.
+        """
+        ziel = (origin or "").strip()
+        if not ziel:
+            raise ValueError("forget_origin braucht einen Origin — '' wuerde alle "
+                             "Eintraege ohne Dokumentbezug loeschen")
         conn = self._connect()
         cur = _in_schreib_tx(self, conn, "fts5_forget_origin", lambda: conn.execute(
-            "DELETE FROM entries WHERE origin=?", (origin,)))
+            "DELETE FROM entries WHERE origin=?", (ziel,)))
         return cur.rowcount
 
     @_heilt_io_fehler
@@ -2696,7 +2836,7 @@ class Store:
         # Ein struktureller Befund bleibt: "SUCHINDEX" kommt von integrity_check und
         # wird nur durch einen erfolgreichen Rebuild widerrufen. Vorher loeschte jede
         # Suche mit Treffern die Warnung, obwohl der Index weiter inkonsistent war.
-        if self.last_error and not self.last_error.startswith("SUCHINDEX"):
+        if self.last_error and not self.last_error.startswith(("SUCHINDEX", "DB-STRUKTUR")):
             self.last_error = None
         elif self.last_error and self._init_alarm:
             # Die Schema-Init war nur blockiert (Lock/read-only); dass diese MATCH-Query
@@ -2840,6 +2980,30 @@ class Store:
         row = self._connect().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
 
+    def _wal_leeren_fuer_stempel(self) -> None:
+        """WAL vor dem Schreiben des Stempels auf 0 Frames bringen (R21-01).
+
+        ``_stamp_token()`` enthaelt die WAL-Groesse, damit ein Absturz mit committeten,
+        noch nicht gecheckpointeten Frames auffaellt. Seit dem WAL-Anker (R20-03) bleibt
+        die ``-wal`` bis zum Prozessende bestehen: der Stempel eines Schreiblaufs trug
+        eine Groesse, die beim naechsten Start (WAL weg) nie mehr passte, und
+        ``integrity_check()`` lief bei JEDEM Start (gemessen 390-865 ms statt 4-5 ms).
+        Ein TRUNCATE-Checkpoint ist der Weg zurueck zu einem ehrlichen Stempel; bleibt er
+        belegt (fremder Leser), wird der echte Zustand gestempelt und der naechste Start
+        prueft — korrekt, nur teuer.
+        """
+        conn = getattr(self._local, "conn", None)
+        if conn is None or not self._conn_usable(conn):
+            return
+        try:
+            busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        except sqlite3.Error as exc:
+            logger.debug("fts5_memory: Checkpoint vor dem Stempel nicht moeglich: %s", exc)
+            return
+        if busy:
+            logger.debug("fts5_memory: WAL blieb belegt (%s) — naechster Start prueft "
+                         "den Index erneut", busy)
+
     def close(self, write_stamp: bool = True) -> None:
         """Schliesst ALLE Verbindungen dieses Stores, nicht nur die des Aufrufers.
 
@@ -2859,6 +3023,12 @@ class Store:
         with self._conn_lock:
             conns, self._all_conns = self._all_conns, []
             self._conn_owner.clear()
+        # R21-01: Vor dem Schliessen die WAL leeren. Der Anker haelt sie am Leben, also
+        # checkpointet der letzte Close sie nicht mehr; der Stempel traege dann eine
+        # WAL-Groesse, die nach dem atexit-Loeschen nicht mehr stimmt, und der naechste
+        # Start liefe in die volle FTS-Pruefung (gemessen 390-865 ms statt 4-5 ms).
+        if write_stamp and not self.read_only and self._index_geprueft:
+            self._wal_leeren_fuer_stempel()
         for conn in conns:
             try:
                 conn.close()
@@ -2866,6 +3036,11 @@ class Store:
                 pass
         if getattr(self._local, "conn", None) is not None:
             self._local.conn = None
+        # R21-03: Der gemerkte Vorher-Wert des busy_timeout gehoert zu DIESER Verbindung
+        # (R20-14 nur in _verbindung_verwerfen). Bleibt er stehen, schreibt der naechste
+        # Retry ihn auf die neue Verbindung und verwirft ein extern gesetztes Timeout,
+        # das nie gelesen wurde.
+        self._local.busy_timeout_vorher = None
         # Nach dem Schliessen ist die WAL gecheckpointet bzw. geloescht — erst jetzt
         # stimmt der Fingerabdruck fuer "sauber beendet".
         # Nur stempeln, wenn der Index in diesem Prozess tatsaechlich geprueft wurde

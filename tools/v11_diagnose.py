@@ -124,13 +124,26 @@ def main() -> int:
     args = ap.parse_args()
 
     plugin = _load_plugin()
+    # R21-18: Existenz vor dem Oeffnen pruefen. Ein read-only-Store schluckt den
+    # Open-Fehler, search() liefert [] und das Werkzeug meldete fuer eine fehlende Datei
+    # 40 Zeilen Fehldiagnose ("Index/Tokenisierung") mit Exit 0.
+    pfad = os.path.abspath(os.path.expanduser(args.db))
+    if not os.path.exists(pfad):
+        print(f"DB fehlt: {args.db}", file=sys.stderr)
+        return 2
+    if not os.path.exists(args.questions):
+        print(f"Fragen-Datei fehlt: {args.questions}", file=sys.stderr)
+        return 2
     # R14-14: nur lesend — ein RW-Open checkpointet beim Schliessen die WAL des
     # laufenden Gateways (R13-09), obwohl die Diagnose nichts schreibt.
-    store = Store(args.db, read_only=True)
+    store = Store(pfad, read_only=True)
     try:
         fragen = json.load(open(args.questions, encoding="utf-8"))["questions"]
         nur = {i.strip() for i in args.ids.split(",") if i.strip()}
         zeilen = diagnose(store, plugin, fragen, nur)
+        if store.last_error:
+            print(f"DB nicht lesbar: {store.last_error}", file=sys.stderr)
+            return 2
 
         if not args.all:
             # Standard: nur die Fragen, die im Block scheitern

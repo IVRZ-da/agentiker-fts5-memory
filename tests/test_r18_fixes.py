@@ -202,7 +202,7 @@ def test_relink_dry_run_aendert_nichts(st):
     alt = _altzeiger_bauen(st, doc)
     vorher = st._connect().execute("SELECT superseded_by FROM entries WHERE id=?",
                                    (alt,)).fetchone()[0]
-    ergebnis = st.relink_superseded(dry_run=True)
+    ergebnis = st.relink_superseded(dry_run=True, fremde_pos=True)
     assert ergebnis["geprueft"] == 1
     assert ergebnis["geaendert"] == 0
     nachher = st._connect().execute("SELECT superseded_by FROM entries WHERE id=?",
@@ -213,7 +213,7 @@ def test_relink_dry_run_aendert_nichts(st):
 def test_relink_setzt_zeiger_auf_dieselbe_position(st):
     doc = "skills/d/dok.md"
     alt = _altzeiger_bauen(st, doc)
-    assert st.relink_superseded(dry_run=False)["geaendert"] == 1
+    assert st.relink_superseded(dry_run=False, fremde_pos=True)["geaendert"] == 1
     conn = st._connect()
     zeiger = conn.execute("SELECT superseded_by FROM entries WHERE id=?", (alt,)).fetchone()[0]
     ziel = conn.execute("SELECT origin, position, valid_until FROM entries WHERE id=?",

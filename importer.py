@@ -427,6 +427,10 @@ def main() -> int:
     lock_fh = None
     lock_pfad = _lock_pfad(args.db)
     if lock_pfad:
+        # R21-17: Store(args.db) legt die Elternverzeichnisse erst weiter unten an; die
+        # Lock-Datei liegt daneben und scheiterte in einem neuen Zielverzeichnis mit
+        # "[Errno 2] No such file or directory" — gemeldet als Rechteproblem.
+        os.makedirs(os.path.dirname(os.path.abspath(lock_pfad)), exist_ok=True)
         try:
             lock_fh = open(lock_pfad, "w")
         except OSError as exc:

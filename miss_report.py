@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from typing import Any
 
@@ -27,13 +28,25 @@ from store import DEFAULT_DB, Store  # noqa: E402
 
 
 def report(store: Store, days: int = 30, limit: int = 30) -> dict[str, Any]:
-    """Misses und Treffer der letzten ``days`` Tage als ein Dict."""
-    misses = store.query_log(limit=limit, days=days, misses_only=True)
-    # Die Treffer-Liste braucht nur_with_hits: sonst enthaelt sie dieselben Null-Treffer
-    # wie die Miss-Liste (gemessen: deckungsgleiche Abschnitte im Report).
-    treffer = store.query_log(limit=limit, days=days, with_hits_only=True)
-    return {"days": days, "stats": store.query_log_stats(),
-            "misses": misses, "hits": treffer}
+    """Misses und Treffer der letzten ``days`` Tage als ein Dict.
+
+    R21-23: Eine DB ohne ``query_log`` (alte Installation, Teilrestore) brach mit einem
+    Traceback ab. Der read-only-Store legt das Schema nicht an, also wird der fehlende
+    Teil hier als "leeres Log" gemeldet — dieselbe Aussage wie bei 0 Zeilen.
+    """
+    try:
+        misses = store.query_log(limit=limit, days=days, misses_only=True)
+        # Die Treffer-Liste braucht nur_with_hits: sonst enthaelt sie dieselben Null-Treffer
+        # wie die Miss-Liste (gemessen: deckungsgleiche Abschnitte im Report).
+        treffer = store.query_log(limit=limit, days=days, with_hits_only=True)
+        stats = store.query_log_stats()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        stats = {"queries": 0, "without_hits": 0, "share_without_hits": 0.0,
+                 "first": None, "last": None, "max_rows": 0}
+        misses, treffer = [], []
+    return {"days": days, "stats": stats, "misses": misses, "hits": treffer}
 
 
 def _zeile(entry: dict[str, Any]) -> str:
