@@ -144,11 +144,25 @@ def _betrete_schreib_tx(store: Any, conn: sqlite3.Connection) -> bool:
 
 
 def _beende_schreib_tx(conn: sqlite3.Connection, eigene: bool, name: str) -> None:
-    """Commit bei eigener Transaktion, RELEASE des SAVEPOINT bei fremder."""
-    if eigene:
-        conn.commit()
-    else:
+    """Commit bei eigener Transaktion, RELEASE des SAVEPOINT bei fremder.
+
+    R20-01: Ein gescheiterter COMMIT (SQLITE_FULL/IOERR) muss die Transaktion
+    schliessen. Vorher blieb sie offen, der naechste Schreibpfad hielt sie ueber
+    ``_betrete_schreib_tx`` fuer FREMDE Arbeit und setzte nur noch SAVEPOINTs —
+    committet wurde nie wieder, jeder weitere Write des Threads war still verloren.
+    """
+    if not eigene:
         conn.execute(f"RELEASE SAVEPOINT {name}")
+        return
+    try:
+        conn.commit()
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
 
 
 def _brich_schreib_tx_ab(conn: sqlite3.Connection, eigene: bool, name: str) -> None:
@@ -546,17 +560,26 @@ def _heilt_io_fehler(methode):
                     break
                 except sqlite3.OperationalError as exc:
                     if _ist_io_fehler(exc):
-                        # R18-11: nicht inline wiederholen. Der Wiederholungsaufruf lief
-                        # vorher AUSSERHALB dieser Klassifikation: warf er eine Sperre,
-                        # propagierte sie roh (kein Transaktionsreset, kein weiterer
-                        # Versuch). Jetzt laeuft er durch dieselbe Schleife; der ZWEITE
-                        # IO-Fehler propagiert wie bisher.
                         io_versuch += 1
                         if io_versuch > 1:
+                            # Zweiter IO-Fehler: die Verbindung ist bereits verworfen,
+                            # ein weiterer Versuch bringt nur denselben Fehler.
+                            raise
+                        fremde_tx_io = bool(getattr(getattr(self, "_local", None),
+                                                    "fremde_tx", False))
+                        # R20-04: Die Verbindung ist durch den IO-Fehler tot, eine offene
+                        # Transaktion des Aufrufers damit verloren. Ein Retry liefe auf einer
+                        # NEUEN Verbindung ohne seine Arbeit und meldete "ok" — der Aufrufer
+                        # erfuehre nie, dass sein Stand weg ist. Also verwerfen und laut
+                        # scheitern; R19-08 gilt hier genauso wie im Sperr-Zweig.
+                        self._verbindung_verwerfen()
+                        if fremde_tx_io:
+                            logger.error("fts5_memory: %s — Verbindung mit fremder "
+                                         "Transaktion verworfen (%s); Aufrufer muss neu "
+                                         "aufsetzen", exc, methode.__name__)
                             raise
                         logger.warning("fts5_memory: %s — Verbindung verworfen, "
                                        "neuer Versuch (%s)", exc, methode.__name__)
-                        self._verbindung_verwerfen()
                         _transaktion_zuruecksetzen(self)
                         continue
                     # R17-07: Eine Sperre ist voruebergehend. Ohne diesen Zweig blieb die
@@ -1955,8 +1978,11 @@ class Store:
         """
         conn = self._connect()
         try:
-            conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('optimize')")
-            conn.commit()
+            # R20-01: derselbe Rahmen wie alle Schreibpfade. Ein gescheiterter COMMIT
+            # (SQLITE_FULL/IOERR) liess die Transaktion vorher offen; der naechste
+            # Schreibpfad hielt sie fuer fremd und committete nie wieder.
+            _in_schreib_tx(self, conn, "fts5_optimize", lambda: conn.execute(
+                "INSERT INTO entries_fts(entries_fts) VALUES('optimize')"))
         except sqlite3.OperationalError as exc:
             # Ein paralleler Schreiber haelt die DB. Die Segmente bleiben dann stehen,
             # verloren geht nichts — der Reindex soll deswegen nicht als Fehler enden
@@ -2097,7 +2123,20 @@ class Store:
             # checked=False (Sperre/read-only) bleibt das Flag False — sonst friert der
             # Stempel einen ungeprueften Zustand als geprueft ein (R6-3).
             self._index_geprueft = True
-        return {"ok": ok, "detail": detail, "rebuilt": rebuilt, "checked": pruefbar}
+        # R20-05: Der FTS-Rueckindex ist nur die halbe Antwort. 'integrity-check' sagt
+        # nichts ueber die Seitenstruktur der Datei — am 03.12.2026 war query_log
+        # seitenweise zerstoert, waehrend dieser Check "ok" meldete und verify.sh gruen
+        # blieb. quick_check kostet Millisekunden und deckt die Tabellenbaeume ab.
+        try:
+            roh = conn.execute("PRAGMA quick_check").fetchall()
+            db_ok = len(roh) == 1 and roh[0][0] == "ok"
+            db_detail = "ok" if db_ok else "; ".join(str(z[0]) for z in roh[:5])
+        except sqlite3.Error as exc:
+            db_ok, db_detail = False, f"nicht pruefbar: {type(exc).__name__}: {exc}"
+        if not db_ok:
+            self.last_error = f"DB-STRUKTUR: {db_detail}"
+        return {"ok": ok, "detail": detail, "rebuilt": rebuilt, "checked": pruefbar,
+                "db_ok": db_ok, "db_detail": db_detail}
 
     # ------------------------------------------------------------- Miss-Log
     # Wie viele Suchanfragen behalten werden. 5.000 Zeilen sind bei einem Turn pro
@@ -2115,32 +2154,39 @@ class Store:
         jedem Insert — eine Modulo-Pruefung liesse die Tabelle bis zu 100 Zeilen
         darueber hinaus wachsen. Fehler duerfen die Suche nie brechen.
 
-        Deshalb KEIN ``_heilt_io_fehler``: der Dekorator wuerde den IO-Fehler nach einem
-        Verbindungswechsel erneut werfen, und ein fehlendes query_log (alte DB) haette
-        den Turn-Pfad mit einer Ausnahme beendet. Ein Logeintrag ist nie wichtiger als
-        die Suche (gemessen 01.12.2026: Fehler riss das Query-Log ab, statt still zu
-        enden).
+        Der Dekorator ``_heilt_io_fehler`` ist gesetzt (Runde 11: neun Pfade ohne Heilung),
+        alle ``sqlite3.Error`` werden hier zusaetzlich gefangen — ein Logeintrag ist nie
+        wichtiger als die Suche (gemessen 01.12.2026: Fehler riss den Turn-Pfad ab, statt
+        still zu enden). Der COMMIT laeuft seit R20-01 in einem eigenen Rahmen, der bei
+        Fehlschlag zurueckrollt: vorher blieb die Transaktion offen, und der naechste
+        Schreibpfad hielt sie fuer fremd und committete nie wieder.
         """
         text = (query or "").strip()[:self.QUERY_LOG_MAX_CHARS]
         if not text:
             return
         try:
             conn = self._connect()
-            cur = conn.execute(
-                "INSERT INTO query_log(created_at, channel, query, hits, best_score, session_id) "
-                "VALUES(?,?,?,?,?,?)",
-                (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
-                 float(best_score), session_id or ""))
-            conn.commit()
-            neue_id = cur.lastrowid or 0
-            # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet ~0,05 ms
-            # und haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung waechst sie
-            # um bis zu 100 Zeilen ueber die Grenze hinaus.
-            anzahl = conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0]
-            if anzahl > self.query_log_max_rows:
-                conn.execute("DELETE FROM query_log WHERE id <= ?",
-                             (neue_id - self.query_log_max_rows,))
-                conn.commit()
+
+            def arbeit() -> int:
+                cur = conn.execute(
+                    "INSERT INTO query_log(created_at, channel, query, hits, best_score, "
+                    "session_id) VALUES(?,?,?,?,?,?)",
+                    (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
+                     float(best_score), session_id or ""))
+                neue_id = cur.lastrowid or 0
+                # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet
+                # ~0,05 ms und haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung
+                # waechst sie um bis zu 100 Zeilen ueber die Grenze hinaus.
+                anzahl = conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0]
+                if anzahl > self.query_log_max_rows:
+                    conn.execute("DELETE FROM query_log WHERE id <= ?",
+                                 (neue_id - self.query_log_max_rows,))
+                return neue_id
+
+            # R20-01: Commit-Fehler (SQLITE_FULL/IOERR) liessen die Transaktion offen; der
+            # naechste Schreibpfad hielt sie fuer fremd und committete nie wieder — jeder
+            # weitere Write des Threads war still verloren. Der Rahmen rollt jetzt zurueck.
+            _in_schreib_tx(self, conn, "fts5_log_query", arbeit)
         except (sqlite3.Error, ValueError, TypeError) as exc:
             logger.debug("fts5_memory: query_log nicht geschrieben (%s: %s)",
                          type(exc).__name__, exc)
@@ -2420,38 +2466,44 @@ class Store:
             return 0
         h = _norm_hash(text)
         conn = self._connect()
-        if origin is None:
-            cur = conn.execute("DELETE FROM entries WHERE hash=?", (h,))
-        else:
-            cur = conn.execute("DELETE FROM entries WHERE hash=? AND origin=?", (h, origin))
-        geloescht = cur.rowcount
-        if not geloescht:
-            # Hash-genau hat nicht gepasst (Whitespace, Zeilenumbrueche, Formatierung).
-            # Dann bleibt der alte Eintrag stehen und on_memory_write spiegelt die neue
-            # Fassung daneben — das Gedaechtnis liefert zwei widersprechende Fakten
-            # (gemessen 01.12.2026: 2 gueltige Zeilen nach einem replace, nur debug-Log).
-            # Geloescht wird nur, wenn GENAU EIN Kandidat normalisiert gleich ist; bei
-            # mehreren waere die Wahl geraten, bei keinem gibt es nichts zu loeschen.
-            zusammen = " ".join(text.split())
-            sql = ("SELECT id, content FROM entries "
-                   "WHERE length(content) BETWEEN ? AND ?")
-            params: list[Any] = [max(0, len(text) - 24), len(text) + 24]
-            if origin is not None:
-                sql += " AND origin=?"
-                params.append(origin)
-            treffer = [r[0] for r in conn.execute(sql, params)
-                       if " ".join((r[1] or "").split()) == zusammen]
-            if len(treffer) == 1:
-                conn.execute("DELETE FROM entries WHERE id=?", (treffer[0],))
-                geloescht = 1
-                logger.debug("fts5_memory: forget_content unscharf getroffen (id=%s)",
-                             treffer[0])
-        # R16-03: forget() nullt Zeiger auf die eigene id, dieser Pfad nicht. Ein
-        # superseded_by auf die gerade geloeschte Zeile bliebe stehen und zeigte ins Leere.
-        if geloescht:
-            self._raeume_tote_verweise(conn)
-        conn.commit()
-        return geloescht
+
+        def arbeit() -> int:
+            if origin is None:
+                cur = conn.execute("DELETE FROM entries WHERE hash=?", (h,))
+            else:
+                cur = conn.execute("DELETE FROM entries WHERE hash=? AND origin=?", (h, origin))
+            geloescht = cur.rowcount
+            if not geloescht:
+                # Hash-genau hat nicht gepasst (Whitespace, Zeilenumbrueche, Formatierung).
+                # Dann bleibt der alte Eintrag stehen und on_memory_write spiegelt die neue
+                # Fassung daneben — das Gedaechtnis liefert zwei widersprechende Fakten
+                # (gemessen 01.12.2026: 2 gueltige Zeilen nach einem replace, nur debug-Log).
+                # Geloescht wird nur, wenn GENAU EIN Kandidat normalisiert gleich ist; bei
+                # mehreren waere die Wahl geraten, bei keinem gibt es nichts zu loeschen.
+                zusammen = " ".join(text.split())
+                sql = ("SELECT id, content FROM entries "
+                       "WHERE length(content) BETWEEN ? AND ?")
+                params: list[Any] = [max(0, len(text) - 24), len(text) + 24]
+                if origin is not None:
+                    sql += " AND origin=?"
+                    params.append(origin)
+                treffer = [r[0] for r in conn.execute(sql, params)
+                           if " ".join((r[1] or "").split()) == zusammen]
+                if len(treffer) == 1:
+                    conn.execute("DELETE FROM entries WHERE id=?", (treffer[0],))
+                    geloescht = 1
+                    logger.debug("fts5_memory: forget_content unscharf getroffen (id=%s)",
+                                 treffer[0])
+            # R16-03: forget() nullt Zeiger auf die eigene id, dieser Pfad nicht. Ein
+            # superseded_by auf die gerade geloeschte Zeile bliebe stehen und zeigte ins Leere.
+            if geloescht:
+                self._raeume_tote_verweise(conn)
+            return geloescht
+
+        # R20-06: Das nackte conn.commit() hier war die letzte Stelle ohne Rahmen
+        # (R19-01/02/10) — es committete die Arbeit des Aufrufers mit. Bei offener
+        # Aufrufer-Transaktion laeuft der Loeschvorgang jetzt als SAVEPOINT darin.
+        return _in_schreib_tx(self, conn, "fts5_forget_content", arbeit)
 
     # ------------------------------------------------------------------ reads
     @_heilt_io_fehler

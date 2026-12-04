@@ -107,6 +107,12 @@ try:
     print(f"   Integritaet  : {'ok' if gesundheit['ok'] else 'KAPUTT — ' + gesundheit['detail']}")
     if not gesundheit["ok"]:
         probleme.append("Integritaet kaputt")
+    # R20-05: der FTS-Check allein blieb gruen, als query_log schon seitenweise zerstoert
+    # war. quick_check laeuft mit und muss ebenfalls sauber sein.
+    db_ok = gesundheit.get("db_ok", True)
+    print(f"   DB-Struktur  : {'ok' if db_ok else 'KAPUTT — ' + gesundheit.get('db_detail', '')}")
+    if not db_ok:
+        probleme.append("DB-Struktur kaputt")
     if stats["valid"] == 0:
         probleme.append("kein gueltiger Eintrag")
 finally:

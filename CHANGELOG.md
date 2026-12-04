@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.1.51] — 2026-12-04
+
+**Bug-Hunt Runde 20, Fixwelle 1: gescheiterter COMMIT, DB-Struktur im Gate, IO-Zweig, forget_content (R20-01/04/05/06/15).**
+
+- **R20-01/15** `_beende_schreib_tx` rollt einen gescheiterten COMMIT zurueck. Vorher blieb die
+  Transaktion offen; der naechste Schreibpfad hielt sie ueber `_betrete_schreib_tx` fuer FREMDE
+  Arbeit, setzte nur noch SAVEPOINTs und committete nie wieder — jeder weitere Write des Threads
+  war still verloren (gemessen mit einer commit()-Fehlerklasse: `replace_origins` meldete
+  `added=1`, sichtbar 0, nach Verbindungsende 0). Betroffen waren add, add_many, replace_origins,
+  relink_superseded, optimize und log_query; der Fix sitzt zentral im Helfer.
+- **R20-01** `log_query` und `optimize` laufen jetzt ueber `_in_schreib_tx` statt eigener
+  `conn.commit()`-Aufrufe.
+- **R20-04** Der IO-Zweig von `_heilt_io_fehler` prueft `fremde_tx`, bevor er die Verbindung
+  verwirft. Vorher lief der Retry auf einer neuen Verbindung ohne die Arbeit des Aufrufers und
+  meldete „ok"; jetzt propagiert der Fehler mit klarer Logzeile.
+- **R20-05** `integrity_check()` meldet zusaetzlich `PRAGMA quick_check` als `db_ok`/`db_detail`;
+  `verify.sh` gibt „DB-Struktur" aus und zaehlt sie zu den Problemen. Am 03.12.2026 war
+  `query_log` seitenweise zerstoert, waehrend der FTS-Check „ok" meldete und das Gate gruen blieb.
+- **R20-06** `forget_content` committet keine fremde Arbeit mehr (letzte Stelle ohne Rahmen).
+- 6 neue Tests in `tests/test_r20_fixes.py`, Suite gruen, Coverage 95,62 %.
+
+**Datenreparatur (nicht im Code):** Die Produktions-DB hatte in `query_log` zwei Zellen mit
+FTS5-Segment-Payload (`Rowid 445 out of order`, fehlende Indexeintraege). Repariert per
+`REINDEX query_log_created_idx` + `DELETE` der beiden Zeilen nach Sicherung
+(`memory.db.bak-r20-repair-20261204-101006`); `integrity_check` und `quick_check` sind ok,
+`miss_report.py` laeuft wieder.
+
 ## [0.1.50] — 2026-12-03
 
 **Bug-Hunt Runde 19, Fixwelle 3: Quellenklasse, Randfaelle, Testluecken (R19-06/11/12/13/14/15/16/17).**
