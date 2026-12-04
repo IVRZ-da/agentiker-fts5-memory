@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.52] — 2026-12-04
+
+**Bug-Hunt Runde 20, Welle 2: WAL-Generationsverlust (R20-03), stiller IO-Retry (R20-08), Phantom-dbPath (R20-07).**
+
+- **R20-03** Die Ursache der Seitenmischung vom 03.12. liegt im eigenen Prozess: wenn eine
+  Agent-Session endet, schloss `Store.close()` alle Verbindungen. War das die letzte auf der
+  Datei, loeschte SQLite die `-wal`; andere Agenten bauen ihre Verbindungen lazy auf, also hielt
+  in der Luecke niemand die Datei, und der naechste `_connect()` legte eine neue WAL-Generation
+  an — waehrend ein Thread noch auf dem alten Pager stand (`disk I/O error`, gemischte Seiten).
+  Neu: `_anker_halten()` haelt **eine** dauerhafte Verbindung pro DB-Pfad (Modul-Ebene, `atexit`
+  schliesst sie beim Prozessende). Damit gibt es keinen „letzten Close" mehr, die WAL bleibt.
+  Nur fuer bereits bestehende Dateien (frisch angelegte Test-DBs bekommen keinen Anker).
+  Gemessen: 60-s-Sampler mit kurzlebigem RW-Store → Inode unveraendert; agent.log zeigt jeden
+  der sieben Wechsel 130 ms nach `reason=agent close`.
+- **R20-08** `_heilt_io_fehler` prueft nach einem IO-Fehler die Seitenstruktur
+  (`PRAGMA quick_check`) und meldet einen Schaden laut (`DB-STRUKTUR: …` in `last_error` +
+  ERROR-Log), statt still zu wiederholen.
+- **R20-07** Ein `dbPath` ohne Bestand wird gemeldet: Warnung beim Anlegen, `db_neu_angelegt`
+  in `stats()`. Vorher meldete `add` Erfolg, waehrend das Gedaechtnis dauerhaft leer blieb.
+- 6 neue Tests in `tests/test_r20_welle2.py`, Suite gruen, Coverage 95,33 %.
+
 ## [0.1.51] — 2026-12-04
 
 **Bug-Hunt Runde 20, Fixwelle 1: gescheiterter COMMIT, DB-Struktur im Gate, IO-Zweig, forget_content (R20-01/04/05/06/15).**

@@ -5,6 +5,7 @@ Alle Operationen sind deterministisch; BM25 liefert die Rangfolge.
 """
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import logging
@@ -581,6 +582,9 @@ def _heilt_io_fehler(methode):
                         logger.warning("fts5_memory: %s — Verbindung verworfen, "
                                        "neuer Versuch (%s)", exc, methode.__name__)
                         _transaktion_zuruecksetzen(self)
+                        # R20-08: stiller Retry war die halbe Heilung. Die Struktur wird
+                        # nachgeprueft und ein Schaden laut gemeldet.
+                        _struktur_alarm(self, "disk I/O error")
                         continue
                     # R17-07: Eine Sperre ist voruebergehend. Ohne diesen Zweig blieb die
                     # Verbindung mit in_transaction=True zurueck und war nach EINEM Timeout
@@ -623,6 +627,70 @@ def _heilt_io_fehler(methode):
                 _setze_busy_timeout(self, None)
 
     return wrapper
+
+
+_ANKER: dict[str, sqlite3.Connection] = {}
+
+
+def _anker_halten(db_path: str) -> None:
+    """Eine dauerhafte Verbindung pro DB-Pfad halten (R20-03).
+
+    Ursache der Seitenmischung vom 03.12.2026: Beim Ende einer Agent-Session schloss
+    ``Store.close()`` alle Verbindungen. War das die letzte auf der Datei, loeschte SQLite
+    die ``-wal``; andere Agenten im selben Prozess bauen ihre Verbindungen lazy auf, also
+    hielt in der Luecke niemand die Datei. Der naechste ``_connect()`` legte eine NEUE
+    WAL-Generation an, waehrend ein Thread noch auf dem alten Pager stand
+    (``disk I/O error``, seitenweise gemischte Tabellen).
+
+    Ein Anker verhindert den „letzten Close" fuer die Lebensdauer des Prozesses. Er haelt
+    keine Transaktion und blockiert daher kein VACUUM. Beim Prozessende schliesst ihn
+    ``_anker_schliessen``.
+    """
+    if db_path in _ANKER:
+        return
+    try:
+        conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _ANKER[db_path] = conn
+    except sqlite3.Error as exc:
+        # Kein Anker ist kein Grund, den Store zu verweigern: dann gilt wieder der
+        # bisherige Weg mit _wal_besitz_pruefen.
+        logger.debug("fts5_memory: WAL-Anker nicht moeglich (%s): %s", db_path, exc)
+
+
+@atexit.register
+def _anker_schliessen() -> None:
+    for conn in list(_ANKER.values()):
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    _ANKER.clear()
+
+
+def _struktur_alarm(store: Any, grund: str) -> None:
+    """Nach einem IO-Fehler die Seitenstruktur pruefen und laut melden (R20-08).
+
+    ``_heilt_io_fehler`` verwarf bisher die Verbindung und wiederholte still. Ein
+    seitenweise beschaedigter Baum (03.12.2026: ``query_log``) blieb damit unsichtbar,
+    solange SQLite nicht selbst warf. ``quick_check`` kostet Millisekunden und macht aus
+    dem stillen Retry ein sichtbares Signal.
+    """
+    verbinden = getattr(store, "_connect", None)
+    if verbinden is None:
+        return
+    try:
+        conn = verbinden()
+        roh = conn.execute("PRAGMA quick_check").fetchall()
+    except sqlite3.Error as exc:
+        logger.error("fts5_memory: Strukturpruefung nach %s nicht moeglich: %s", grund, exc)
+        return
+    if len(roh) == 1 and roh[0][0] == "ok":
+        return
+    detail = "; ".join(str(z[0]) for z in roh[:3])
+    store.last_error = f"DB-STRUKTUR: {detail}"
+    logger.error("fts5_memory: DB-Struktur nach %s beschaedigt: %s", grund, detail)
 
 
 class Store:
@@ -671,6 +739,20 @@ class Store:
         self.last_error: Optional[str] = None
         if not self.read_only and self.db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        # R20-07: Ein Tippfehler im dbPath legte bisher still eine leere DB an — add()
+        # meldete Erfolg, search() fand nie wieder etwas, ohne jeden Hinweis.
+        # R20-03: Fuer BESTEHENDE Dateien wird ein WAL-Anker gehalten, damit der letzte
+        # Verbindungs-Close die -wal nicht unter anderen Agenten wegzieht.
+        self.db_neu_angelegt = (not self.read_only
+                                and self.db_path != ":memory:"
+                                and not os.path.exists(self.db_path))
+        if not self.read_only and self.db_path != ":memory:":
+            if self.db_neu_angelegt:
+                logger.warning("fts5_memory: neue Datenbank angelegt (%s) — kein Bestand "
+                               "vorhanden, alle frueheren Fakten fehlen in dieser Datei",
+                               self.db_path)
+            else:
+                _anker_halten(self.db_path)
         self._local = threading.local()
         # Inode der WAL nach dem letzten erfolgreichen Schreibvorgang. Weicht er ab, hat
         # der Prozess den Besitz an der WAL verloren (siehe _wal_besitz_pruefen).
@@ -2716,6 +2798,10 @@ class Store:
                   # Bestand (verify.sh meldete "Skills: 15" bei 175).
                   "scopes_gesamt": scopes_gesamt, "skills_gesamt": skills_gesamt,
                   "db_path": self.db_path, "db_bytes": size,
+                  # R20-07: meldet, dass diese Datei in diesem Lauf neu angelegt wurde
+                  # (Tippfehler im dbPath) — sonst wirkt das leere Gedaechtnis wie "nichts
+                  # gespeichert" statt wie "falsche Datei".
+                  "db_neu_angelegt": bool(getattr(self, "db_neu_angelegt", False)),
                   "last_indexed": self.get_meta("last_index_run") or newest,
                   "newest_entry": newest}
         if stamp is not None:
