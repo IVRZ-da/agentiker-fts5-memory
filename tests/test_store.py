@@ -1,4 +1,5 @@
 """Tests fuer den FTS5-Store: Schema, Dedupe, BM25-Ranking, Query-Aufbereitung."""
+import contextlib
 import os
 
 import pytest
@@ -1016,7 +1017,11 @@ class TestHuntRegressionen:
         # Stempel zurueck. Ohne diese Bedingung wuerde der Store den Schaden fuer
         # "unveraendert seit dem letzten Lauf" halten (bewusste Aenderung in 0.1.12:
         # der taegliche Reindex prueft ohnehin mit rank=1 und rebuildet).
-        os.remove(db + ".fts-check")
+        # R22-02: Der Stempel kann FEHLEN, weil close() die offene Transaktion dieses
+        # Tests nicht mehr committet (frueher schrieb der Flag-Write sie mit). Genau
+        # dieser Zustand ist hier gewollt — also nur loeschen, wenn er existiert.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(db + ".fts-check")
 
         s2 = Store(db)  # Oeffnen erkennt den fehlenden Stempel und rebuildet
         assert s2.integrity_check()["ok"] is True

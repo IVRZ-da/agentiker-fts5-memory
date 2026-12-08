@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.57] — 2026-12-08
+
+**Runde 22, Welle 1: close() tötet keine fremden Threads mehr und committet keine fremden Transaktionen.**
+
+- **R22-01 (P0, gelöst)** `close()` sammelte ALLE Verbindungen ein und schloss sie — auch die
+  eines anderen Threads, der gerade in `execute()` stand. CPython beendet den Prozess dann mit
+  SIGSEGV (gemessen 08.12.2026: 1/20 Einzel-Close, 3/3 im Rundenlauf; erreichbar über
+  `_bind_profile` und `shutdown`, wo Prefetch-/Turn-Threads laufen). Dieselbe Klasse wie 0.1.26.
+  Neu: dasselbe kooperative Muster wie `_verbindung_verwerfen` — `close()` erhöht die
+  Generation und schließt nur die eigene Verbindung; jeder andere Thread erneuert seine beim
+  nächsten `_connect()` selbst. `_abmelden()` hält `_all_conns` dabei sauber.
+- **R22-02 (P1, gelöst)** `_set_clean_flag` nahm `kandidaten[0]` aus `_all_conns` — oft die
+  Verbindung eines anderen Threads — und `commit()`ete dort dessen offene Transaktion
+  (gemessen: halbfertige Zeile persistiert, Rollback danach `ProgrammingError`; die übrigen
+  Transaktionen rollte `conn.close()` still zurück). Der Flag-Write öffnet jetzt eine eigene,
+  kurzlebige Verbindung mit `mode=rw`.
+- **R22-06/07 (P2, mitgelöst)** Scheiterte der Flag-Write, öffnete `_write_stamp` über
+  `_stamp_token(None)` eine neue Verbindung: `close()` hinterließ ein lebendes Handle samt WAL
+  und legte bei weggeschobener Datei eine leere Phantom-DB an. `_write_stamp` bricht ohne
+  Schema-Wert ab.
+- **R22-08 (P3, mitgelöst)** Der Shutdown-Write blockierte bis zu 10,07 s im vollen
+  `busy_timeout`; jetzt 300 ms (`CLEAN_FLAG_TIMEOUT_S`). Scheitert er, bleibt `0` stehen und
+  der nächste Start prüft — Diagnose darf nie den Hauptpfad blockieren.
+- Tests: `tests/test_r22_close_protocol.py` (4) — echter Thread-Wechsel beim Close, fremde
+  offene Transaktion, weggeschobene Datei, `os._exit`-Abriss im Subprozess.
+
+**Betriebsregel (bestätigt am 08.12.2026):** Ein zweiter Prozess, der die Live-DB RW öffnet und
+schließt, löscht die WAL unter dem laufenden Gateway — danach bekommt JEDER neue Connect
+`disk I/O error` (Live-Vorfall 10:54, nur per Prozess-Neustart zu beheben; die DB selbst war
+gesund). L1 der Runde 22.
+
 ## [0.1.56] — 2026-12-04
 
 **Runde-21-Nachlauf: R21-01 gelöst (Startstempel ohne WAL-Groesse), R21-35 gefixt (scope).**

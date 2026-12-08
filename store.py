@@ -91,6 +91,9 @@ WRITE_RETRY_DELAY = 0.5
 # kurz. Vorher addierten sich drei volle 10-s-busy_timeouts zu 31,5 s Blockade im Turn
 # (gemessen bei 45 s Fremdsperre). Mit 2 s ab Versuch 2 sind es ~15,5 s.
 BUSY_TIMEOUT_MS = 10_000
+# R22-08: Der clean_shutdown-Write in close() ist reine Diagnose. Er darf einen
+# Shutdown/Prefetch-Turn nicht bis zum vollen busy_timeout blockieren (gemessen 10,07 s).
+CLEAN_FLAG_TIMEOUT_S = 0.3
 RETRY_BUSY_TIMEOUT_MS = 2_000
 
 
@@ -913,6 +916,7 @@ class Store:
         conn = getattr(self._local, "conn", None)
         self._local.conn = None
         self._local.generation = None
+        self._abmelden(conn)
         # R20-14: Der gemerkte Vorher-Wert gehoert zu DIESER Verbindung. Bleibt er stehen,
         # schreibt der naechste Retry ihn auf die neue Verbindung und verwirft ein extern
         # gesetztes Timeout, das nie gelesen wurde.
@@ -969,6 +973,7 @@ class Store:
             # Ein anderes Verwerfen hat die Generation erhoeht: dieser Thread erneuert
             # seine EIGENE Verbindung (kooperativ, kein Zugriff auf fremde Objekte).
             logger.debug("fts5_memory: Generation veraltet — eigene Verbindung wird erneuert")
+            self._abmelden(conn)
             try:
                 conn.close()
             except sqlite3.Error:
@@ -1064,6 +1069,19 @@ class Store:
                     conn.close()
                 except sqlite3.Error:  # bereits geschlossen
                     pass
+
+    def _abmelden(self, conn: Optional[sqlite3.Connection]) -> None:
+        """Verbindung aus der Prozess-Registry nehmen (R22-01).
+
+        Seit ``close()`` fremde Verbindungen nicht mehr einsammelt, muss jeder Thread
+        seine alte Verbindung selbst abmelden, sonst waechst ``_all_conns`` mit toten
+        Handles (und ``_reap_dead_threads`` prueft sie bei jedem Connect mit).
+        """
+        if conn is None:
+            return
+        with self._conn_lock:
+            self._all_conns = [c for c in self._all_conns if c is not conn]
+            self._conn_owner.pop(id(conn), None)
 
     @staticmethod
     def _conn_usable(conn: sqlite3.Connection) -> bool:
@@ -1162,34 +1180,53 @@ class Store:
         except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
             logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
 
-    def _set_clean_flag(self, conns: Optional[list] = None) -> None:
-        """Setzt ``clean_shutdown='1'`` auf einer noch offenen Verbindung (R21-01).
+    def _set_clean_flag(self) -> None:
+        """Setzt ``clean_shutdown='1'`` auf einer eigenen, kurzlebigen Verbindung.
 
-        Muss VOR dem Schliessen laufen: danach existiert keine Verbindung mehr, und eine
-        neue wuerde die WAL wieder anlegen — genau der Zustand, den der Anker verhindern
-        soll. Der Commit landet in der WAL und wird beim Loeschen derselben (letzter
-        Closer) in die Hauptdatei gecheckpointet.
+        R22-02: Frueher wurde die aelteste Verbindung aus ``_all_conns`` benutzt — oft
+        die eines anderen Threads. ``commit()`` dort committete dessen offene halbe
+        Transaktion (gemessen: halbfertige Zeile persistiert, Rollback danach
+        ``ProgrammingError``); die Transaktionen der uebrigen Verbindungen rollte
+        ``conn.close()`` still zurueck. Der Flag-Write oeffnet darum seine EIGENE
+        Verbindung mit kurzem Timeout (R22-08) und ``mode=rw``: eine weggeschobene Datei
+        fuehrt zu einem Fehler statt zu einer leeren Phantom-DB (R22-06/07), und eine
+        neue Verbindung im Thread-Local bleibt aus (R22-06).
+
+        Der Write ist reine Diagnose. Scheitert er, bleibt ``'0'`` stehen und der
+        naechste Start prueft den Index wie vor 0.1.56.
         """
-        kandidaten = [c for c in (conns or []) if self._conn_usable(c)]
-        if not kandidaten:
-            c = getattr(self._local, "conn", None)
-            if c is not None and self._conn_usable(c):
-                kandidaten = [c]
-        if not kandidaten:
+        if self.read_only or self.db_path == ":memory:" or not os.path.exists(self.db_path):
             return
+        conn: Optional[sqlite3.Connection] = None
         try:
-            kandidaten[0].execute(
+            conn = sqlite3.connect(
+                "file:" + pathname2url(os.path.abspath(self.db_path)) + "?mode=rw",
+                uri=True, timeout=CLEAN_FLAG_TIMEOUT_S)
+            conn.execute(f"PRAGMA busy_timeout={int(CLEAN_FLAG_TIMEOUT_S * 1000)}")
+            conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '1')")
-            kandidaten[0].commit()
+            conn.commit()
             # Fuer die Diagnose-Datei, die erst NACH dem Schliessen geschrieben wird.
-            self._stamp_schema = kandidaten[0].execute(
-                "PRAGMA schema_version").fetchone()[0]
+            self._stamp_schema = conn.execute("PRAGMA schema_version").fetchone()[0]
         except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
             logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     def _write_stamp(self) -> None:
         """Schreibt den Diagnose-Stempel ``.fts-check`` (nur Datei, keine DB-Verbindung)."""
         if self.db_path == ":memory:" or self.read_only:
+            return
+        if self._stamp_schema is None:
+            # R22-06: Ohne Schema-Wert (Flag-Write gescheitert) oeffnete
+            # ``_stamp_token(None)`` ueber ``_connect()`` eine NEUE Verbindung. close()
+            # hinterliess damit ein lebendes Handle samt WAL — bei weggeschobener Datei
+            # sogar eine leere Phantom-DB (R22-07). Der Stempel ist reine Diagnose:
+            # lieber keiner als ein Nebenwirkungs-Open im Shutdown.
             return
         token = self._stamp_token(self._stamp_schema)
         try:
@@ -3103,12 +3140,19 @@ class Store:
         return row[0] if row else default
 
     def close(self, write_stamp: bool = True) -> None:
-        """Schliesst ALLE Verbindungen dieses Stores, nicht nur die des Aufrufers.
+        """Schliesst die eigene Verbindung; fremde Threads raeumen kooperativ auf.
 
-        Die Connections liegen thread-lokal. Hermes ruft prefetch() und Tool-Calls aus
-        verschiedenen Threads, deshalb reichte es nicht, nur ``self._local`` zu leeren:
-        die uebrigen Handles blieben auf der WAL-Datei offen. Alle Connections werden
-        darum beim Anlegen registriert und hier eingesammelt.
+        Die Connections liegen thread-lokal. Sie hier einzusammeln und zu schliessen war
+        ein Use-after-free (R22-01): Griff ``close()`` eine Verbindung ab, mit der ein
+        anderer Thread mitten in ``execute()`` stand, beendete CPython den Prozess mit
+        SIGSEGV (gemessen 08.12.2026: 1/20 Einzel-Close, 3/3 im Rundenlauf; erreichbar
+        ueber Profilwechsel und Shutdown, weil dort Prefetch-/Turn-Threads laufen).
+        Dieselbe Klasse hatte schon 0.1.26 (``_verbindung_verwerfen``).
+
+        Jetzt dasselbe kooperative Muster: Generation erhoehen, eigene Verbindung
+        schliessen. Jeder andere Thread merkt die veraltete Generation beim naechsten
+        ``_connect()`` und erneuert seine Verbindung selbst. Verbindungen beendeter
+        Threads raeumt weiterhin ``_reap_dead_threads()`` ab.
 
         Der Aufruf ist fuer den Shutdown gedacht. Ein Thread, der danach weiterarbeitet,
         holt sich in ``_connect()`` eine neue Verbindung.
@@ -3119,26 +3163,35 @@ class Store:
         Index weiter, ohne Alarm (gemessen).
         """
         with self._conn_lock:
-            conns, self._all_conns = self._all_conns, []
-            self._conn_owner.clear()
+            self._generation += 1
+            eigene = getattr(self._local, "conn", None)
+            self._local.conn = None
+            self._local.generation = None
+            if eigene is not None:
+                self._all_conns = [c for c in self._all_conns if c is not eigene]
+                self._conn_owner.pop(id(eigene), None)
+        # Verbindungen BEENDETER Threads sind gefahrlos schliessbar (niemand arbeitet
+        # mehr darauf) und halten sonst Handles/WAL offen, bis der naechste Connect
+        # aufraeumt. Lebende Threads bleiben unangetastet (R22-01).
+        self._reap_dead_threads()
         # R21-01 (VERWORFEN 0.1.55): Hier stand ein TRUNCATE-Checkpoint, damit der Stempel
         # ohne WAL-Groesse passt. Er ist am 04.12. live gescheitert: ein Fremdprozess
         # (Migration) leerte die WAL, waehrend der Gateway eine Lesetransaktion hielt —
         # danach bekam JEDER neue Connect im Gateway "disk I/O error", weil der Anker die
         # alte WAL-Generation festhielt. Ein Checkpoint aus einem zweiten Prozess ist
         # nicht sicher; der Preis fuer den ehrlichen Stempel (~0,4 s Startpruefung) bleibt.
-        # R21-01: Marker VOR dem Schliessen setzen (danach gaebe es keine Verbindung mehr,
-        # und eine neue wuerde die WAL wieder anlegen).
+        # R21-01: Marker VOR dem Schliessen setzen — auf einer EIGENEN, kurzlebigen
+        # Verbindung (R22-02). Frueher nahm der Write kandidaten[0] aus _all_conns, also
+        # oft die Verbindung eines anderen Threads, und commit()ete dort dessen offene
+        # Transaktion; die uebrigen rollte conn.close() still zurueck.
         sauber = bool(write_stamp) and not self.read_only and self._index_geprueft
         if sauber:
-            self._set_clean_flag(conns)
-        for conn in conns:
+            self._set_clean_flag()
+        if eigene is not None:
             try:
-                conn.close()
-            except sqlite3.Error:  # bereits geschlossen oder in fremdem Thread beendet
+                eigene.close()
+            except sqlite3.Error:  # bereits geschlossen
                 pass
-        if getattr(self._local, "conn", None) is not None:
-            self._local.conn = None
         # R21-03: Der gemerkte Vorher-Wert des busy_timeout gehoert zu DIESER Verbindung
         # (R20-14 nur in _verbindung_verwerfen). Bleibt er stehen, schreibt der naechste
         # Retry ihn auf die neue Verbindung und verwirft ein extern gesetztes Timeout,
