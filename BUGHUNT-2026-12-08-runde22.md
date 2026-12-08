@@ -226,11 +226,16 @@ Positionslücken sind `prune`-bedingt und für `neighbors()` tolerant.
 
 ## 7. Fix-Wellen (Vorschlag, keine Freigabe erteilt)
 
-1. **Welle 1 — P0/P1, vor jedem weiteren Live-Betrieb:** A1 (Close-Protokoll), A2 (eigene
-   Verbindung für den Flag-Write), L1 (Betriebsregel: nur ein Schreiber, Cron-Importer gegen den
-   Gateway serialisieren). Dazu die A10-Tests als Sicherheitsnetz.
-2. **Welle 2 — P2:** A3 (Latch), A4/A5 (Marker an Writer-Identität), A6 (kein Connect im
-   Stempelpfad), B4 (ß-Faltung), B1/B2 (fail-closed + Banner), B5 (Env-Quelle).
+**Welle 1 — umgesetzt in 0.1.57 (Commit `b6af242`, deployt):** A1 (Close-Protokoll), A2 (eigene
+Verbindung für den Flag-Write), dazu A6/A7 (kein Nebenwirkungs-Open im Stempelpfad) und A8
+(300 ms statt 10 s). Regressionstests: `tests/test_r22_close_protocol.py` (4). Gegenprobe alter
+Repros: `p8c_ein_close` 20 Läufe **0 SIGSEGV** (vorher 1–3), `p4_fremde_tx` ohne persistierte
+halbfertige Zeile, Rollback des Besitzers ok. Suite grün (835 Tests, Coverage 94 %).
+**Noch offen:** L1 braucht einen Gateway-Neustart — der Plugin-Reload ersetzt die laufenden
+Store-Verbindungen nicht.
+
+2. **Welle 2 — P2:** A3 (Latch), A4/A5 (Marker an Writer-Identität), B4 (ß-Faltung), B1/B2
+   (fail-closed + Banner), B5 (Env-Quelle).
 3. **Welle 3 — P3/INFO:** Tool-Exitcodes (B10/B11/B13/B14), README (B19), Dedupe (B7/B8),
    Prefetch-Kanten (B6/B16/B18), C2-Test, C3-Normalisierung.
 
