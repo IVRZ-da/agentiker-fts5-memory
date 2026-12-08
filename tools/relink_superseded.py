@@ -57,7 +57,7 @@ def _zeile(ergebnis: dict) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db", default=DEFAULT_DB)
+    ap.add_argument("--db", default=os.environ.get("FTS5_MEMORY_DB") or DEFAULT_DB)
     ap.add_argument("--apply", action="store_true", help="aendern (sonst nur zaehlen)")
     ap.add_argument("--ketten", action="store_true",
                     help="auch Kettenenden auf geschlossene Zeilen umhaengen (ueberspringt Zwischenglieder)")

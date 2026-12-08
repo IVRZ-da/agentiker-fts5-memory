@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.1.58] — 2026-12-08
+
+**Runde 22, Welle 2: Wer darf die DB „sauber" nennen — und wann ist ein Speicher leer?**
+
+- **R22-A3 (P2, gelöst)** `_dirty_marked` war ein Prozess-Latch, gesetzt *vor* dem Write und
+  nie zurückgesetzt: nach einem Sperr-Fehler oder Rollback schrieben weitere Writes ohne
+  Marker, der nächste Start prüfte 0×. Der Latch ist entfallen. Der Marker wird jetzt bei
+  jedem Write **in** der Nutz-Transaktion geschrieben (ein `INSERT OR REPLACE` zusätzlich,
+  keine eigene Verbindung, kein Commit) — er committet mit und rollt mit zurück.
+- **R22-A4/A5 (P2, gelöst)** `clean_shutdown` ist eine Zeile pro DB, `close()` aber pro
+  Store/Prozess: der Close eines zweiten Stores überschrieb das `0` eines noch schreibenden
+  (Labor: `p3`, `p7`). Der Wert trägt jetzt die PID (`0:<pid>`), und eine prozessweite
+  Registry (`_DIRTY_STORES`) verhindert, dass ein zweiter Store im selben Prozess aufhebt.
+  `close()` setzt `1` nur bei eigenem `0:<pid>` und leerer Registry; ein fremdes oder altes
+  `0` bleibt stehen — der nächste Start prüft.
+- **R22-B1 (P2, gelöst)** Ein explizit konfigurierter `dbPath` ohne Datei galt als
+  verfügbar; der Store legte eine leere DB an und der Agent sah „nichts gespeichert".
+  `is_available()` meldet jetzt `False` mit Grund (`dbPath zeigt auf keine Datei`).
+- **R22-B2 (P2, gelöst)** Ein Config-Lesefehler fiel still auf DEFAULTS zurück — ein
+  konfiguriertes `readOnly: true` wurde dadurch zu `False` (fail-open). Der Fehler wird
+  gemerkt, einmal pro Wechsel gewarnt und in `fts5_memory_stats` als `config_error`
+  gemeldet. Bewusst **nicht** fail-closed: ein kaputter Import darf das Plugin nicht
+  dauerhaft lesend machen.
+- **R22-B5 (P2, gelöst)** `importer.py`, `relink_superseded`, `konflikt_inventur` und
+  `gate_messung` respektieren jetzt `FTS5_MEMORY_DB` wie der Provider. Vorher importierte
+  ein Lauf mit gesetzter Variable in die Produktions-DB.
+- Tests: `tests/test_r22_writer_marker.py` (6) — PID-Marker, zweiter Store, fremde PID,
+  Transaktions-Rollback, fehlender dbPath, Config-Fehler.
+
+**B4 (ß/ss) bleibt offen** und ist bewusst nicht in dieser Welle: Die Faltung muss in den
+FTS-Index (Suchbegriff und Snippet), nicht in `content`. Das braucht eine Migration und
+ändert sichtbar die Snippets („Strasse"), also einen eigenen Plan.
+
 ## [0.1.57] — 2026-12-08
 
 **Runde 22, Welle 1: close() tötet keine fremden Threads mehr und committet keine fremden Transaktionen.**

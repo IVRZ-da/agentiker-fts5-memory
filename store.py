@@ -94,6 +94,34 @@ BUSY_TIMEOUT_MS = 10_000
 # R22-08: Der clean_shutdown-Write in close() ist reine Diagnose. Er darf einen
 # Shutdown/Prefetch-Turn nicht bis zum vollen busy_timeout blockieren (gemessen 10,07 s).
 CLEAN_FLAG_TIMEOUT_S = 0.3
+
+# R22-A4/A5: Welche Store-Objekte dieses Prozesses haben ungesicherte Writes?
+# ``clean_shutdown`` ist EINE Zeile pro DB. Ohne diese Registry konnte der Close eines
+# zweiten Stores (oder eines zweiten Prozesses) das ``0`` eines noch schreibenden
+# Stores ueberschreiben — der naechste Start uebersprang dann integrity_check().
+# Schluessel ist der absolute DB-Pfad, Wert die id() der schreibenden Store-Objekte.
+_DIRTY_STORES: dict[str, set[int]] = {}
+_DIRTY_LOCK = threading.Lock()
+
+
+def _dirty_registrieren(db_path: str, instanz: int) -> None:
+    with _DIRTY_LOCK:
+        _DIRTY_STORES.setdefault(db_path, set()).add(instanz)
+
+
+def _dirty_abmelden(db_path: str, instanz: int) -> None:
+    with _DIRTY_LOCK:
+        menge = _DIRTY_STORES.get(db_path)
+        if menge is not None:
+            menge.discard(instanz)
+            if not menge:
+                _DIRTY_STORES.pop(db_path, None)
+
+
+def _dirty_offen(db_path: str, ausser: Optional[int] = None) -> bool:
+    with _DIRTY_LOCK:
+        menge = _DIRTY_STORES.get(db_path, set())
+        return bool(menge - ({ausser} if ausser is not None else set()))
 RETRY_BUSY_TIMEOUT_MS = 2_000
 
 
@@ -873,8 +901,10 @@ class Store:
         # der naechste Start uebersprang integrity_check() dauerhaft — ein kaputter
         # Index blieb unsichtbar (R6-3, gemessen: 0 Treffer, last_error None).
         self._index_geprueft = False
-        # R21-01: einmal pro Prozess gesetzt, sobald ein Schreibpfad die DB veraendert hat.
-        self._dirty_marked = False
+        # R22-A3: Der frueher hier stehende Prozess-Latch ist entfallen. Der Marker wird
+        # jetzt bei jedem Write IN der Nutz-Transaktion geschrieben (kein eigener Commit,
+        # kein Latch) und rollt mit ihr zurueck — ein abgebrochener Write hinterlaesst
+        # also nie ein falsches "sauber".
         # schema_version fuer die Diagnose-Datei (wird in close() vor dem Schliessen gelesen).
         self._stamp_schema: Optional[int] = None
         # Der SUCHINDEX-Alarm aus einer blockierten Schema-Init ist erledigt, sobald
@@ -1163,22 +1193,44 @@ class Store:
         return row is not None and str(row[0]) == "1"
 
     def _mark_dirty(self, conn: Optional[sqlite3.Connection] = None) -> None:
-        """Merkt "nicht sauber beendet" in der DB — einmal pro Prozess (R21-01).
+        """Merkt "nicht sauber beendet" in der DB — mit der PID des Schreibers.
 
-        Wird von den Schreibpfaden aufgerufen, die ``entries``/den FTS-Index veraendern.
+        R22-A3: Kein Prozess-Latch mehr. Frueher setzte das Flag ``_dirty_marked`` schon
+        vor dem Versuch; nach einem Sperr-Fehler oder einem Rollback blieb es stehen, und
+        der naechste Write schrieb ohne Marker (gemessen: naechster Start prüfte 0x).
+        Jetzt wird bei jedem Write IN der laufenden Transaktion geschrieben — der Marker
+        committet mit ihr und rollt mit ihr zurueck.
+
+        R22-A4/A5: Der Wert traegt die PID (``0:<pid>``). Nur wer diesen Wert selbst
+        gesetzt hat, darf ihn in ``close()`` auf ``1`` heben; ein zweiter Store im selben
+        Prozess verhindert das ueber ``_DIRTY_STORES``. Vorher ueberschrieb der Close
+        eines zweiten Stores bzw. Prozesses das ``0`` eines noch schreibenden.
+
         Fehlt der Aufruf in einem Pfad, ist die Folge harmlos: der naechste Start prueft
-        dann, wie vor 0.1.56 immer.
+        dann wie vor 0.1.56.
         """
-        if self.read_only or self._dirty_marked:
+        if self.read_only or self.db_path == ":memory:":
             return
-        self._dirty_marked = True
         try:
             conn = conn or self._connect()
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '0')")
-            if not conn.in_transaction:
-                conn.commit()
+            eigene_pid = f"0:{os.getpid()}"
+            # Idempotent: steht der eigene Marker schon, ist kein zweiter Write noetig.
+            # Sonst war jeder unveraenderte replace_origins-Lauf ein Schreibvorgang
+            # (Test: "unveraenderter Lauf muss schreibfrei sein").
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='clean_shutdown'").fetchone()
+            if row is None or str(row[0]) != eigene_pid:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', ?)",
+                    (eigene_pid,))
+                # R22-A3a: KEIN eigener Commit. Der Marker gehoert in die Transaktion des
+                # Schreibpfads, die ihn mitcommittet und bei Rollback mitnimmt (A3). Ein
+                # Commit hier kostete pro add() ein zusaetzliches fsync und verschluckte
+                # den Commit-Fehler des Aufrufers (R20-15: add() warf nicht mehr).
         except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
             logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
+            return
+        _dirty_registrieren(os.path.abspath(self.db_path), id(self))
 
     def _set_clean_flag(self) -> None:
         """Setzt ``clean_shutdown='1'`` auf einer eigenen, kurzlebigen Verbindung.
@@ -1198,16 +1250,32 @@ class Store:
         if self.read_only or self.db_path == ":memory:" or not os.path.exists(self.db_path):
             return
         conn: Optional[sqlite3.Connection] = None
+        eigene_pid = f"0:{os.getpid()}"
+        schluessel = os.path.abspath(self.db_path)
         try:
             conn = sqlite3.connect(
-                "file:" + pathname2url(os.path.abspath(self.db_path)) + "?mode=rw",
+                "file:" + pathname2url(schluessel) + "?mode=rw",
                 uri=True, timeout=CLEAN_FLAG_TIMEOUT_S)
             conn.execute(f"PRAGMA busy_timeout={int(CLEAN_FLAG_TIMEOUT_S * 1000)}")
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '1')")
-            conn.commit()
-            # Fuer die Diagnose-Datei, die erst NACH dem Schliessen geschrieben wird.
-            self._stamp_schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+            # R22-A4/A5: Wert und Registry entscheiden, ob dieser Close die DB als sauber
+            # markieren darf. ``0:<fremde pid>`` heisst: ein anderer Prozess schreibt noch
+            # (oder ist abgestuerzt) — dann bleibt das 0 stehen und der naechste Start
+            # prueft. Ein zweiter Store im selben Prozess steht in _DIRTY_STORES.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='clean_shutdown'").fetchone()
+            wert = str(row[0]) if row is not None and row[0] is not None else ""
+            andere = _dirty_offen(schluessel, ausser=id(self))
+            if wert in ("", "1", eigene_pid) and not andere:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '1')")
+                conn.commit()
+                # Fuer die Diagnose-Datei, die erst NACH dem Schliessen geschrieben wird.
+                self._stamp_schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+            else:
+                conn.rollback()
+                logger.debug("fts5_memory: clean_shutdown bleibt stehen (Wert %r, andere "
+                             "Schreiber: %s)", wert, andere)
         except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
             logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
         finally:
@@ -3174,6 +3242,9 @@ class Store:
         # mehr darauf) und halten sonst Handles/WAL offen, bis der naechste Connect
         # aufraeumt. Lebende Threads bleiben unangetastet (R22-01).
         self._reap_dead_threads()
+        # R22-A4: Dieser Store schreibt ab jetzt nicht mehr — erst danach darf der
+        # Flag-Write entscheiden, ob die DB als sauber gilt.
+        _dirty_abmelden(os.path.abspath(self.db_path), id(self))
         # R21-01 (VERWORFEN 0.1.55): Hier stand ein TRUNCATE-Checkpoint, damit der Stempel
         # ohne WAL-Groesse passt. Er ist am 04.12. live gescheitert: ein Fremdprozess
         # (Migration) leerte die WAL, waehrend der Gateway eine Lesetransaktion hielt —

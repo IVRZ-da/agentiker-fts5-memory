@@ -151,7 +151,9 @@ def test_os_exit_laesst_marker_stehen(tmp_path: Path) -> None:
                         capture_output=True, text=True, timeout=120)
     assert rc.returncode == 7, rc.stderr[-2000:]
 
-    assert _meta(db, "clean_shutdown") == ("0",), "Marker nach os._exit nicht '0'"
+    # R22-A5: der Marker traegt die PID des Schreibers.
+    marke = _meta(db, "clean_shutdown")
+    assert marke is not None and str(marke[0]).startswith("0:"), marke
 
     wieder = Store(str(db))
     try:

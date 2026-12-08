@@ -32,6 +32,11 @@ except ImportError:  # standalone
 
 HERMES_HOME = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
 
+# R22-B5: Provider, miss_report, v11_diagnose und bench lesen FTS5_MEMORY_DB — der
+# Importer und die uebrigen Tools nahmen immer DEFAULT_DB. Ein Lauf mit gesetzter
+# Variable importierte damit in die falsche Datei.
+DB_PFAD = os.path.expanduser(os.environ.get("FTS5_MEMORY_DB") or DEFAULT_DB)
+
 
 def _lock_pfad(db: str) -> str:
     """Lock-Datei neben der ZIEL-DB (R16-04).
@@ -49,7 +54,7 @@ def _lock_pfad(db: str) -> str:
 
 
 # Kompatibilitaet: externe Aufrufer (Cron, aeltere Tests) lesen den Namen noch.
-REINDEX_LOCK = _lock_pfad(DEFAULT_DB)
+REINDEX_LOCK = _lock_pfad(DB_PFAD)
 MEMORIES = [os.path.join(HERMES_HOME, "memories", "MEMORY.md"),
             os.path.join(HERMES_HOME, "memories", "USER.md")]
 SKILLS_ROOT = os.path.join(HERMES_HOME, "skills")
@@ -408,7 +413,7 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=DEFAULT_DB)
+    ap.add_argument("--db", default=DB_PFAD)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()

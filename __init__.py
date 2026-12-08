@@ -23,8 +23,13 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.57"
+PLUGIN_VERSION = "0.1.58"
 INDICATOR = "FTS5"
+
+# R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
+# fiel frueher STILL auf DEFAULTS zurueck; hier bleibt er sichtbar (Log + Status).
+_CONFIG_FEHLER: Optional[str] = None
+_CONFIG_WARNUNG: Optional[str] = None
 
 # Origin fuer Fakten, die das built-in memory-Tool schreibt. Steht in
 # Store.PROTECTED_ORIGINS, damit der Reindex sie nicht als verwaiste Quelle loescht.
@@ -421,6 +426,7 @@ def _erlaubte_quellen(wert: Any) -> set[str]:
 
 def _load_settings() -> dict[str, Any]:
     """Liest memory.fts5Memory aus config.yaml; jeder Fehler faellt auf Defaults zurueck."""
+    global _CONFIG_FEHLER, _CONFIG_WARNUNG
     cfg = dict(DEFAULTS)
     # R16-05: Das aeussere try umfasst nur noch das LADEN der Datei. Vorher lag die
     # Optionsschleife darin: ein einziger unkonvertierbarer Wert (YAML .inf/.nan ist
@@ -432,7 +438,18 @@ def _load_settings() -> dict[str, Any]:
 
         raw = load_config_readonly() or {}
         section = (raw.get("memory") or {}).get("fts5Memory") or {}
-    except Exception:  # Konfiguration ist optional
+        _CONFIG_FEHLER = None
+    except Exception as exc:  # Konfiguration ist optional
+        # R22-B2: Frueher fiel das STILL auf DEFAULTS zurueck — ein konfiguriertes
+        # readOnly:true wurde so zu False und der Provider schrieb in eine DB, die der
+        # Betreiber schreibgeschuetzt haben wollte. Der Fehler wird gemerkt (Status/Log)
+        # und einmal pro Wechsel gewarnt; auf read_only=True umzuschalten waere hier
+        # falsch (ein kaputter Import macht das Plugin sonst dauerhaft lesend).
+        _CONFIG_FEHLER = f"{type(exc).__name__}: {exc}"
+        if _CONFIG_WARNUNG != _CONFIG_FEHLER:
+            _CONFIG_WARNUNG = _CONFIG_FEHLER
+            logger.warning("fts5_memory: Config nicht lesbar (%s) — DEFAULTS aktiv, "
+                           "readOnly/dbPath unbekannt", _CONFIG_FEHLER)
         section = {}
     if isinstance(section, dict):
         for key, value in section.items():
@@ -1013,6 +1030,17 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
 
     def is_available(self) -> bool:
         if not self._settings.get("enabled", True):
+            return False
+        # R22-B1: Ein EXPLIZIT gesetzter dbPath, der auf keine Datei zeigt, ist ein
+        # Konfigurationsfehler — nicht "leerer Speicher". Vorher legte der Store im
+        # RW-Modus eine neue DB an, is_available() meldete True und der Agent sah
+        # "nichts gespeichert" statt "falscher Pfad" (gemessen).
+        pfad = str(self._settings.get("dbPath") or "")
+        if (pfad and pfad != DEFAULTS["dbPath"] and pfad != ":memory:"
+                and not os.path.exists(os.path.expanduser(pfad))):
+            self._store_fehler = (f"dbPath zeigt auf keine Datei: {pfad} — der Store "
+                                  "wuerde eine leere DB anlegen")
+            logger.warning("fts5_memory: %s", self._store_fehler)
             return False
         try:
             store = self._store_instance()
@@ -1872,7 +1900,11 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 return json.dumps({"deleted": ok}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_stats":
-                return json.dumps(store.stats(), ensure_ascii=False)
+                # R22-B2: Ein Config-Lesefehler ist sichtbar, statt still auf DEFAULTS
+                # zu laufen (readOnly/dbPath waeren dann unbekannt).
+                daten = store.stats()
+                daten["config_error"] = _CONFIG_FEHLER
+                return json.dumps(daten, ensure_ascii=False)
 
             if tool_name == "fts5_memory_doctor":
                 return json.dumps(store.doctor(), ensure_ascii=False)

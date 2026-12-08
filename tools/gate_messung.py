@@ -17,7 +17,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from store import Store  # noqa: E402
 
-DB = os.path.expanduser("~/.hermes/fts5_memory/memory.db")
+DB = os.path.expanduser(os.environ.get("FTS5_MEMORY_DB")
+                        or "~/.hermes/fts5_memory/memory.db")
 GOLD = os.path.expanduser("~/.hermes/cache/memory-benchmark/questions.json")
 NOISE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests",
                      "fixtures", "noise.json")

@@ -53,7 +53,8 @@ def _ports(text: str) -> set[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=os.path.expanduser("~/.hermes/fts5_memory/memory.db"))
+    ap.add_argument("--db", default=os.environ.get("FTS5_MEMORY_DB")
+                    or os.path.expanduser("~/.hermes/fts5_memory/memory.db"))
     ap.add_argument("--json", default="")
     ap.add_argument("--min-chunks", type=int, default=2,
                     help="Term muss in so vielen Chunks vorkommen, um als Subjekt zu zaehlen")

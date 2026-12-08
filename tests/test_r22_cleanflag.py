@@ -44,7 +44,8 @@ def test_r21_01_schreibvorgang_entwertet_den_marker(tmp_path):
 
         st = Store(pfad)
         st.add("fakt", origin="tool")           # erster Write -> Marker 0
-        assert _flag(pfad) == "0"
+        marke = _flag(pfad)
+        assert marke is not None and marke.startswith("0:"), marke  # R22-A5: mit Writer-PID
         # Absturz: keine Stempel-Schreibung beim Schliessen
         st.close(write_stamp=False)
 

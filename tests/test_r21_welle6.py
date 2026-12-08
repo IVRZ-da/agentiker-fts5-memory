@@ -30,8 +30,10 @@ def test_r21_28_read_only_ohne_datei_ist_nicht_verfuegbar(tmp_path):
     prov = _prov(tmp_path, readOnly=True, enabled=True)   # Datei existiert nicht
     try:
         assert prov.is_available() is False
-        assert "OperationalError" in prov.unavailable_reason() or \
-               "unable to open" in prov.unavailable_reason().lower()
+        # R22-B1: der Grund nennt jetzt den Pfad ("keine Datei") statt nur den SQLite-Text.
+        grund = prov.unavailable_reason()
+        assert ("OperationalError" in grund or "unable to open" in grund.lower()
+                or "keine Datei" in grund), grund
     finally:
         prov.shutdown()
 

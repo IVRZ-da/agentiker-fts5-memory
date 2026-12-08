@@ -234,8 +234,12 @@ halbfertige Zeile, Rollback des Besitzers ok. Suite grün (835 Tests, Coverage 9
 **Noch offen:** L1 braucht einen Gateway-Neustart — der Plugin-Reload ersetzt die laufenden
 Store-Verbindungen nicht.
 
-2. **Welle 2 — P2:** A3 (Latch), A4/A5 (Marker an Writer-Identität), B4 (ß-Faltung), B1/B2
-   (fail-closed + Banner), B5 (Env-Quelle).
+2. **Welle 2 — umgesetzt in 0.1.58:** A3 (Latch entfernt, Marker in der Nutz-Transaktion),
+   A4/A5 (`0:<pid>` + `_DIRTY_STORES`, fremdes `0` bleibt stehen), B1 (fehlender expliziter
+   dbPath ist nicht verfügbar), B2 (Config-Fehler laut + `config_error` in stats), B5
+   (importer/relink/konflikt_inventur/gate_messung lesen `FTS5_MEMORY_DB`).
+   Tests: `tests/test_r22_writer_marker.py` (6). **B4 (ß/ss) bleibt offen:** die Faltung
+   muss in den FTS-Index, ändert die Snippets und braucht eine Migration — eigener Plan.
 3. **Welle 3 — P3/INFO:** Tool-Exitcodes (B10/B11/B13/B14), README (B19), Dedupe (B7/B8),
    Prefetch-Kanten (B6/B16/B18), C2-Test, C3-Normalisierung.
 
