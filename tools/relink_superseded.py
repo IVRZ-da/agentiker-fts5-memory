@@ -94,6 +94,13 @@ def main() -> int:
         vorher = st.relink_superseded(dry_run=True, **optionen)
         print(_zeile(vorher))
         if not vorher["geprueft"]:
+            # R26-B10: Kettenenden/Luecken sind offen, auch wenn "geprueft" 0 ist. Vorher
+            # meldete --apply hier "nichts zu tun" mit Exit 0, obwohl zwei Kettenenden
+            # anfassbar waeren (dieselbe Klasse wie R21-21 im Nachher-Zweig).
+            if vorher.get("nicht_angefasst"):
+                print(f"offen geblieben: {vorher['nicht_angefasst']} "
+                      f"(Kettenenden/Luecken — mit --ketten bzw. --fremde-pos anfassbar)")
+                return 1
             print("nichts zu tun")
             return 0
         ergebnis = st.relink_superseded(dry_run=False, **optionen)

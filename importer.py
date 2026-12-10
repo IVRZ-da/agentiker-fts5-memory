@@ -222,8 +222,14 @@ def _lies(path: str) -> str:
         return roh.decode("utf-8-sig")
     except UnicodeDecodeError:
         pass
-    print(f"  WARNUNG: {path}: kein UTF-8, als latin-1 gelesen", file=sys.stderr)
-    return roh.decode("latin-1")
+    # R26-B9: cp1252 vor latin-1. latin-1 dekodiert jeden Byte (nie ein Fehler), ist fuer
+    # deutsche Windows-Dateien aber falsch: 0x80/0x84/0x93 wurden zu Steuerzeichen statt
+    # €/„/" (gemessen: "12€ „X\"" -> Codepoints 0x80/0x84/0x93 im Index).
+    try:
+        return roh.decode("cp1252")
+    except UnicodeDecodeError:
+        print(f"  WARNUNG: {path}: kein UTF-8/cp1252, als latin-1 gelesen", file=sys.stderr)
+        return roh.decode("latin-1")
 
 
 def _iter_md_unter(root: str, unlesbar: list[str] | None = None) -> Iterator[str]:

@@ -271,6 +271,13 @@ class TestEncoding:
         assert "Käse" in _lies(str(latin))
         assert "Kühlschrank" in _lies(str(latin))
         assert "Jörg" in _lies(str(utf16))
+        # R26-B9: cp1252 wird jetzt vor latin-1 versucht und gelingt fuer deutsche
+        # Windows-Dateien — die Warnung entfaellt fuer diesen Fall.
+        assert capsys.readouterr().err == ""
+        # Ein Byte, das cp1252 nicht kennt (0x81), faellt weiter auf latin-1 zurueck.
+        kaputt = tmp_path / "cp1252-grenze.md"
+        kaputt.write_bytes(b"Text \x81 mit undefiniertem Byte")
+        assert "undefiniertem" in _lies(str(kaputt))
         assert "latin-1" in capsys.readouterr().err
 
     def test_binaerdatei_wird_uebersprungen(self, tmp_path, capsys):

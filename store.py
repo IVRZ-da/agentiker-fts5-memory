@@ -2253,6 +2253,11 @@ class Store:
         """
         conn = self._connect()
         now = self._lauf_stempel(conn)
+        # R26-C3: ``created_at`` ist ein Zeitpunkt, kein Lauf-Stempel. Der
+        # Eindeutigkeits-Suffix ``.2``/``.3`` (R21-14) gehoert in ``valid_until``; in
+        # ``created_at`` standen dadurch Zeilen wie ``2026-12-10T04:30:22.2`` (live drei),
+        # die kein ISO-8601 mehr sind. Fuer die Zeilen-Erzeugung gilt die Basis.
+        zeitpunkt = now.split(".", 1)[0]
         added = removed = superseded = reactivated = 0
         # BEGIN IMMEDIATE statt der impliziten DEFERRED-Transaktion von `with conn:`.
         # DEFERRED nimmt beim Lesen nur eine SHARED-Sperre; zwei Prozesse (Importer und
@@ -2275,7 +2280,7 @@ class Store:
                 if not origin or origin in self.PROTECTED_ORIGINS:
                     continue
                 rows = self._rows_for(
-                    [{**item, "origin": item.get("origin") or origin} for item in items], now)
+                    [{**item, "origin": item.get("origin") or origin} for item in items], zeitpunkt)
                 # Quellen aus dem, was dieser Lauf schreibt — nicht aus einer festen
                 # Liste. `_rows_for` setzt ohne Angabe source="manual"; die feste Liste
                 # ('memory','user','skill','reference') sah solche Zeilen nie, also

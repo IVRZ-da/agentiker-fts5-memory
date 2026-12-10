@@ -61,7 +61,10 @@ def main() -> int:
     args = ap.parse_args()
 
     if not os.path.exists(os.path.expanduser(args.db)):
-        raise SystemExit(f"keine DB: {args.db}")
+        # R26-B14: SystemExit(str) ergibt Exit-Code 1 und keine stderr-Zeile. Eine fehlende
+        # DB ist ein Aufruffehler (2) — wie in den anderen Werkzeugen.
+        print(f"keine DB: {args.db}", file=sys.stderr)
+        return 2
     # R21-16/22: '~' expandieren und den Pfad fuer die URI kodieren. Ohne pathname2url
     # begann ein '#' ein Fragment, mode=ro fiel weg und SQLite legte eine Phantom-Datei an.
     pfad = os.path.abspath(os.path.expanduser(args.db))

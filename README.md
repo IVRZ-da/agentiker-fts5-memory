@@ -53,7 +53,8 @@ memory:
     enabled: true
     prefetchTokens: 350    # hard budget for the injected block
     maxHits: 4             # hits per turn
-    minScore: 0.0          # bm25 cutoff (bm25 is negative; 0 = accept all matches)
+    minScore: 0.0          # RELATIVE Schwelle 0..1 gegen den besten Treffer (bm25 ist
+                           # negativ; ein absoluter Cutoff wie 0.5 verwirft alles)
     snippetChars: 250      # truncation per hit
     dbPath: ~/.hermes/fts5_memory/memory.db
     includeSources: ""     # comma list: manual,skill,reference,memory,user

@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.60"
+PLUGIN_VERSION = "0.1.61"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -992,6 +992,18 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             else:
                 abschnitt[key] = str(wert)
         _save_config(cfg)
+        # R26-B3: Bisher endete die Methode hier. Der laufende Provider behielt seine
+        # alten Settings und den offenen Store — ein dbPath-Wechsel wirkte erst nach einem
+        # Neustart, ohne Hinweis an den Aufrufer. Jetzt uebernimmt die Instanz die neuen
+        # Werte und verwirft den Store; der naechste Zugriff oeffnet auf dem neuen Pfad.
+        self._settings.update(abschnitt)
+        if self._store is not None:
+            try:
+                self._store.close()
+            except Exception as exc:  # pragma: no cover - defensiv
+                logger.debug("fts5_memory: alter Store nicht schliessbar: %s", exc)
+            self._store = None
+        self._store_fehler = None
 
     @staticmethod
     def _ganzzahl(key: str, wert: Any) -> int:
@@ -1325,7 +1337,10 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             fehler = f"{type(exc).__name__}: {exc}"
         if store is not None:
             try:
-                total = store.stats()["entries"]
+                # R26-B16: "suchbar" sind nur die gueltigen Zeilen. `entries` zaehlt die
+                # geschlossenen Fassungen mit (live 29.367 statt 27.091) — der Prompt
+                # versprach mehr, als die Suche hergibt.
+                total = store.stats()["valid"]
             except Exception as exc:
                 # R16-09: Frueher setzte dieser Zweig `store = None`; danach griff
                 # `if not total: return ""` und der GESTOERT-Zweig darunter war
@@ -1345,9 +1360,9 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                     f"unzuverlaessig — Fakten anders pruefen.")
         if not total:
             return ""
-        return (f"FTS5-Memory aktiv ({total} Eintraege). Fuer exakte Fakten (Ports, Pfade, "
-                f"Unit-Namen, Regeln) fts5_memory_search nutzen — schneller und verlaesslicher "
-                f"als Raten.")
+        return (f"FTS5-Memory aktiv ({total} suchbare Eintraege). Fuer exakte Fakten (Ports, "
+                f"Pfade, Unit-Namen, Regeln) fts5_memory_search nutzen — schneller und "
+                f"verlaesslicher als Raten.")
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """BM25-Suche mit hartem Budget. Leerer String = kein Kontext, keine Tokens."""
@@ -1484,8 +1499,17 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 # Der erste Treffer wird gekuerzt statt verworfen: sonst ist die Antwort
                 # leer, obwohl ein Fakt da ist (gemessen: prefetchTokens=100 -> '').
                 # Ab dem zweiten Treffer gilt das Budget hart.
-                if not gezeigt and rest > 60:
-                    lines.append(line[:rest - 1] + "…")
+                # R26-B6: Der Fallback hing an `rest > 60`. Bei prefetchTokens 21/22
+                # (rest = 53/57) passte damit KEINE Kurzzeile, obwohl eine hineinpasst —
+                # der Block blieb leer trotz Treffern. Jetzt ab 8 Zeichen.
+                # R26-B18: an der Wortgrenze kuerzen statt mitten im Token (gemessen:
+                # "…Unit ivory-shop.serv…", "Pfa…").
+                if not gezeigt and rest >= 8:
+                    kandidat = line[:rest - 1]
+                    schnitt = kandidat.rfind(" ")
+                    if schnitt > len(kandidat) // 2:
+                        kandidat = kandidat[:schnitt]
+                    lines.append(kandidat + "…")
                     used += len(lines[-1]) + 1
                     gezeigt = 1
                 break
@@ -1495,7 +1519,11 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         # Miss-Log NACH allen Kuerzungen — auch dem Token-Budget. Vorher stand es
         # davor und zaehlte Treffer, die nie im Kontext ankamen (gemessen: Log 4,
         # Block 2). Aus dieser Statistik wird das Gold-Set gebaut.
-        if self._settings.get("queryLog", True):
+        if self._settings.get("queryLog", True) and not self._settings.get("readOnly"):
+            # R26-B12: Ein readOnly-Store kann nicht protokollieren — der INSERT scheiterte
+            # still (logger.debug) und niemand sah, dass das Miss-Log aus ist. Jetzt wird
+            # gar nicht erst geschrieben und der Zustand ist an der Config ablesbar
+            # (queryLog=true bei readOnly=true ergibt keinen Eintrag).
             try:
                 store.log_query(query, gezeigt,
                                 hits[0]["score"] if gezeigt else 0.0,

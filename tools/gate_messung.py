@@ -131,6 +131,11 @@ def main():
     if not os.path.exists(GOLD):
         print(f"Gold-Datei fehlt: {GOLD}", file=sys.stderr)
         return 2
+    # R26-B11: Fehlende DB ergab OperationalError + Traceback mit Exit 1. Eine fehlende
+    # Datei ist ein Aufruffehler (2), kein Messfehler.
+    if not os.path.exists(os.path.expanduser(args.db)):
+        print(f"DB fehlt: {args.db}", file=sys.stderr)
+        return 2
     store = Store(args.db, read_only=True)
     try:
         return _lauf(store, args)

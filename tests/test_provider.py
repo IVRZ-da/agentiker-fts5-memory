@@ -87,7 +87,8 @@ class TestPromptBlock:
 
     def test_block_nennt_anzahl_und_bleibt_klein(self, provider):
         block = provider.system_prompt_block()
-        assert "4 Eintraege" in block
+        # R26-B16: "suchbar" heisst gueltige Zeilen (ohne geschlossene Fassungen).
+        assert "4 suchbare Eintraege" in block
         assert len(block) < 400
 
 

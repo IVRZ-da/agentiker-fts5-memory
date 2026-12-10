@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.1.61] — 2026-12-10
+
+**Runde 23, Welle 4: was der Speicher sucht, zaehlt und ausgibt.**
+
+- **R26-B7 (P3, gelöst)** `search()` deduplizierte nur über `id`. Derselbe Absatz in
+  MEMORY.md, einer SKILL.md und references/ belegte drei von vier Kontext-Slots (gemessen:
+  3 Origins → 3 Slots). Jetzt zusätzlich über den normalisierten Text.
+- **R26-B8 (P3, gelöst)** `add()` liess bei einem bekannten Fakt einen neuen `scope` still
+  liegen, `add_many()` überschrieb ihn. `add()` zieht scope/skill/source jetzt nach (ohne die
+  Fassung zu reaktivieren, R15-03 gilt), Rückgabe bleibt `None`. Die Hash-Normalisierung
+  (NFC/Whitespace) ist **nicht** umgesetzt: sie würde jeden bestehenden Hash ändern und
+  ohne Migration den Bestand beim nächsten Import verdoppeln.
+- **R26-B15 (P3, gelöst)** `skill_from_origin` las ein Pfadsegment mit Punkt als Dateinamen —
+  `skills/cat/beta.dotted/SKILL.md` ergab `skill='cat'` (falscher Elternordner). Nur das
+  letzte Segment ist ein Dateiname. `SKILL_BACKFILL_VERSION` 4 lässt bestehende Einträge
+  einmalig neu berechnen.
+- **R26-A9 (P3, gelöst)** `integrity_check(rebuild=True)` entwertete den Stempel nicht: nach
+  einem Rebuild stand `clean_shutdown='1'` weiter, der nächste Start prüfte nicht (gemessen:
+  leerer Index → Suche still 0 Treffer, `last_error None`). Rebuild markiert jetzt dirty
+  (mit Commit, sonst rollt der Close ihn weg) und stempelt den Close nicht.
+- **R26-C2 (Testlücke, geschlossen)** Der Mutant `ORDER BY bm25(...) DESC` überlebte 798
+  Tests. Neuer Test mit 60 Treffern (> `pool_cap`); der Mutant stirbt jetzt.
+- **R26-B3 (P3, gelöst)** `write_config_fields` endete mit `save_config`: der laufende
+  Provider behielt Settings und Store, ein dbPath-Wechsel wirkte erst nach Neustart. Jetzt
+  übernimmt die Instanz die Werte und verwirft den Store.
+- **R26-B6 (P3, gelöst)** Der Kürzungs-Fallback hing an `rest > 60`; bei `prefetchTokens`
+  21/22 blieb der Block leer, obwohl Treffer da waren. Jetzt ab 8 Zeichen.
+- **R26-B18 (INFO, gelöst)** Gekürzte Treffer enden an der Wortgrenze statt mitten im Token.
+- **R26-B16 (INFO, gelöst)** Der System-Prompt zählt `valid` statt `entries` (live 27.091
+  statt 29.367) und sagt „suchbare Eintraege".
+- **R26-B12 (P3, gelöst)** `readOnly` + `queryLog` schreibt nicht mehr still ins Leere.
+- **R26-B9/B10/B11/B14 (P3, gelöst)** cp1252 vor latin-1 (sonst werden €/„/" Steuerzeichen);
+  `relink --apply` meldet offene Kettenenden mit Exit 1; `gate_messung` und
+  `konflikt_inventur` geben bei fehlender DB Exit 2 statt Traceback/1.
+- **R26-B19 (P3, gelöst)** README: `minScore` ist eine relative Schwelle 0..1, kein
+  bm25-Cutoff.
+- **R26-C3 (INFO, gelöst)** `created_at` trägt keinen Lauf-Stempel-Suffix mehr (`.2`/`.3`
+  gehört in `valid_until`); live standen drei solcher Zeilen.
+- **R26-B13 (gegenstandslos)** `tools/miss_report.py` existiert nicht mehr.
+- Tests: `test_r26_store_dedupe.py` (5), `test_r26_integrity.py` (3), `test_r26_provider.py`
+  (5), `test_r26_tools.py` (5), `test_r26_docs.py` (2). Angepasst: `test_provider`
+  (Prompt-Text), `test_hunt_r5` (cp1252-Warnung entfällt). Volle Suite grün.
+
 ## [0.1.60] — 2026-12-10
 
 **Runde 23, Welle 3: was der Speicher ueber sich selbst sagt — und wer ihn noch sperrt.**
