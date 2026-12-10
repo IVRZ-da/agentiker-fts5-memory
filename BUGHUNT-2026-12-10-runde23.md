@@ -166,11 +166,33 @@ benutzbar" gilt nur über eine neue Verbindung.
   `SCHEMA_VERSION` statt an die Zahl 4), `test_ranking_snapshot_unchanged`.
 - Scout-Session `4ceea6f7-69f`: `8fc13fcf` (N1) und `e9ae1c26` (B4) auf `fixed` gesetzt.
 
+### Welle 3 (0.1.60) — erledigt 2026-12-10, Commit `4adb016`, Tag `v0.1.60`
+
+Alle sechs Befunde vorher gegen 0.1.59 nachgemessen (`scratch/r25/welle3_repro.md`, sechs
+`REPRO-`-Abschnitte), dann gefixt:
+
+- **`ed4742d8` + `211954ce`** `is_available()` prüfte nur die Existenz und lief über
+  `_store_instance()` (RW): eine 0444-DB galt als verfügbar (danach scheiterte jedes `add()`),
+  eine 0-Byte-Datei wuchs beim Prüfen auf 4096 Byte. Jetzt: Schreibrecht vorab (nicht bei
+  `readOnly`), für vorhandene Dateien nur eine `mode=ro`-Probe auf `sqlite_master`, fehlende
+  `entries`-Tabelle → „DB ohne Schema (N Byte)".
+- **`15afe93b`** `_DIRTY_STORES` hielt `id(store)` ohne Weakref; ein ohne `close()`
+  gestorbener Store hinterließ eine Id, die CPython wiedervergibt. `weakref.finalize` meldet
+  beim GC ab, `close()` detacht den Finalizer.
+- **`506b69b2`** `clean_shutdown='0:<tote PID>'` blieb für immer stehen → jeder Start zahlte
+  den `integrity_check`. Auf einer Kopie der Live-DB gemessen: **1012 ms / 770 ms** pro Start.
+  Der nächste `close()` übernimmt den toten Marker; `0:` einer lebenden fremden PID bleibt
+  tabu (R22-A4 gilt weiter).
+- **`00848824`** `_lock_pfad` nutzt jetzt `realpath` — ein Import über einen Symlink bekam
+  eine eigene Lock-Datei (gemessen: zwei Pfade, `realpath` identisch). Die 0-Byte-Lock-Datei
+  bleibt bewusst liegen; sie beim Start zu löschen wäre ein Inode-Race und würde den
+  Ausschluss aushebeln.
+- **`50ebce8c` (INFO)** `close()` bei fremder Schreibsperre: 302 ms, Deckel
+  `CLEAN_FLAG_TIMEOUT_S = 0.3` s. Gewollt (R22-08: vorher 10 s) und per Test festgehalten.
+- Tests: `test_r25_is_available.py` (6), `test_r25_marker.py` (5), `test_r25_lock.py` (3),
+  `test_r25_close.py` (2). Suite **798 grün**. Live-Anker: `is_available()` True ohne
+  Dateiänderung, `user_version` 5.
+
 ### Noch offen
 
-- **Welle 3 (6 Befunde):** `15afe93b` (`_DIRTY_STORES`-Leiche bei GC), `506b69b2`
-  (`clean_shutdown` bleibt `0:<tote PID>`), `ed4742d8` + `211954ce` (`is_available()` meldet
-  nicht beschreibbare DB als verfügbar, hat Schreibnebenwirkungen), `00848824`
-  (`.reindex.lock`: Rest, unwritable Lock, Pfad- statt Inode-Identität), `50ebce8c`
-  (`close()` 300 ms bei fremder Sperre, INFO).
 - **Welle 4:** Werkzeuge/Doku/Tests (B3, B6–B19, A9, C2, C3) wie in Abschnitt 5.
