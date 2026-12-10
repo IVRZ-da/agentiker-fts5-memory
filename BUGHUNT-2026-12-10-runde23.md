@@ -218,6 +218,27 @@ Snippet genügte schon `prefetchTokens=21`; und C2 ließ sich als Mutant sauber 
 - Live: `start+Backfill 1,60 s`, `entries 29.438 / valid 27.076`, `last_error None`,
   Prompt „27076 suchbare Eintraege", `is_available` True.
 
+### Restarbeiten (0.1.62) — erledigt 2026-12-10, Commits `b369825` + `bead0eb`, Tag `v0.1.62`
+
+- **B8 vollständig.** `_norm_hash` normalisiert (Unicode-NFC + Whitespace-Collapse). Die
+  Migration `_migrate_hash_norm` (Marker `hash_norm_version`) bringt bestehende Stores auf
+  die neue Form und führt echte Dubletten zusammen: pro `(hash, origin)` gewinnt die gültige
+  Zeile, die übrigen werden geschlossen und behalten ihren alten Hash; eine Zwischenform
+  (`tmp-migr-<id>`) verhindert die UNIQUE-Kollision. Spalten-defensiv (alte Stores ohne
+  `valid_until`) und idempotent. Verhaltenswechsel: `forget_content()` ohne `origin` löscht
+  jetzt alle Fassungen eines Fakts (vorher verfehlte eine Whitespace-Variante den Hash).
+  Live-Migration: **1,72 s**, 28 Dubletten zusammengeführt, 27.080/29.470 gültig,
+  `hash_norm_version=1`, keine Zwischenform-Reste, `last_error None`.
+- **B17.** Anfragen aus lauter Ein-Zeichen-Termen (`C++`, `C,C`) melden „keine suchbaren
+  Begriffe" statt „kein Treffer".
+- **C1.** Marker `skill=2 / scope=1` in den Tagesbackups stammt aus den Reparaturtagen
+  (Marker zweimal manuell zurückgesetzt), nicht aus einem Release; Live-DB marker-konform.
+  Als `false_positive` geschlossen, Messung in `scratch/r27/c1_befund.md`.
+- **A10.** `tests/test_r27_abriss.py` prüft den echten Abriss (Subprozess + `os._exit`, kein
+  `close`/`atexit`): dirty-Marker bleibt, der nächste Start prüft und heilt ihn; dazu zwei
+  echte Prozesse auf derselben DB ohne Verlust.
+
 ### Offen
 
-Nichts aus Runde 23. `B8` (Hash-Normalisierung) bleibt als eigenes Vorhaben mit Migration.
+Nichts aus Runde 23. Alle Befunde der Session `f45e70c1-fbb` sind `fixed` oder
+`false_positive`.
