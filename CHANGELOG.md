@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.60] — 2026-12-10
+
+**Runde 23, Welle 3: was der Speicher ueber sich selbst sagt — und wer ihn noch sperrt.**
+
+- **R25-1 (P3, gelöst, `ed4742d8`)** Eine 0444-DB meldete `is_available() = True`; danach
+  scheiterte jedes `add()` mit "attempt to write a readonly database" und der Agent bekam
+  nur "fts5_memory ist nicht verfuegbar" als Grund. Jetzt wird das Schreibrecht vorab
+  geprueft (nicht bei `readOnly`), mit sprechendem Grund.
+- **R25-2 (P3, gelöst, `211954ce`)** `is_available()` lief ueber `_store_instance()` (RW) und
+  legte auf einer 0-Byte-Datei Schema + WAL an (gemessen 0 → 4096 Byte); eine abgeschnittene
+  DB galt danach als verfuegbar. Fuer vorhandene Dateien wird jetzt nur gelesen
+  (`mode=ro`, `sqlite_master`-Probe); fehlt `entries`, ist der Grund "DB ohne Schema (N Byte)".
+- **R25-3 (P3, gelöst, `15afe93b` + `506b69b2`)** Zwei Marker-Randfaelle:
+  `_DIRTY_STORES` hielt `id(store)` ohne Weakref — ein ohne `close()` gestorbener Store
+  hinterliess eine Id, die CPython wiedervergibt (spaeterer Store gilt als "anderer
+  Schreiber"). Jetzt meldet ein `weakref.finalize` beim GC ab; `close()` detacht ihn.
+  Und ein `clean_shutdown='0:<tote PID>'` blieb fuer immer stehen: jeder Start zahlte den
+  `integrity_check` (Live-DB gemessen 0,8–1,0 s statt Millisekunden). Ein Marker mit toter
+  PID wird jetzt beim naechsten `close()` uebernommen; `0:` einer LEBENDEN fremden PID
+  bleibt tabu (R22-A4 gilt weiter).
+- **R25-4 (P3, gelöst, `00848824`)** `_lock_pfad` bildete den Reindex-Lock aus `abspath`:
+  ein Import ueber einen Symlink bekam eine eigene Lock-Datei, obwohl `realpath` auf
+  dieselbe DB zeigt — zwei Importe gleichzeitig. Jetzt `realpath`. Die Lock-Datei bleibt
+  bewusst als 0-Byte-Rest liegen: sie beim Start zu loeschen wuerde den Inode tauschen,
+  waehrend ein anderer Prozess haelt (Lockfile-Race).
+- **R25-5 (INFO, dokumentiert, `50ebce8c`)** `close()` wartet bei fremder Schreibsperre
+  hoechstens `CLEAN_FLAG_TIMEOUT_S` (0,3 s) auf den Diagnose-Write — gemessen 302 ms. Die
+  Grenze ist gewollt (R22-08: vorher 10 s) und jetzt per Test festgehalten.
+- Tests: `test_r25_is_available.py` (6), `test_r25_marker.py` (5), `test_r25_lock.py` (3),
+  `test_r25_close.py` (2). Suite **798 gruen**.
+
 ## [0.1.59] — 2026-12-10
 
 **Runde 23, Welle 2: die Datei unter dem Prozess — und das ß im Index.**

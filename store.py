@@ -13,6 +13,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from typing import Any, Iterable, Optional
 from urllib.request import pathname2url
 
@@ -141,6 +142,33 @@ def _dirty_offen(db_path: str, ausser: Optional[int] = None) -> bool:
     with _DIRTY_LOCK:
         menge = _DIRTY_STORES.get(db_path, set())
         return bool(menge - ({ausser} if ausser is not None else set()))
+
+
+def _pid_lebt(marker: str) -> bool:
+    """Laeuft der Prozess aus einem ``0:<pid>``-Marker noch?
+
+    R25-3 (506b69b2): Ein abgestuerzter Schreiber hinterlaesst ``0:<tote pid>``. Der Wert
+    wurde bisher von jedem Close ignoriert ("fremder Schreiber"), also pruefte JEDER
+    weitere Start den Index — auf der Live-DB gemessen 0,8–1,0 s statt Millisekunden.
+    Eine tote PID ist kein Schreiber mehr; ein ``0:`` einer LEBENDEN PID bleibt tabu.
+    """
+    text = str(marker or "")
+    if not text.startswith("0:"):
+        return False
+    try:
+        pid = int(text.split(":", 1)[1])
+    except (IndexError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Existiert, gehoert nur einem anderen Benutzer — also lebendig.
+        return True
+    return True
 RETRY_BUSY_TIMEOUT_MS = 2_000
 
 
@@ -947,6 +975,10 @@ class Store:
         self._conn_owner: dict[int, threading.Thread] = {}
         self._conn_lock = threading.Lock()
         self._migrated = False
+        # R25-3 (15afe93b): Meldet das Store-Objekt aus _DIRTY_STORES ab, auch wenn es
+        # ohne close() stirbt. Ohne ihn blieb die id() liegen und CPython vergibt Ids
+        # wieder — ein spaeterer Store galt dann als "anderer Schreiber".
+        self._dirty_finalizer: Optional[weakref.finalize] = None
         # Instanzwert statt Klassenkonstante: Tests und Sonderfaelle koennen eine kleinere
         # Grenze setzen, ohne das Klassenattribut zu ueberschreiben.
         self.query_log_max_rows = self.QUERY_LOG_MAX_ROWS
@@ -1330,7 +1362,13 @@ class Store:
         except sqlite3.Error as exc:  # pragma: no cover - gesperrte DB
             logger.debug("fts5_memory: clean_shutdown nicht setzbar: %s", exc)
             return
-        _dirty_registrieren(os.path.abspath(self.db_path), id(self))
+        schluessel = os.path.abspath(self.db_path)
+        _dirty_registrieren(schluessel, id(self))
+        if self._dirty_finalizer is None:
+            # R25-3: Der Finalizer laeuft bei GC VOR der Freigabe des Objekts, die id()
+            # ist zu diesem Zeitpunkt also noch eindeutig.
+            self._dirty_finalizer = weakref.finalize(
+                self, _dirty_abmelden, schluessel, id(self))
 
     def _set_clean_flag(self) -> None:
         """Setzt ``clean_shutdown='1'`` auf einer eigenen, kurzlebigen Verbindung.
@@ -1366,7 +1404,11 @@ class Store:
                 "SELECT value FROM meta WHERE key='clean_shutdown'").fetchone()
             wert = str(row[0]) if row is not None and row[0] is not None else ""
             andere = _dirty_offen(schluessel, ausser=id(self))
-            if wert in ("", "1", eigene_pid) and not andere:
+            # R25-3 (506b69b2): Ein Marker mit TOTER PID ist kein Schreiber mehr. Vorher
+            # blieb er fuer immer stehen und jeder Start zahlte den integrity_check
+            # (Live-DB: 0,8–1,0 s). Ein 0: einer LEBENDEN fremden PID bleibt tabu.
+            fremd_tot = wert.startswith("0:") and wert != eigene_pid and not _pid_lebt(wert)
+            if (wert in ("", "1", eigene_pid) or fremd_tot) and not andere:
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '1')")
                 conn.commit()
@@ -3399,6 +3441,11 @@ class Store:
         # R22-A4: Dieser Store schreibt ab jetzt nicht mehr — erst danach darf der
         # Flag-Write entscheiden, ob die DB als sauber gilt.
         _dirty_abmelden(os.path.abspath(self.db_path), id(self))
+        # R25-3: Der Close hat abgemeldet — der Finalizer darf nicht spaeter erneut
+        # laufen (er wuerde nur dieselbe id() verwerfen).
+        if self._dirty_finalizer is not None:
+            self._dirty_finalizer.detach()
+            self._dirty_finalizer = None
         # R21-01 (VERWORFEN 0.1.55): Hier stand ein TRUNCATE-Checkpoint, damit der Stempel
         # ohne WAL-Groesse passt. Er ist am 04.12. live gescheitert: ein Fremdprozess
         # (Migration) leerte die WAL, waehrend der Gateway eine Lesetransaktion hielt —

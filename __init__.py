@@ -13,8 +13,10 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import threading
 from typing import Any, Optional
+from urllib.request import pathname2url
 
 try:  # als Paket geladen (Hermes)
     from .store import DEFAULT_DB, Store, query_terms
@@ -23,7 +25,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.59"
+PLUGIN_VERSION = "0.1.60"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -1036,12 +1038,50 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         # RW-Modus eine neue DB an, is_available() meldete True und der Agent sah
         # "nichts gespeichert" statt "falscher Pfad" (gemessen).
         pfad = str(self._settings.get("dbPath") or "")
+        pfad_abs = os.path.expanduser(pfad) if pfad else ""
         if (pfad and pfad != DEFAULTS["dbPath"] and pfad != ":memory:"
-                and not os.path.exists(os.path.expanduser(pfad))):
+                and not os.path.exists(pfad_abs)):
             self._store_fehler = (f"dbPath zeigt auf keine Datei: {pfad} — der Store "
                                   "wuerde eine leere DB anlegen")
             logger.warning("fts5_memory: %s", self._store_fehler)
             return False
+        # R25-1 (ed4742d8): Eine 0444-DB galt als verfuegbar, weil das blosse Oeffnen
+        # keinen Schreibzugriff braucht — danach scheiterte jedes add() mit "attempt to
+        # write a readonly database" und der Agent bekam "nicht verfuegbar" als Grund.
+        # Das Schreibrecht wird jetzt vorab geprueft (nur wenn nicht readOnly).
+        if (pfad_abs and pfad != ":memory:" and not self._settings.get("readOnly")
+                and os.path.exists(pfad_abs) and not os.access(pfad_abs, os.W_OK)):
+            self._store_fehler = (f"DB-Datei nicht beschreibbar: {pfad} — fts5Memory "
+                                  "schreibt, readOnly ist false")
+            logger.warning("fts5_memory: %s", self._store_fehler)
+            return False
+        # R25-2 (211954ce): Fuer eine VORHANDENE Datei wird nur gelesen. Vorher lief
+        # _store_instance() (RW) und legte auf einer 0-Byte-Datei Schema + WAL an
+        # (gemessen: 0 -> 4096 Byte); eine abgeschnittene DB galt danach als verfuegbar.
+        if pfad_abs and pfad != ":memory:" and os.path.exists(pfad_abs):
+            try:
+                con = sqlite3.connect(
+                    "file:" + pathname2url(os.path.abspath(pfad_abs)) + "?mode=ro",
+                    uri=True, timeout=2.0)
+            except sqlite3.Error as exc:
+                self._store_fehler = f"DB nicht lesbar: {type(exc).__name__}: {exc}"
+                logger.debug("fts5_memory nicht verfuegbar: %s", exc)
+                return False
+            try:
+                namen = {row[0] for row in
+                         con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            except sqlite3.Error as exc:
+                self._store_fehler = f"DB nicht lesbar: {type(exc).__name__}: {exc}"
+                logger.debug("fts5_memory nicht verfuegbar: %s", exc)
+                return False
+            finally:
+                con.close()
+            if "entries" not in namen:
+                self._store_fehler = (f"DB ohne Schema ({os.path.getsize(pfad_abs)} Byte): "
+                                      f"{pfad} — leer oder abgeschnitten")
+                logger.warning("fts5_memory: %s", self._store_fehler)
+                return False
+            return True
         try:
             store = self._store_instance()
         except Exception as exc:  # pragma: no cover - Umgebungsfehler

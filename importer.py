@@ -49,8 +49,16 @@ def _lock_pfad(db: str) -> str:
     """
     if not db or db == ":memory:":
         return ""
-    return os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(db))),
-                        ".reindex.lock")
+    # R25-4 (00848824): realpath statt abspath. Ueber einen Symlink zeigte ein zweiter
+    # Pfad auf dieselbe Datei, bekam aber eine EIGENE Lock-Datei — zwei Importe liefen
+    # gleichzeitig auf derselben DB (gemessen: /dev/shm/a/.reindex.lock vs
+    # /dev/shm/b/.reindex.lock, realpath identisch).
+    #
+    # Die Lock-Datei bleibt nach dem Lauf als 0-Byte-Rest liegen. Sie beim Start zu
+    # entfernen waere ein Race: ein zweiter Prozess oeffnet die alte Datei, wir loeschen
+    # sie, er flockt auf einem verwaisten Inode — zwei Laeufe ohne gemeinsamen Ausschluss.
+    ziel = os.path.realpath(os.path.expanduser(db))
+    return os.path.join(os.path.dirname(ziel), ".reindex.lock")
 
 
 # Kompatibilitaet: externe Aufrufer (Cron, aeltere Tests) lesen den Namen noch.
