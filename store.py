@@ -452,7 +452,7 @@ AND_MAX_TERMS = 5  # ab 6 Termen ist der AND-Pool praktisch immer leer (gemessen
 SPLIT_CHARS = "-_./:"  # Komposita zerlegen: "SearXNG-JSON-API" -> searxng, json, api
 # Schema-Version des skill-Backfills. Bei Aenderung von skill_from_origin hochzaehlen,
 # damit bestehende Stores ihre skill-Spalte einmalig neu berechnen.
-SKILL_BACKFILL_VERSION = "3"
+SKILL_BACKFILL_VERSION = "4"
 # R21-35: eigener Marker fuer die scope-Spalte. Getrennt vom Skill-Backfill, weil beide
 # unabhaengig laufen sollen (ein Skill-Bump darf den Scope-Backfill nicht erneut ausloesen).
 SCOPE_BACKFILL_VERSION = "1"
@@ -618,10 +618,17 @@ def skill_from_origin(origin: str) -> str:
     # 557, ``archive`` 314, ``layouts`` 191). Mit Abschneiden gilt wieder die Regel
     # "hinterstes Segment vor ``references`` ist der Skill".
     segs: list[str] = []
-    for p in parts[1:]:
+    rest = parts[1:]
+    for i, p in enumerate(rest):
         if p in ("references", "scripts", "templates", "assets"):
             break
-        if "." in p:            # Dateiname beendet den Pfad
+        if "." in p:
+            # R26-B15: Ein Punkt heisst nicht automatisch "Dateiname". Bei
+            # ``skills/cat/beta.dotted/SKILL.md`` ist ``beta.dotted`` ein VERZEICHNIS;
+            # bisher brach die Schleife dort ab und der ELTERNORDNER wurde zum Skill
+            # erklaert (gemessen: skill='cat'). Nur das LETZTE Segment ist der Dateiname.
+            if i < len(rest) - 1:
+                segs.append(p)
             break
         segs.append(p)
     if not segs:
@@ -1408,7 +1415,10 @@ class Store:
             # blieb er fuer immer stehen und jeder Start zahlte den integrity_check
             # (Live-DB: 0,8–1,0 s). Ein 0: einer LEBENDEN fremden PID bleibt tabu.
             fremd_tot = wert.startswith("0:") and wert != eigene_pid and not _pid_lebt(wert)
-            if (wert in ("", "1", eigene_pid) or fremd_tot) and not andere:
+            # R26-A9: '1' heisst "Index geprueft". Nach einem Rebuild ist der Stempel
+            # entwertet (self._index_geprueft False) — dann darf der Close nicht wieder
+            # "sauber" schreiben, sonst ueberspringt der naechste Start die Pruefung.
+            if (wert in ("", "1", eigene_pid) or fremd_tot) and not andere and self._index_geprueft:
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('clean_shutdown', '1')")
                 conn.commit()
@@ -2130,6 +2140,19 @@ class Store:
                     "INSERT OR IGNORE INTO entries(created_at, source, origin, scope, skill, "
                     "content, hash) VALUES(?,?,?,?,?,?,?) RETURNING id", werte)
             zeile = cur.fetchone()
+            if zeile is None and (scope or skill):
+                # R26-B8: Ein bekannter Fakt behaelt seine Fassung (kein Reaktivieren —
+                # R15-03 gilt weiter), aber scope/skill/source folgen dem Aufrufer, leere
+                # Werte ueberschreiben nichts. Vorher ignorierte add() den neuen scope
+                # still, waehrend add_many() ihn ueberschrieb (gemessen: zwei Wege, zwei
+                # Ergebnisse). Die Rueckgabe bleibt None ("war schon da").
+                conn.execute(
+                    "UPDATE entries SET "
+                    "scope=CASE WHEN ?<>'' THEN ? ELSE scope END, "
+                    "skill=CASE WHEN ?<>'' THEN ? ELSE skill END, "
+                    "source=CASE WHEN ?<>'' THEN ? ELSE source END "
+                    "WHERE hash=? AND origin=? AND valid_until=''",
+                    (scope, scope, skill, skill, source, source, h, origin))
         except BaseException:
             _brich_schreib_tx_ab(conn, eigene_tx, "fts5_add")
             raise
@@ -2727,6 +2750,18 @@ class Store:
             # checked=False (Sperre/read-only) bleibt das Flag False — sonst friert der
             # Stempel einen ungeprueften Zustand als geprueft ein (R6-3).
             self._index_geprueft = True
+        if rebuilt:
+            # R26-A9: Der Rebuild hat den Rueckindex neu geschrieben. Der Stempel
+            # (.fts-check, schema_version) beschreibt den VORHERIGEN Stand — er darf den
+            # naechsten Start nicht von der Pruefung abhalten (gemessen: Marker '1' +
+            # leerer Index -> Start prueft 0x, Suche still 0 Treffer, last_error None).
+            # Also: Marker auf dirty und diesen Close NICHT stempeln.
+            self._mark_dirty(conn)
+            self._index_geprueft = False
+            # _mark_dirty schreibt bewusst ohne Commit (R22-A3a). Hier ist der Aufruf
+            # aber der letzte Schritt des Rebuilds — ohne Commit rollt das Schliessen der
+            # Verbindung den Marker weg und der alte '1' bleibt stehen (gemessen).
+            _commit()
         # R20-05: Der FTS-Rueckindex ist nur die halbe Antwort. 'integrity-check' sagt
         # nichts ueber die Seitenstruktur der Datei — am 03.12.2026 war query_log
         # seitenweise zerstoert, waehrend dieser Check "ok" meldete und verify.sh gruen
@@ -3180,6 +3215,10 @@ class Store:
         pool_cap = max(limit * 3, 24)
         collected: list[dict[str, Any]] = []
         seen: set[int] = set()
+        # R26-B7: zusaetzlich ueber den TEXT deduplizieren. Derselbe Absatz kann in
+        # MEMORY.md, einer SKILL.md und references/ stehen (UNIQUE gilt pro Origin) — bisher
+        # belegte er drei von vier Kontext-Slots (gemessen: 3 Origins -> 3 Slots).
+        gesehen_text: set[str] = set()
         # Der AND-Pool zuerst: er liefert nur Chunks, die ALLE Frageterme enthalten, und
         # steht damit vor dem OR-Pool. Ab fünf Termen ist er praktisch immer leer (69 % der
         # Bench-Fragen), kostet aber eine zweite MATCH-Query — darum nur bei kurzen Queries.
@@ -3192,6 +3231,10 @@ class Store:
             for row in self._run_match(match, pool_cap, scope, skill, include_superseded):
                 if row["id"] in seen:
                     continue
+                kennung = " ".join(str(row.get("content") or "").split()).lower()
+                if kennung in gesehen_text:
+                    continue
+                gesehen_text.add(kennung)
                 seen.add(row["id"])
                 row["_prio"] = prio
                 collected.append(row)
