@@ -406,26 +406,36 @@ class TestSkill:
         store2.close()
 
     def test_ranking_snapshot_unchanged(self, tmp_path):
-        """Kernbeweis: die skill-Spalte steht nicht im FTS-Index, bm25 bleibt identisch."""
+        """Kernbeweis: die Migration verschiebt die Rangfolge nicht.
+
+        Vorher zwei Indexspalten (content, scope), nachher drei (+ fold mit Gewicht 0.0).
+        Die Gewichte halten den Beitrag der fold-Spalte bei null, aber FTS5 normiert
+        bm25 ueber die Dokumentlaenge ALLER Spalten — content + fold sind fast identisch,
+        also waechst dl und die absoluten Scores driften leicht. Geprueft wird deshalb
+        die Reihenfolge (das ist das Ranking) plus eine enge Score-Toleranz.
+        """
         path = os.path.join(tmp_path, "snapshot.db")
         conn = _alte_db(path)
         query = '"port"* OR "firecrawl"* OR "honcho"*'
 
-        def snapshot(c):
+        def snapshot(c, mit_fold):
+            gewichte = ", 1.0, 1.0, 0.0" if mit_fold else ""
             return [(r[0], round(r[1], 6)) for r in c.execute(
-                "SELECT e.id, bm25(entries_fts) FROM entries_fts JOIN entries e "
+                f"SELECT e.id, bm25(entries_fts{gewichte}) FROM entries_fts JOIN entries e "
                 "ON e.id = entries_fts.rowid WHERE entries_fts MATCH ? "
                 "ORDER BY 2, 1", (query,))]
 
-        vorher = snapshot(conn)
+        vorher = snapshot(conn, False)
         conn.close()
         assert vorher, "Fixture muss Treffer liefern"
 
         store = Store(path)  # Migration laeuft hier
-        nachher = snapshot(store._connect())
+        nachher = snapshot(store._connect(), True)
         store.close()
 
-        assert nachher == vorher  # identische IDs UND identische bm25-Scores
+        assert [i for i, _ in nachher] == [i for i, _ in vorher], "Rangfolge verschoben"
+        for (i_a, s_a), (_, s_b) in zip(vorher, nachher):
+            assert abs(s_a - s_b) < 0.1 * abs(s_a), (i_a, s_a, s_b)
 
     def test_add_many_mit_leerem_content_und_ohne_rows(self, store):
         assert store.add_many([]) == 0

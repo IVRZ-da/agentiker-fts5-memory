@@ -47,6 +47,24 @@ def _wal_inode(db_path: str) -> Optional[int]:
     except OSError:
         return None
 
+
+def _datei_identitaet(db_path: str) -> Optional[tuple[int, int]]:
+    """``(st_dev, st_ino)`` der Datenbankdatei, oder None solange sie fehlt.
+
+    Gegenstueck zu ``_wal_inode`` fuer die HAUPTdatei: der WAL-Inode allein genuegt
+    nicht (R23-N1). Wird die DB-Datei ersetzt (Restore, ``os.replace``) und die
+    ``-wal`` bleibt liegen, ist der WAL-Inode unveraendert — die Verbindung schreibt
+    dann in den geloeschten Inode, waehrend dieselbe WAL ihre Frames auf die NEUE
+    Datei anwendet (gemessen: jeder Treffer doppelt, ``quick_check`` gruen).
+    ``st_dev`` gehoert dazu, damit ein Wechsel ueber Dateisystemgrenzen nicht als
+    "gleiche Inode" durchgeht (Inode-Nummern sind nur je Geraet eindeutig).
+    """
+    try:
+        info = os.stat(db_path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino)
+
 DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".hermes", "fts5_memory", "memory.db")
 
 # Schutz gegen Massenloeschung durch einen Lauf mit falschen Quellen (fremdes
@@ -60,7 +78,8 @@ MIN_BESTAND_FUER_ANTEIL = 20
 
 # Wird in PRAGMA user_version geschrieben, nachdem Schema und Migrationen durch sind.
 # Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
-SCHEMA_VERSION = 4
+# v5 (R23-B4): gefaltete Indexspalte entries.fold, damit ß und ss sich gegenseitig finden.
+SCHEMA_VERSION = 5
 # Sicherung vor Schema-Arbeit (executescript/Migration). Der Praefix landet hinter dem
 # DB-Namen, damit die Cron-Rotation die Dateien mitzaehlt: memory.db.bak-migr-<ts>.
 MIGRATION_BACKUP_PREFIX = ".bak-migr-"
@@ -283,6 +302,11 @@ CREATE TABLE IF NOT EXISTS entries (
   -- Stelle im Dokument. neighbors() sortiert darueber.
   position   INTEGER NOT NULL DEFAULT 0,
   content    TEXT    NOT NULL,
+  -- R23-B4: gefaltete Fassung fuer den Index (ß -> ss). ``content`` bleibt der
+  -- Originaltext; gesucht wird ueber beide Spalten, damit "Strasse" und "Straße"
+  -- sich gegenseitig finden. VIRTUAL statt STORED: keine zweite Textkopie auf der
+  -- Platte (die DB ist 49 MB), berechnet wird nur beim Indizieren.
+  fold       TEXT    GENERATED ALWAYS AS (replace(replace(content, 'ß', 'ss'), 'ẞ', 'SS')) VIRTUAL,
   hash       TEXT    NOT NULL,
   -- Supersession (0.1.21): eine Fassung wird beim Re-Import nicht geloescht, sondern
   -- mit valid_until geschlossen. Leer = gueltig. Der Suchpfad filtert darauf, die
@@ -318,20 +342,24 @@ CREATE TABLE IF NOT EXISTS query_log (
 );
 CREATE INDEX IF NOT EXISTS query_log_created_idx ON query_log(created_at);
 
+-- R23-B4: ``fold`` ist die dritte Indexspalte (ß -> ss). Sie steht bewusst NICHT im
+-- bm25-Gewicht (0.0 in _run_match), damit sich das Ranking nicht verschiebt.
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
   content,
   scope,
+  fold,
   content='entries',
   content_rowid='id',
   tokenize="unicode61 remove_diacritics 2"
 );
 
 CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
-  INSERT INTO entries_fts(rowid, content, scope) VALUES (new.id, new.content, new.scope);
+  INSERT INTO entries_fts(rowid, content, scope, fold)
+    VALUES (new.id, new.content, new.scope, new.fold);
 END;
 CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
-  INSERT INTO entries_fts(entries_fts, rowid, content, scope)
-    VALUES('delete', old.id, old.content, old.scope);
+  INSERT INTO entries_fts(entries_fts, rowid, content, scope, fold)
+    VALUES('delete', old.id, old.content, old.scope, old.fold);
 END;
 """
 
@@ -340,11 +368,35 @@ END;
 # 21.000 Zeilen) den kompletten FTS-Index neu — gemessen 4,3 s gegen < 0,2 s.
 UPDATE_TRIGGER = """
 CREATE TRIGGER entries_au AFTER UPDATE OF content, scope ON entries BEGIN
-  INSERT INTO entries_fts(entries_fts, rowid, content, scope)
-    VALUES('delete', old.id, old.content, old.scope);
-  INSERT INTO entries_fts(rowid, content, scope) VALUES (new.id, new.content, new.scope);
+  INSERT INTO entries_fts(entries_fts, rowid, content, scope, fold)
+    VALUES('delete', old.id, old.content, old.scope, old.fold);
+  INSERT INTO entries_fts(rowid, content, scope, fold)
+    VALUES (new.id, new.content, new.scope, new.fold);
 END;
 """
+
+# FTS-DDL und Insert/Delete-Trigger als Konstanten (R23-B4): SCHEMA enthaelt denselben
+# Text inline (ein einziges executescript), aber _migrate_fold baut die Tabelle auf einer
+# bestehenden DB neu auf und braucht dieselbe Definition. Beide Stellen gehoeren
+# zusammen — tests/test_r24_b4_scharfes_s.py prueft, dass "fold" in allen vorkommt.
+FTS_TABLE_SQL = """CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+  content,
+  scope,
+  fold,
+  content='entries',
+  content_rowid='id',
+  tokenize="unicode61 remove_diacritics 2"
+)"""
+
+INSERT_TRIGGER_SQL = """CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN
+  INSERT INTO entries_fts(rowid, content, scope, fold)
+    VALUES (new.id, new.content, new.scope, new.fold);
+END;"""
+
+DELETE_TRIGGER_SQL = """CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, content, scope, fold)
+    VALUES('delete', old.id, old.content, old.scope, old.fold);
+END;"""
 
 # Nur deutsche und englische Funktions- und Fragewoerter. Fachbegriffe bleiben unangetastet.
 STOPWORDS = {
@@ -570,14 +622,20 @@ def query_terms(query: str) -> list[str]:
 
 
 def _umlaut_variant(token: str) -> str:
-    """Deutsche Umschrift auf die Index-Konvention bringen (ae->a, oe->o, ue->u, ss->s).
+    """Deutsche Umschrift auf die Index-Konvention bringen (ae->a, oe->o, ue->u, ß->ss).
 
     Der FTS5-Index laeuft mit remove_diacritics=2, dort wird "Pläne" zu "plane". Eine
     Frage, die "Plaene" schreibt, wuerde ohne diese Faltung nie treffen. Die Variante wird
     nur ZUSÄTZLICH in die OR-Query gehaengt, nie als Ersatz — dadurch entsteht hoechstens
     etwas Rauschen, nie ein verlorener Treffer.
+
+    R23-B4: ``ss`` -> ``s`` war die falsche Richtung ("strasse" -> "strase", traf nie
+    etwas). Gebraucht wird ß -> ss, denn der Index traegt in ``entries.fold`` die
+    ss-Schreibweise: ``remove_diacritics 2`` faltet ä/ö/ü, aber ß bleibt ß. Wer "Straße"
+    tippt, findet damit auch "Strasse" — und umgekehrt ueber die gefaltete Spalte.
     """
-    out = token.replace("ae", "a").replace("oe", "o").replace("ue", "u").replace("ss", "s")
+    out = (token.replace("ae", "a").replace("oe", "o").replace("ue", "u")
+                .replace("ß", "ss").replace("ẞ", "ss"))
     return out if out != token and len(out) >= MIN_TOKEN else ""
 
 
@@ -946,6 +1004,10 @@ class Store:
         conn = getattr(self._local, "conn", None)
         self._local.conn = None
         self._local.generation = None
+        # R23-N1: Die Datei-Identitaet gehoert zur konkreten Verbindung. Bleibt sie
+        # stehen, gilt die neue Inode als "bekannt", obwohl die naechste Verbindung
+        # wieder auf der aktuellen Datei sitzt — die Pruefung waere dauerhaft blind.
+        self._local.db_ident = None
         self._abmelden(conn)
         # R20-14: Der gemerkte Vorher-Wert gehoert zu DIESER Verbindung. Bleibt er stehen,
         # schreibt der naechste Retry ihn auf die neue Verbindung und verwirft ein extern
@@ -996,6 +1058,37 @@ class Store:
             self._verbindung_verwerfen()
             self._wal_inode_erwartet = None
 
+    def _datei_identitaet_pruefen(self) -> None:
+        """Zeigt die eigene Verbindung noch auf die Datei, die am Pfad liegt?
+
+        R23-N1: ``_wal_besitz_pruefen`` kennt nur den WAL-Inode. Bleibt die ``-wal``
+        beim Ersetzen der Hauptdatei liegen, ist der WAL-Inode unveraendert und die
+        Pruefung schweigt — die Verbindung arbeitet dann auf einer geloeschten Inode
+        (``/proc/self/fd``: "… (deleted)"), und ihre Commits landen in der gemeinsamen
+        WAL, deren Frames auf die NEUE Datei angewendet werden. Gemessen 10.12.2026:
+        jeder Eintrag doppelt in der Suche (2 statt 1), Inhaltstabelle korrekt,
+        ``quick_check`` gruen — also ein Schaden, den keine Integritaetspruefung sieht.
+
+        Verglichen wird ``(st_dev, st_ino)`` der Datei am Pfad mit dem Wert, der beim
+        Aufbau DIESER Verbindung galt. Abweichung heisst: die Datei wurde ersetzt
+        (Restore, ``os.replace``) — die Verbindung wird verworfen und auf der aktuellen
+        Datei neu aufgebaut, bevor geschrieben wird.
+        """
+        if self.db_path == ":memory:":
+            return
+        erwartet = getattr(self._local, "db_ident", None)
+        jetzt = _datei_identitaet(self.db_path)
+        if erwartet is None:
+            # Erste Verbindung, oder die Datei existierte beim Aufbau noch nicht
+            # (Neuanlage): die JETZT liegende Inode ist die Referenz.
+            self._local.db_ident = jetzt
+            return
+        if jetzt != erwartet:
+            logger.warning("fts5_memory: DB-Datei ersetzt (Identitaet %s -> %s) — "
+                           "Verbindungen werden neu aufgebaut", erwartet, jetzt)
+            self._verbindung_verwerfen()
+            self._local.db_ident = None
+
     def _connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if (conn is not None
@@ -1018,6 +1111,11 @@ class Store:
             logger.debug("fts5_memory: geschlossene Verbindung ersetzt (Thread-Wiederverwendung)")
             conn = None
             self._local.conn = None
+        if conn is not None:
+            # R23-N1: Zuerst die Hauptdatei-Identitaet — der WAL-Inode allein ist blind,
+            # wenn die DB ersetzt wird und die -wal liegen bleibt.
+            self._datei_identitaet_pruefen()
+            conn = getattr(self._local, "conn", None)
         if conn is not None:
             # Besitz an der WAL verloren? Die Datei kann unter dem laufenden Prozess
             # verschwinden (Restore, fremder Checkpoint, journal_mode-Wechsel). Ohne
@@ -1074,6 +1172,8 @@ class Store:
             # Der Inode, den DIESE Verbindung kennt. Der naechste _connect() vergleicht
             # ihn; nur so faellt ein Besitzverlust auf, bevor geschrieben wird (R13-01).
             self._wal_inode_erwartet = _wal_inode(self.db_path)
+            # R23-N1: Identitaet der Hauptdatei, auf der DIESE Verbindung sitzt.
+            self._local.db_ident = _datei_identitaet(self.db_path)
         return conn
 
     def _reap_dead_threads(self) -> None:
@@ -1326,8 +1426,11 @@ class Store:
                 "SELECT name FROM sqlite_master WHERE type IN ('table','trigger')")}
             if not all(objekt in namen for objekt in _PFLICHT_OBJEKTE):
                 return False
-            spalten = {row[1] for row in conn.execute("PRAGMA table_info(entries)")}
-            if "skill" not in spalten:
+            # table_xinfo: fold ist eine generierte Spalte und fehlt in table_info.
+            spalten = {row[1] for row in conn.execute("PRAGMA table_xinfo(entries)")}
+            # R23-B4: ohne fold ist der Index nicht ß-fest — als "nicht aktuell" behandeln,
+            # sonst laeuft _migrate auf einer DB mit passender user_version nie.
+            if "skill" not in spalten or "fold" not in spalten:
                 return False
             return not self._has_global_hash_unique(conn)
         except sqlite3.Error:
@@ -1537,6 +1640,9 @@ class Store:
             # DROP scheitert jedes weitere Oeffnen mit "table entries_rebuild already
             # exists" — der Store waere dauerhaft tot.
             conn.execute("DROP TABLE IF EXISTS entries_rebuild")
+            # R23-B4: fold mitnehmen. Der Rebuild laeuft nach _migrate_fold, die Spalte
+            # existiert also — ohne sie passte die Tabelle nicht mehr zur FTS-Tabelle
+            # (drei Spalten) und jeder rebuild/Insert scheiterte mit "no such column".
             conn.execute("""
                 CREATE TABLE entries_rebuild (
                   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1546,6 +1652,8 @@ class Store:
                   scope      TEXT    NOT NULL DEFAULT '',
                   skill      TEXT    NOT NULL DEFAULT '',
                   content    TEXT    NOT NULL,
+                  fold       TEXT    GENERATED ALWAYS AS
+                             (replace(replace(content, 'ß', 'ss'), 'ẞ', 'SS')) VIRTUAL,
                   hash       TEXT    NOT NULL,
                   UNIQUE(hash, origin)
                 )""")
@@ -1560,18 +1668,53 @@ class Store:
             conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_idx   ON entries(scope)")
             conn.execute("CREATE INDEX IF NOT EXISTS entries_skill_idx   ON entries(skill)")
             conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_idx  ON entries(origin)")
-            # Trigger neu setzen (die alten sind mit der Tabelle verschwunden).
-            conn.execute(
-                "CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN "
-                "INSERT INTO entries_fts(rowid, content, scope) "
-                "VALUES (new.id, new.content, new.scope); END")
-            conn.execute(
-                "CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN "
-                "INSERT INTO entries_fts(entries_fts, rowid, content, scope) "
-                "VALUES('delete', old.id, old.content, old.scope); END")
+            # Trigger neu setzen (die alten sind mit der Tabelle verschwunden). R23-B4:
+            # die gemeinsamen Konstanten — sonst referenzieren sie eine Spalte, die die
+            # neue FTS-Tabelle hat, die Trigger aber nicht fuellen.
+            conn.execute(INSERT_TRIGGER_SQL)
+            conn.execute(DELETE_TRIGGER_SQL)
             conn.execute(UPDATE_TRIGGER.strip())
             # FTS neu aufbauen, damit der external-content-Index garantiert zur Tabelle passt.
             conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
+            if started:
+                conn.commit()
+        except Exception:
+            if started:
+                conn.rollback()
+            raise
+        return True
+
+    def _migrate_fold(self, conn: sqlite3.Connection) -> bool:
+        """Ergaenzt die gefaltete Indexspalte (ß -> ss) samt FTS-Neubau (R23-B4).
+
+        SQLite kann einer FTS5-Tabelle keine Spalte hinzufuegen, deshalb wird der Index
+        neu angelegt und aus ``entries`` neu befuellt. Das laeuft in EINER Transaktion:
+        bricht der Lauf mittendrin ab, waere die DB sonst ohne FTS-Tabelle und ohne
+        Trigger zurueck — stiller Totalausfall der Suche (gleiche Klasse wie in
+        ``_migrate_hash_scope``).
+
+        Rueckgabe: True, wenn umgebaut wurde.
+        """
+        # table_xinfo, nicht table_info: VALUES-generierte Spalten (hidden=2) fehlen in
+        # table_info — die Pruefung saehe fold nie und liefe in "duplicate column name".
+        spalten = {row[1] for row in conn.execute("PRAGMA table_xinfo(entries)")}
+        if "fold" in spalten:
+            return False
+        started = not conn.in_transaction
+        if started:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "ALTER TABLE entries ADD COLUMN fold TEXT GENERATED ALWAYS AS "
+                "(replace(replace(content, 'ß', 'ss'), 'ẞ', 'SS')) VIRTUAL")
+            for trigger in ("entries_ai", "entries_ad", "entries_au"):
+                conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            conn.execute("DROP TABLE IF EXISTS entries_fts")
+            conn.execute(FTS_TABLE_SQL)
+            conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')")
+            conn.execute(INSERT_TRIGGER_SQL)
+            conn.execute(DELETE_TRIGGER_SQL)
+            conn.execute(UPDATE_TRIGGER.strip())
             if started:
                 conn.commit()
         except Exception:
@@ -1595,6 +1738,11 @@ class Store:
         braucht_skill = "skill" not in columns
         if braucht_skill:
             conn.execute("ALTER TABLE entries ADD COLUMN skill TEXT NOT NULL DEFAULT ''")
+        # R23-B4: fold ZUERST. Die FTS-Tabelle aus SCHEMA erwartet die Spalte bereits —
+        # jeder rebuild/Insert davor scheitert mit "no such column: T.fold". Der
+        # Tabellen-Rebuild in _migrate_hash_scope nimmt fold mit (siehe dort), weil er
+        # hiernach laeuft.
+        rebuilt_fold = self._migrate_fold(conn)
         rebuilt_scope = self._migrate_hash_scope(conn)
         if braucht_skill:
             backfilled = self._backfill_skill(conn)
@@ -1663,7 +1811,7 @@ class Store:
         # auch der billige Struktur-Check (rank=0) mit 130 ms bei 23.923 Zeilen kein
         # Millisekunden-Vorgang — er taugt nicht als Vorpruefung bei jedem Start.
         # Der taegliche Reindex prueft ohnehin mit rank=1 und rebuildet bei Schaeden.
-        if braucht_skill or rebuilt_scope or not self._stamp_matches():
+        if braucht_skill or rebuilt_scope or rebuilt_fold or not self._stamp_matches():
             befund = self.integrity_check(rebuild_on_failure=True)
             if befund["rebuilt"]:
                 logger.warning("fts5_memory: FTS-Index war inkonsistent (%s) — beim Oeffnen "
@@ -3013,7 +3161,11 @@ class Store:
     def _run_match(self, match: str, limit: int, scope: str = "",
                    skill: str = "", include_superseded: bool = False) -> list[dict[str, Any]]:
         sql = ("SELECT e.id, e.content, e.source, e.origin, e.scope, e.skill, e.created_at, "
-               "       e.valid_until, e.superseded_by, bm25(entries_fts) AS score "
+               "       e.valid_until, e.superseded_by, "
+               # R23-B4: fold ist durchsuchbar, wiegt im Ranking aber 0.0 — sonst
+               # verschiebt die zusaetzliche Spalte das BM25 (gemessen: identische
+               # Scores und Reihenfolge mit 1.0/1.0/0.0 gegen die alte 2-Spalten-Tabelle).
+               "       bm25(entries_fts, 1.0, 1.0, 0.0) AS score "
                "FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid "
                "WHERE entries_fts MATCH ?")
         params: list[Any] = [match]
@@ -3025,11 +3177,13 @@ class Store:
         if skill:
             sql += " AND e.skill = ?"
             params.append(skill)
-        # ORDER BY rank nutzt den vorsortierten Rang-Pfad von FTS5 (identische Reihenfolge
-        # und identische Scores wie ORDER BY bm25(entries_fts), gemessen 25 % schneller:
-        # 6,05 -> 4,51 ms je Query). Der Score wird weiter selektiert, damit Aufrufer ihn
-        # unveraendert bekommen.
-        sql += " ORDER BY rank LIMIT ?"
+        # R23-B4: ORDER BY rank sortiert mit den DEFAULT-Gewichten (jede Spalte 1.0) und
+        # passt damit nicht mehr zum Score: ein Treffer, der NUR ueber die fold-Spalte
+        # kommt, waere im Rang bevorzugt, waehrend sein Score 0-Beitrag zeigt. Deshalb
+        # explizit gewichtet sortieren. Der vorsortierte Rang-Pfad entfaellt damit
+        # (gemessen 4,51 -> 6,05 ms je Query); die Alternative waere ein zweiter
+        # FTS-Index nur fuer die Faltung, also zwei Queries pro Suche.
+        sql += " ORDER BY bm25(entries_fts, 1.0, 1.0, 0.0) LIMIT ?"
         params.append(limit)
         try:
             rows = [dict(r) for r in self._connect().execute(sql, params).fetchall()]

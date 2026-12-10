@@ -15,7 +15,7 @@ import sys
 
 import pytest
 from fts5_memory import DEFAULTS, Fts5MemoryProvider
-from fts5_memory.store import Store
+from fts5_memory.store import SCHEMA_VERSION, Store
 
 PLUGIN = pathlib.Path(__file__).resolve().parent.parent
 HOOK = PLUGIN / ".githooks" / "pre-commit"
@@ -346,21 +346,26 @@ class TestR6UnlesbaresVerzeichnis:
 # --------------------------------------------------------------------- R6-7 / R6-10
 class TestR6VersionUndSymlinks:
     def test_r6_7_user_version_bleibt_bei_neuerer_db(self, tmp_path):
-        """R6-7: executescript setzte den Stempel einer neueren DB auf 3 zurueck."""
+        """R6-7: executescript setzte den Stempel einer neueren DB auf 3 zurueck.
+
+        Die Test-DB bekommt bewusst SCHEMA_VERSION + 1: der Fall heisst "neuere DB",
+        nicht "Version 4".
+        """
         db = str(tmp_path / "neu.db")
         store = Store(db)
         store.add("Fakt ueber Port 4711", origin="/o/a.md")
         store.close()
         roh = sqlite3.connect(db)
-        roh.execute("PRAGMA user_version=4")
+        roh.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
         roh.commit()
         roh.close()
 
         store = Store(db)
-        assert store._db_version() == 4, "neuere Schema-Version wurde ueberschrieben"
+        assert store._db_version() == SCHEMA_VERSION + 1, \
+            "neuere Schema-Version wurde ueberschrieben"
         assert store.search("Port 4711"), "Store blieb unbenutzbar"
         store.close()
-        assert Store(db)._db_version() == 4
+        assert Store(db)._db_version() == SCHEMA_VERSION + 1
 
     def test_r6_7_alt_db_bekommt_den_stempel(self, tmp_path):
         """Die zweite Haelfte: eine vollstaendige Alt-DB (user_version 0) wurde nie
@@ -378,8 +383,8 @@ class TestR6VersionUndSymlinks:
         store.close()
 
         roh = sqlite3.connect(db)
-        assert roh.execute("PRAGMA user_version").fetchone()[0] == 4, \
-            "0.1.21 hat das Schema auf 4 gehoben (valid_until/superseded_by)"
+        assert roh.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION, \
+            "Alte DB ohne Stempel bekam nicht die aktuelle Schema-Version"
         roh.close()
 
     def test_r6_10_symlink_datei_wird_nicht_indiziert(self, tmp_path):

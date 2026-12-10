@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.1.59] — 2026-12-10
+
+**Runde 23, Welle 2: die Datei unter dem Prozess — und das ß im Index.**
+
+- **R23-N1 (P2, gelöst)** `_wal_besitz_pruefen` kannte nur den Inode der `-wal`. Wird die
+  Hauptdatei ersetzt (Restore, `os.replace`) und die WAL bleibt liegen, ist dieser Inode
+  unveraendert: die Verbindung arbeitet auf einer geloeschten Inode (`/proc/self/fd`
+  „… (deleted)") und ihre Commits landen in der gemeinsamen WAL, deren Frames auf die
+  NEUE Datei angewendet werden. Gemessen 10.12.2026: jeder Treffer doppelt in der Suche
+  (2 statt 1) bei korrekter Inhaltstabelle, `quick_check` gruen — ein Schaden, den keine
+  Integritaetspruefung sieht. Neu: `_datei_identitaet()` merkt `(st_dev, st_ino)` je
+  Verbindung, `_datei_identitaet_pruefen()` vergleicht sie in `_connect()` vor dem
+  Schreiben und verwirft die Verbindung bei Abweichung. Kein Fehlalarm im Normalbetrieb
+  (Test), Leser erkennen die Ersetzung ebenfalls.
+- **R23-B4 (P2, gelöst)** Die Faltung lief in die falsche Richtung: `_umlaut_variant`
+  ersetzte `ss` durch `s` („strasse" -> „strase"), waehrend `remove_diacritics 2` ä/ö/ü
+  faltet, ß aber stehen laesst. „Straße" und „Strasse" waren damit getrennte Welten —
+  live gemessen: `straße` 12 Treffer, `strasse` 8. Neu: `entries.fold` als generierte
+  VIRTUAL-Spalte (`replace(content,'ß','ss')`) und dritte FTS-Spalte, Query-Faltung
+  ß -> ss statt ss -> s, `bm25(entries_fts, 1.0, 1.0, 0.0)` und entsprechend gewichtete
+  Sortierung (der Rang-Pfad entfaellt: 6,05 statt 4,51 ms je Query). Der Originaltext
+  bleibt in `content`, „fuss" trifft kein „Fusion" mehr (die alte Variante `fus`*).
+- **Schema 5** mit Migration `_migrate_fold`: `ALTER TABLE ... ADD COLUMN fold`
+  (generierte Spalten fehlen in `PRAGMA table_info`, daher `table_xinfo`), FTS-Tabelle
+  neu aufbauen und `rebuild`, in einer Transaktion; der Tabellen-Rebuild in
+  `_migrate_hash_scope` nimmt fold mit. Bestehende Eintraege werden nachgezogen.
+- **Ranking:** Die zusaetzliche Spalte waechst in die Dokumentlaenge, ueber die FTS5
+  bm25 normiert — die Rangfolge bleibt, die absoluten Scores driften < 10 % (Test
+  `test_ranking_snapshot_unchanged` prueft beides).
+- Tests: `tests/test_r24_n1_datei_identitaet.py` (5), `tests/test_r24_b4_scharfes_s.py`
+  (6, inkl. Migration einer v4-DB). Angepasst: zwei R6-Versionstests (binden jetzt an
+  `SCHEMA_VERSION` statt an die Zahl 4), `test_ranking_snapshot_unchanged`.
+
 ## [0.1.58] — 2026-12-08
 
 **Runde 22, Welle 2: Wer darf die DB „sauber" nennen — und wann ist ein Speicher leer?**

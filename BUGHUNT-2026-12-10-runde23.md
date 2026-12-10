@@ -1,0 +1,130 @@
+# Bug-Hunt Runde 23 — fts5-memory
+
+- Datum: 2026-12-10
+- Objekt: `/home/jo/dev/plugins/fts5_memory` (Werkstatt), Git `46028c2`, VERSION 0.1.58 — identisch
+  mit Live (`~/.hermes/plugins/fts5_memory`, `diff -rq` bis auf `tests/`)
+- Hunt-Session: Scout `4ceea6f7-69f`
+- Baseline: `pytest tests -q --no-cov` → **rc=0, 769 Tests** (R22 dokumentierte 835 — zu klären)
+- Methode: Bestand der 18 offenen R22-Befunde gegen den Code geprüft; Diff-first
+  (`b0c58ad..HEAD`); drei parallele Tiefenanalysen in je eigenem Prozess (Scratch-DBs,
+  Live-DB nur `mode=ro`, Repo unverändert, `git status` leer); 160 Regressionproben;
+  eigene `/proc`-Messung am laufenden Gateway.
+- **Keine Fixes ausgeführt** — dieser Report schlägt vor, er ändert nichts.
+
+## Bilanz
+
+| Severity | Anzahl | Kern |
+|---|---|---|
+| P0 | 0 | — |
+| P1 | 0 | — |
+| P2 | 2 | **N1** lebende RW-Handles auf die ersetzte DB; **B4** ß/ss-Recallloch |
+| P3 | 18 | 14 aus R22 (B3 B6 B7 B8 B9 B10 B11 B12 B13 B14 B15 A9 C2-Test B19) + N2 N3 N4 N5 |
+| INFO | 3 | B16, B18, C3 |
+| **Summe offen** | **23** | |
+
+Die beiden Fixwellen aus Runde 22 halten: **160 Probeläufe, 0× SIGSEGV, 0 fremd committete
+Halbzeilen.** Kein P0/P1 mehr offen — der einzige verbliebene Weg zurück in den Live-Ausfall
+ist N1 (Handles auf die alte Inode) und er verschwindet mit einem Gateway-Neustart.
+
+## 1. P2
+
+### N1 — 17 schreibfähige Handles auf eine seit sechs Tagen ersetzte Datenbank
+
+`store.py:1079` (`_reap_dead_threads`), Mechanik aus 0.1.57 (`close()`-Protokoll)
+
+Der Gateway (PID 975477) hält **18 Handles auf `memory.db.alt-20261204-181810`** (17× `O_RDWR`,
+1× `O_RDONLY`), während `fts5_memory_doctor` nur **2** registrierte Verbindungen meldet. Dazu
+9 Handles auf `memory.db` und 12 auf die WAL. Die Alt-Datei (43 MB) ist damit nicht löschbar;
+`~/.hermes/fts5_memory` belegt 374 MB.
+
+Der aktuelle Code leckt nicht — Gegenprobe im Frischprozess (`n1_fdprobe.py`): 60 Suchen aus
+eigenen Threads → stabil **6 Handles / 2 Verbindungen**, nach `close()` **0**. Die 26 Handles
+sind Altlast aus der Zeit vor dem Close-Protokoll bzw. aus dem Datei-Swap am 04.12:
+`_reap_dead_threads()` schließt nur Verbindungen **beendeter** Threads, und Pool-Threads leben.
+
+Dass über diese Inode geschrieben wurde, belegt `alt-…-wal` mtime **08.12. 10:51** — genau der
+L1-Vorfall. Seitdem nicht mehr.
+
+**Restrisiko:** `_wal_besitz_pruefen` vergleicht nur den WAL-Inode, nicht ob die eigene
+Verbindung noch auf `self.db_path` zeigt. Ein Schreibpfad auf einem Pool-Thread mit alter
+Verbindung landet in der Alt-Datei (stiller Verlust, A5/L1-Klasse).
+**Abhilfe:** Gateway-Neustart (löst Handles und Datei), danach Alt-Backups aufräumen; zusätzlich
+beim `_connect()` `(st_dev, st_ino)` der Datei gegen die der Verbindung prüfen.
+
+### B4 — ß↔ss wird nicht gefaltet (aus R22, jetzt als P2 geführt)
+
+`store.py:580` — `.replace("ss", "s")` läuft in die **falsche Richtung**: „Strasse" erzeugt die
+Variante `strase`, die live **0 Zeilen** trifft. Messung auf der Live-DB: `straße` 11 vs
+`strasse` 5, `schließen` 61 vs `schliessen` 57, `fuß` 3 vs `fuss` 0; 921 Zeilen enthalten ß.
+Für einen deutschsprachigen Korpus ist das ein echter Recall-Verlust (R22 stufte P3, hier P2).
+
+## 2. Neue P3
+
+| Nr | Befund | Datei | Messung |
+|---|---|---|---|
+| N2 | `_DIRTY_STORES` wird nur in `close()` abgemeldet. Ein Store, der ohne `close()` vom GC fällt, lässt seinen Eintrag für die Prozesslaufzeit stehen — der nächste `close()` setzt dann kein `1`, jeder Start prüft (447,7 ms) | store.py:103/1233/3247 | 20/20 Eintrag überlebt, Marker bleibt `0:<pid>` |
+| N3 | Nach `os._exit` bleibt `0:<tote PID>`; `close()` hebt nur die eigene PID auf `1`. Ein danach nur lesender Prozess lässt den Marker dauerhaft stehen — jeder Start zahlt `integrity_check`, ohne dass es je ausheilt | store.py:1269 | 20/20, `reopen_integrity=[1]`, Marker unverändert |
+| N4 | `is_available()` sagt `True` für eine **0-Byte-Datei** (legt dabei Schema + 170 KB WAL an) und für eine **0444-DB**, deren `add()` dann je Aufruf scheitert; der Banner meldet nach einer Suche wieder „aktiv" (R6-4 löscht den Init-Alarm) | __init__.py:1038-1050, store.py:3067 | 0 B → 4096 B + `-wal`/`-shm`; `add` → `attempt to write a readonly database` |
+| N5 | `.reindex.lock` wird nie gelöscht (0 Byte, ohne PID). Absturz ist harmlos (flock), aber: unwritable Datei → jeder Import dauerhaft rc=1; Lock-Identität ist der Pfad, nicht der Inode (Symlink = zweiter Lock, gleichzeitig haltbar) | importer.py:444, fts5_reindex.py:133 | `lock_nur_lesbar` rc=1, `lock_symlink` beide Locks gleichzeitig |
+
+## 3. Bestand aus Runde 22 (Welle 3, unverändert offen)
+
+**store.py:** B7 (Dedupe nur per `id`, 3 Slots für identischen Text) · B8 (`sha1(content.strip())`
+ohne NFC/Collapse; `add()` ignoriert neuen scope, `add_many()` überschreibt) · B15 (Pfadsegment
+mit `.` → falsche Skill-Attribution statt leer) · C2 (Code korrekt, **Testlücke**: Mutant
+`ORDER BY rank DESC` überlebt alle 769 Tests) · A9 (`integrity_check(rebuild=True)` entwertet
+den Marker nicht → kaputter Index mit Marker `1` wird nie geprüft) · C3 (INFO, 3 Zeilen mit
+punktierter Sekunde, Ursache `_lauf_stempel` → `created_at`).
+
+**Provider/Werkzeuge:** B3 (`write_config_fields` erreicht den laufenden Provider nicht) ·
+B6 (`prefetchTokens` ≤ 22 → `""`, Grenze exakt 23) · B16 (Prompt zählt 29204 statt 27020
+suchbare) · B18 (Treffer mitten im Token abgeschnitten) · B12 (readOnly+queryLog still,
+`miss_report` nennt falschen Grund) · B9 (cp1252 als latin-1 → 0x80/0x84) · B10 (`--apply` Exit 0
+nur im Kettenenden-Fall) · B11 (`gate_messung` Exit 1 + Traceback statt 2) · B13 (`--limit -5`
+unbegrenzt, `--days -1` falsch beschriftet) · B14 (`konflikt_inventur` Exit 1 statt 2) ·
+B19 (README `minScore` als absoluter bm25-Cutoff).
+
+Details je Befund mit Datei:Zeile und Repro: `~/.hermes/cache/scratch/r23/sA/findings.md`
+(zuletzt Teil A und B: `sB/findings.md`).
+
+## 4. Widerlegt / bestätigt
+
+**Bestätigt (Regression):** `p8c_ein_close` 20/20 exit 0 ohne SIGSEGV, Suchthread unversehrt ·
+`p4_fremde_tx` 2×20/20 ohne persistierte Halbzeile, Owner-Rollback ok · `prefetch` parallel zu
+`close()` 20/20 · `doppel_close` + Weiterbenutzung 20/20 · zwei Stores/Threads: Registry hebt
+erst beim letzten Close auf (20/20).
+
+**Widerlegt:** „Der Store leckt Handles pro Turn" — 60 Threads → 6 Handles, `close()` → 0.
+**Widerlegt:** „`.reindex.lock` blockiert nach einem Absturz" — flock fällt mit dem Prozess,
+die Live-Datei hält niemand.
+
+**Vertragsdetail:** Nach `close()` ist die alte eigene Verbindung tot; ein Owner-`ROLLBACK`
+scheitert dann mit `ProgrammingError` (kein Datenverlust). Der Docstring „danach weiter
+benutzbar" gilt nur über eine neue Verbindung.
+
+## 5. Fixwellen (Vorschlag, keine Freigabe erteilt)
+
+1. **Welle 1 — Betrieb (kein Code):** Gateway neu starten (löst N1, gibt 43 MB frei), danach
+   `~/.hermes/fts5_memory` aufräumen (5 Alt-Backups + verwaiste `-shm`/`-wal`-Reste, ~374 MB).
+   Eine Rückholaktion für verwaiste Handles gibt es bewusst nicht.
+2. **Welle 2 — P2-Mechanik:** N1-Härtung: beim `_connect()` `(st_dev, st_ino)` der Datei gegen
+   die der Verbindung prüfen (nicht nur den WAL-Inode) → eine ersetzte DB wird erkannt, bevor
+   geschrieben wird. B4 (ß-Faltung) als eigener Plan mit Migration (R22-Entscheidung bleibt).
+3. **Welle 3 — Marker-Randfälle:** N2 (`weakref.finalize` statt nur `close()`), N3 (Marker an
+   `pid:startzeit` binden und beim Öffnen aufheben), N4 (0-Byte- und Schreibtest),
+   N5 (Lock mit PID-Inhalt, Datei beim Start löschen, Inode statt Pfad).
+4. **Welle 4 — Werkzeuge/Doku/Tests:** B10–B14, B19, B3, B6, B12, B16, B18, B7/B8/B15, A9,
+   C2-Regressionstest (> `pool_cap` Treffer), C3-Normalisierung.
+
+## 6. Reproduktion
+
+| Was | Ort |
+|---|---|
+| Bestand (18 R22-Befunde + Status) | `~/.hermes/cache/scratch/r23/offen.md` |
+| Regression 0.1.56–0.1.58 | `~/.hermes/cache/scratch/r23/regression.md` |
+| Eigene Proben (N1–N5) | `~/.hermes/cache/scratch/r23/proben.md` |
+| Analyse A (store.py, 7 Befunde) | `~/.hermes/cache/scratch/r23/sA/findings.md`, `probe.py`, `mutroot/` |
+| Analyse B (Provider/Tools, 11 Befunde) | `~/.hermes/cache/scratch/r23/sB/findings.md`, `probe1-3.py` |
+| Analyse C (Regression, 4 neue) | `~/.hermes/cache/scratch/r23/sC/proben.md`, `runner.py`, `crashtest.py` |
+| fd-Probe | `~/.hermes/cache/scratch/r23/n1_fdprobe.py` |
+| Baseline-Log | `~/.hermes/cache/scratch/r23/baseline.log` |
