@@ -193,6 +193,31 @@ Alle sechs Befunde vorher gegen 0.1.59 nachgemessen (`scratch/r25/welle3_repro.m
   `test_r25_close.py` (2). Suite **798 grün**. Live-Anker: `is_available()` True ohne
   Dateiänderung, `user_version` 5.
 
-### Noch offen
+### Welle 4 (0.1.61) — erledigt 2026-12-10, Commit `c963f1b`, Tag `v0.1.61`
 
-- **Welle 4:** Werkzeuge/Doku/Tests (B3, B6–B19, A9, C2, C3) wie in Abschnitt 5.
+Vorher alle 15 Befunde gegen 0.1.60 nachgemessen (`scratch/r26/welle4_repro.md`). Dabei zwei
+Korrekturen am Bild: B6 lag am Fallback (`rest > 60`), nicht an der Grenze 23 — bei freiem
+Snippet genügte schon `prefetchTokens=21`; und C2 ließ sich als Mutant sauber belegen
+(`ORDER BY bm25(...) DESC` überlebte alle 798 Tests).
+
+- **B7** `search()` dedupliziert zusätzlich über den normalisierten Text (3 Origins → 1 Slot).
+- **B8** `add()` zieht scope/skill/source nach wie `add_many()`, ohne die Fassung zu
+  reaktivieren. Die Hash-Normalisierung ist **bewusst offen**: sie ändert jeden bestehenden
+  Hash und würde ohne Migration den Bestand beim nächsten Import verdoppeln.
+- **B15** `skill_from_origin` liest ein Punkt-Segment als Verzeichnis; Backfill-Version 4.
+- **A9** `integrity_check(rebuild=True)` markiert dirty (mit Commit) und stempelt den Close
+  nicht; `close()` schreibt `1` nur noch bei `_index_geprueft`.
+- **C2** Regressionstest mit 60 Treffern — der DESC-Mutant stirbt jetzt.
+- **B3/B6/B12/B16/B18** Provider: Config wirkt auf die Instanz, Fallback ab 8 Zeichen,
+  Wortgrenze, `valid` statt `entries`, kein stilles queryLog bei readOnly.
+- **B9/B10/B11/B14** Werkzeuge: cp1252, Exit 1 bei offenen Kettenenden, Exit 2 bei fehlender
+  DB. **B13 gegenstandslos** (`tools/miss_report.py` existiert nicht mehr).
+- **B19/C3** README (`minScore` relativ), `created_at` ohne Lauf-Stempel-Suffix.
+- Tests: 22 neue; `test_provider`/`test_hunt_r5` an den neuen Text angepasst. Hook grün
+  (Coverage-Gate 90 % musste mit den Happy-Path-Tests der Werkzeuge gehalten werden).
+- Live: `start+Backfill 1,60 s`, `entries 29.438 / valid 27.076`, `last_error None`,
+  Prompt „27076 suchbare Eintraege", `is_available` True.
+
+### Offen
+
+Nichts aus Runde 23. `B8` (Hash-Normalisierung) bleibt als eigenes Vorhaben mit Migration.
