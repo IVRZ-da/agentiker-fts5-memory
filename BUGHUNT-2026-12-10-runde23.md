@@ -128,3 +128,49 @@ benutzbar" gilt nur über eine neue Verbindung.
 | Analyse C (Regression, 4 neue) | `~/.hermes/cache/scratch/r23/sC/proben.md`, `runner.py`, `crashtest.py` |
 | fd-Probe | `~/.hermes/cache/scratch/r23/n1_fdprobe.py` |
 | Baseline-Log | `~/.hermes/cache/scratch/r23/baseline.log` |
+
+## 7. Umsetzung
+
+### Welle 1 (N1, betrieblich) — erledigt 2026-12-10
+
+- Gateway-Neustart: keine Handles mehr auf `memory.db.alt-20261204-181810` (vorher 18);
+  der Prozess hält nur noch die Live-Datei (10× db, 8× wal, 1× shm).
+- `~/.hermes/fts5_memory` aufgeräumt: **373 MB → 134 MB**. Entfernt: die ersetzte
+  `alt-20261204`, `bak-migr-20261201`, `bak-pre-v9`, `bak-r20-repair`, beide `bak-relink`,
+  alle verwaisten `-shm`/`-wal`-Reste und der tote `.reindex.lock`. Geblieben sind die zwei
+  neuesten Tagesbackups (Rotation `bak-2*`, keep=2) plus die Migrationssicherung.
+
+### Welle 2 (0.1.59) — erledigt 2026-12-10, Commit `aa02894`, Tag `v0.1.59`
+
+- **N1 gehärtet.** Repro ergab ein anderes Bild als hier vermutet: kein stiller Totalverlust,
+  aber die Verbindung sitzt nach einem Datei-Swap nachweislich auf einer `(deleted)`-Inode,
+  und weil die `-wal` überlebt, treffen ihre Frames die NEUE Datei — gemessen jeder Treffer
+  doppelt (2 statt 1), `quick_check` grün. Neu: `_datei_identitaet()` merkt `(st_dev, st_ino)`
+  je Verbindung, `_datei_identitaet_pruefen()` prüft sie in `_connect()` vor dem Schreiben.
+  Die WAL-Inode-Prüfung bleibt als erste Linie; sie fängt die Fälle ab, in denen sich auch
+  die WAL ändert (v2/v3 der Probe).
+- **B4 gelöst.** `entries.fold` als generierte VIRTUAL-Spalte (`replace(content,'ß','ss')`)
+  und dritte FTS-Spalte, Query-Faltung ß→ss statt ss→s, `bm25(entries_fts, 1.0, 1.0, 0.0)`
+  mit entsprechend gewichteter Sortierung. `content` bleibt originaltreu. Schema 5 mit
+  `_migrate_fold` (ALTER, FTS-Neubau, `rebuild`, eine Transaktion); der Tabellen-Rebuild in
+  `_migrate_hash_scope` nimmt fold mit.
+- **Ranking:** die zusätzliche Spalte wächst in die Dokumentlänge, über die FTS5 bm25
+  normiert — Rangfolge unverändert, Scores driften < 10 % (`test_ranking_snapshot_unchanged`
+  prüft beides). `ORDER BY rank` musste der gewichteten Sortierung weichen (6,05 statt
+  4,51 ms je Query).
+- **Live** (Migration in einem Frischprozess, weil der Gateway den alten Modulstand hielt):
+  `user_version` 5, 29.327 Einträge, `integrity_check ok`, `strasse` 8 → **17**,
+  `fuss` 1 → **4**, `schliessen` 37 → **50**.
+- Tests: `test_r24_n1_datei_identitaet.py` (5), `test_r24_b4_scharfes_s.py` (6, inkl.
+  Migration einer v4-DB). Suite **780 grün**. Angepasst: zwei R6-Versionstests (binden an
+  `SCHEMA_VERSION` statt an die Zahl 4), `test_ranking_snapshot_unchanged`.
+- Scout-Session `4ceea6f7-69f`: `8fc13fcf` (N1) und `e9ae1c26` (B4) auf `fixed` gesetzt.
+
+### Noch offen
+
+- **Welle 3 (6 Befunde):** `15afe93b` (`_DIRTY_STORES`-Leiche bei GC), `506b69b2`
+  (`clean_shutdown` bleibt `0:<tote PID>`), `ed4742d8` + `211954ce` (`is_available()` meldet
+  nicht beschreibbare DB als verfügbar, hat Schreibnebenwirkungen), `00848824`
+  (`.reindex.lock`: Rest, unwritable Lock, Pfad- statt Inode-Identität), `50ebce8c`
+  (`close()` 300 ms bei fremder Sperre, INFO).
+- **Welle 4:** Werkzeuge/Doku/Tests (B3, B6–B19, A9, C2, C3) wie in Abschnitt 5.
