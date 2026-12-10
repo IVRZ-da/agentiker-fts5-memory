@@ -1163,12 +1163,47 @@ def test_forget_content_findet_whitespace_variante(tmp_path):
     assert n == 1, "die alte Fassung muss verschwinden"
 
 
-def test_forget_content_loescht_bei_mehrdeutigkeit_nicht(tmp_path):
-    """Zwei normalisiert gleiche Kandidaten: keine Wahl raten."""
+def test_forget_content_loescht_alle_fassungen(tmp_path):
+    """R27-B8: Mit normalisiertem Hash trifft forget_content jede Fassung.
+
+    Vorher verfehlte eine Whitespace-Variante den Hash (Rueckgabe 0) und der alte Fakt
+    blieb stehen — das war ein Fehler, keine Vorsicht (der Test pruefte den Hash-Miss).
+    Wer nur EINEN Origin entfernen will, uebergibt ihn; ``on_memory_write`` tut das.
+    """
     db = os.path.join(str(tmp_path), "m.db")
     st = Store(db)
-    st.add("Fakt mit   zwei Leerzeichen", source="memory", origin="memory-tool")
-    st.add("Fakt mit zwei  Leerzeichen", source="memory", origin="memory-tool")
-    n = st.forget_content("Fakt mit zwei Leerzeichen", origin="memory-tool")
+    st.add("Fakt mit zwei Leerzeichen", source="memory", origin="origin-a")
+    st.add("Fakt mit zwei Leerzeichen", source="memory", origin="origin-b")
+    n = st.forget_content("Fakt mit zwei Leerzeichen")
+    rest = st._connect().execute(
+        "SELECT count(*) FROM entries WHERE content LIKE 'Fakt mit zwei%'").fetchone()[0]
     st.close()
-    assert n == 0, "bei zwei Kandidaten wird nicht geloescht"
+    assert n == 2
+    assert rest == 0
+
+
+def test_forget_content_mit_origin_laesst_fremde_quelle_stehen(tmp_path):
+    """Der Origin-Filter schuetzt den Datei-Import (Vertrag von on_memory_write)."""
+    db = os.path.join(str(tmp_path), "o.db")
+    st = Store(db)
+    st.add("Fakt mit zwei Leerzeichen", source="memory", origin="memory-tool")
+    st.add("Fakt mit zwei Leerzeichen", source="skill", origin="skills/x/SKILL.md")
+    n = st.forget_content("Fakt mit zwei Leerzeichen", origin="memory-tool")
+    rest = st._connect().execute(
+        "SELECT origin FROM entries WHERE content LIKE 'Fakt mit zwei%'").fetchall()
+    st.close()
+    assert n == 1
+    assert [r[0] for r in rest] == ["skills/x/SKILL.md"]
+
+
+def test_whitespace_varianten_sind_ein_fakt(tmp_path):
+    """R27-B8: Der frueher mehrdeutige Fall ist jetzt genau ein Eintrag."""
+    db = os.path.join(str(tmp_path), "w.db")
+    st = Store(db)
+    st.add("Fakt mit   zwei Leerzeichen", source="memory", origin="memory-tool")
+    zweiter = st.add("Fakt mit zwei  Leerzeichen", source="memory", origin="memory-tool")
+    zeilen = st._connect().execute(
+        "SELECT count(*) FROM entries WHERE valid_until=''").fetchone()[0]
+    st.close()
+    assert zweiter is None
+    assert zeilen == 1

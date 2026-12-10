@@ -13,6 +13,7 @@ import os
 import sqlite3
 import threading
 import time
+import unicodedata
 import weakref
 from typing import Any, Iterable, Optional
 from urllib.request import pathname2url
@@ -456,6 +457,9 @@ SKILL_BACKFILL_VERSION = "4"
 # R21-35: eigener Marker fuer die scope-Spalte. Getrennt vom Skill-Backfill, weil beide
 # unabhaengig laufen sollen (ein Skill-Bump darf den Scope-Backfill nicht erneut ausloesen).
 SCOPE_BACKFILL_VERSION = "1"
+# R27-B8: eigener Marker fuer die Hash-Normalisierung (NFC + Whitespace). Getrennt von den
+# Backfills, weil sie die Zeilen-Identitaet aendert und genau einmal laufen darf.
+HASH_NORM_VERSION = "1"
 
 # OperationalError-Meldungen, die auf einen kaputten MATCH-Ausdruck hindeuten. Sie sind
 # erwartbar (der Aufrufer probiert eine zweite Variante) und duerfen kein Alarm sein.
@@ -474,7 +478,15 @@ _QUERY_ERROR_HINTS = (
 
 
 def _norm_hash(content: str) -> str:
-    return hashlib.sha1(content.strip().encode("utf-8")).hexdigest()
+    """Hash des Inhalts fuer die Idempotenz — normalisiert (R27-B8).
+
+    Vorher nur ``content.strip()``: derselbe Fakt mit zwei Leerzeichen oder in NFD-Form galt
+    als neu (gemessen: 3 Varianten -> 3 ids, 3 Slots). Jetzt Unicode-NFC und jede
+    Whitespace-Folge auf ein Leerzeichen. Bestehende Stores bringt ``_migrate_hash_norm``
+    einmalig auf diese Form (Marker ``hash_norm_version``).
+    """
+    text = unicodedata.normalize("NFC", content or "")
+    return hashlib.sha1(" ".join(text.split()).encode("utf-8")).hexdigest()
 
 
 def _norm_pfad(pfad: str, basis: str = "") -> str:
@@ -1664,6 +1676,71 @@ class Store:
                 return True
         return False
 
+    def _migrate_hash_norm(self, conn: sqlite3.Connection) -> int:
+        """Hashe auf die normalisierte Form bringen — R27-B8.
+
+        Laeuft genau einmal (Marker ``hash_norm_version``). Zwei Zeilen mit demselben
+        Origin koennen sich NUR in Leerzeichen oder Unicode-Form unterscheiden; nach der
+        Normalisierung tragen sie denselben ``(hash, origin)`` und die UNIQUE-Constraint
+        liesse den zweiten UPDATE platzen. Deshalb:
+
+        1. alle Hashes auf eine eindeutige Zwischenform (``tmp-migr-<id>``),
+        2. Gruppen aus dem Speicher bilden (Original-Hash gemerkt),
+        3. pro Gruppe gewinnt die gueltige Zeile (sonst die kleinste id); die Verlierer
+           werden geschlossen und behalten ihren ALTEN Hash,
+        4. erst danach die Ziel-Hashes schreiben.
+
+        Rueckgabe: Zahl der geschlossenen Dubletten.
+        """
+        spalten = {row[1] for row in conn.execute("PRAGMA table_info(entries)")}
+        if not {"id", "hash", "origin", "content"}.issubset(spalten):
+            return 0
+        # Sehr alte Stores (vor valid_until/superseded_by) laufen hier durch, bevor die
+        # Spalten-Migration greift — dann gibt es nichts zu schliessen, nur zu rehashen.
+        hat_valid = "valid_until" in spalten
+        hat_super = "superseded_by" in spalten
+        zeilen = conn.execute(
+            "SELECT id, hash, origin, content, "
+            + ("valid_until" if hat_valid else "''") + " FROM entries").fetchall()
+        if not zeilen:
+            return 0
+        gruppen: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        alt = {}
+        for id_, hash_, origin, content, valid in zeilen:
+            id_ = int(id_)
+            alt[id_] = str(hash_ or "")
+            gruppen.setdefault((_norm_hash(content or ""), str(origin or "")), []).append(
+                (id_, str(valid or "")))
+        stempel = time.strftime("%Y-%m-%dT%H:%M:%S")
+        ziel: dict[int, str] = {}
+        geschlossen = 0
+        for (hash_neu, _origin), mitglieder in gruppen.items():
+            if len(mitglieder) == 1:
+                ziel[mitglieder[0][0]] = hash_neu
+                continue
+            offen = [m for m in mitglieder if not m[1]]
+            gewinner = min(offen or mitglieder)[0]
+            for id_, valid in mitglieder:
+                if id_ == gewinner:
+                    ziel[id_] = hash_neu
+                    continue
+                ziel[id_] = alt[id_]      # Verlierer behaelt seinen Hash (nicht suchbar)
+                if not valid and hat_valid:
+                    if hat_super:
+                        conn.execute(
+                            "UPDATE entries SET valid_until=?, superseded_by=? "
+                            "WHERE id=? AND valid_until=''", (stempel, gewinner, id_))
+                    else:
+                        conn.execute(
+                            "UPDATE entries SET valid_until=? WHERE id=? AND valid_until=''",
+                            (stempel, id_))
+                    geschlossen += 1
+        # Zwischenform gegen die UNIQUE(hash, origin)-Kollision, dann die Ziele setzen.
+        conn.execute("UPDATE entries SET hash = 'tmp-migr-' || id")
+        conn.executemany("UPDATE entries SET hash=? WHERE id=?",
+                         [(h, i) for i, h in ziel.items()])
+        return geschlossen
+
     def _migrate_hash_scope(self, conn: sqlite3.Connection) -> bool:
         """Loest UNIQUE(hash) durch UNIQUE(hash, origin) ab.
 
@@ -1817,6 +1894,17 @@ class Store:
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('scope_backfill_version', ?)",
                 (SCOPE_BACKFILL_VERSION,))
+        # R27-B8: Hashes auf die normalisierte Form bringen. Eigener Marker, weil die
+        # Migration die Zeilen-Identitaet aendert (Duplikate werden geschlossen) und genau
+        # einmal laufen darf. Laeuft NACH den Backfills: deren UPDATEs arbeiten mit ids,
+        # nicht mit Hashes.
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='hash_norm_version'").fetchone()
+        if row is None or str(row[0]) != HASH_NORM_VERSION:
+            self._migrate_hash_norm(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('hash_norm_version', ?)",
+                (HASH_NORM_VERSION,))
         # origin-Index: der Importer fragt je Quelldatei die vorhandenen Hashes ab. Ohne
         # Index ist das ein Full Table Scan pro Datei (1.891 x 21.000 Zeilen = 15 s).
         conn.execute("CREATE INDEX IF NOT EXISTS entries_origin_idx ON entries(origin)")

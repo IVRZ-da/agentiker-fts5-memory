@@ -19,13 +19,18 @@ from typing import Any, Optional
 from urllib.request import pathname2url
 
 try:  # als Paket geladen (Hermes)
-    from .store import DEFAULT_DB, Store, query_terms
+    from .store import DEFAULT_DB, Store, build_match_query, query_terms
 except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter Import)
-    from store import DEFAULT_DB, Store, query_terms  # type: ignore
+    from store import (  # type: ignore
+        DEFAULT_DB,
+        Store,
+        build_match_query,
+        query_terms,
+    )
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.61"
+PLUGIN_VERSION = "0.1.62"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -1760,6 +1765,15 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                         return json.dumps({"results": [], "hint": hinweis},
                                           ensure_ascii=False)
                     query = sauber
+                # R27-B17: 'C++' oder 'R' bestehen nur aus Termen unter MIN_TOKEN; der
+                # MATCH-Ausdruck bleibt leer und die Antwort lautete "kein Treffer",
+                # obwohl nie gesucht wurde. Eigener Hinweis statt falscher Auskunft.
+                if not build_match_query(query):
+                    return json.dumps(
+                        {"results": [],
+                         "hint": "keine suchbaren Begriffe — Terme brauchen mindestens "
+                                 "2 Zeichen (Symbole wie 'C++' fallen weg)"},
+                        ensure_ascii=False)
                 # Obergrenze: ohne sie zieht limit=100000 den ganzen Index in den Kontext
                 # (gemessen: 300 Eintraege -> 41.715 Zeichen, Default-Budget ist 6000).
                 standard_limit = int(self._settings.get("maxHits", 4) or 4)

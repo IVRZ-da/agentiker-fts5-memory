@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.1.62] — 2026-12-10
+
+**Runde 23, Restarbeiten: B8 zu Ende (Hash-Normalisierung mit Migration), B17, C1.**
+
+- **R27-B8 (P3, jetzt vollständig)** `_norm_hash` normalisiert den Inhalt (Unicode-NFC +
+  jede Whitespace-Folge auf ein Leerzeichen). Damit findet `add()` denselben Fakt auch bei
+  doppelten Leerzeichen oder NFD-Form wieder — vorher entstand ein zweiter Eintrag
+  (gemessen: 3 Varianten → 3 ids, 3 Slots).
+  Die Migration `_migrate_hash_norm` (Marker `hash_norm_version`) bringt bestehende Stores
+  auf die neue Form und **führt echte Dubletten zusammen**: pro `(hash, origin)` gewinnt die
+  gültige Zeile (sonst die kleinste id), die übrigen werden geschlossen und behalten ihren
+  alten Hash. Über eine Zwischenform (`tmp-migr-<id>`) kann der Rehash nicht an
+  `UNIQUE(hash, origin)` scheitern. Die Migration ist spalten-defensiv (sehr alte Stores
+  ohne `valid_until`) und idempotent.
+  Verhaltenswechsel, der dazugehört: `forget_content()` ohne `origin` löscht jetzt **alle**
+  Fassungen eines Fakts (vorher verfehlte eine Whitespace-Variante den Hash und der alte
+  Eintrag blieb stehen). `on_memory_write` übergibt seinen Origin und bleibt geschützt.
+- **R27-B17 (INFO, gelöst)** Eine Anfrage aus lauter Ein-Zeichen-Termen (`C++`, `C,C`) ergab
+  einen leeren MATCH-Ausdruck und die Antwort „kein Treffer", obwohl nie gesucht wurde.
+  Jetzt: `"hint": "keine suchbaren Begriffe — Terme brauchen mindestens 2 Zeichen"`.
+- **R27-C1 (kein Bug)** Die Marker-Kombination `skill=2 / scope=1` in den Tagesbackups vom
+  09./10.12. stammt aus den Reparaturtagen (Marker zweimal manuell zurückgesetzt), nicht aus
+  einem Release. Live ist marker-konform (`skill=4, scope=1, hash_norm=1`). Befund als
+  `false_positive` geschlossen; Messung in `scratch/r27/c1_befund.md`.
+- Tests: `test_r27_hash_migration.py` (4), `test_r27_tool_hints.py` (4); `test_store`
+  (`forget_content`, Whitespace-Fakt) an das neue Verhalten angepasst. Volle Suite grün.
+
 ## [0.1.61] — 2026-12-10
 
 **Runde 23, Welle 4: was der Speicher sucht, zaehlt und ausgibt.**
