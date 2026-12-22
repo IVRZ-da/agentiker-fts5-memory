@@ -63,6 +63,31 @@ memory:
 
 Environment overrides: `FTS5_MEMORY_DB`, `FTS5_MEMORY_TOKENS`, `FTS5_MEMORY_MAX_HITS`.
 
+### Profiles and profile isolation
+
+Hermes gives every profile its own home (`~/.hermes/profiles/<name>/`) and its own
+`config.yaml`; memory is meant to be per profile. This plugin ships with
+`profileIsolation: false` by default: all profiles keep writing to the one shared store
+(`dbPath`, default `~/.hermes/fts5_memory/memory.db`), so a search in one profile can
+return facts and skills recorded under another profile. The default is deliberate —
+`importer.py` and `~/.hermes/scripts/fts5_reindex.py` only know the default path, so a
+freshly isolated profile database starts empty until it is indexed.
+
+```yaml
+memory:
+  fts5Memory:
+    profileIsolation: true   # default false: shared store across profiles
+```
+
+With isolation on, each non-default profile binds to
+`<hermes_home>/fts5_memory/memory.db` (the default `~/.hermes` home keeps the historical
+path); `on_profile_created` / `on_profile_renamed` create and move that directory, and
+`backup_paths` reports the active profile file. Point `importer.py` /
+`fts5_reindex.py` at each profile's database (for example
+`FTS5_MEMORY_DB=~/.hermes/profiles/<name>/fts5_memory/memory.db`) so the index is
+filled. When a session for a non-default profile starts without isolation, the plugin
+logs a warning naming the shared store file and the profile path it would otherwise use.
+
 ### Query normalisation
 
 The core prepends system blocks to the user's question: cron assignments, background-process

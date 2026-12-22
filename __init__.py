@@ -1067,6 +1067,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         self._agent_context = "primary"
         self._turns = 0
         self._last_hits = 0
+        # Profil-Home, fuer das die "gemeinsame DB ohne profileIsolation"-Warnung schon lief
+        self._isolation_warned_for = ""
 
     # ------------------------------------------------------------ ABC-Vertrag
     @property
@@ -1335,6 +1337,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         """
         try:
             if not self._settings.get("profileIsolation"):
+                self._warn_shared_profile(hermes_home)
                 return
             ziel = _profile_db_path(str(hermes_home or ""))
             if not ziel:
@@ -1355,6 +1358,33 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 self._store = None
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory _bind_profile: %s", exc)
+
+    def _warn_shared_profile(self, hermes_home: Any) -> None:
+        """Warnt einmal pro Profil-Home, wenn ein Nicht-Default-Profil auf die gemeinsame DB zeigt.
+
+        Ohne ``profileIsolation: true`` landen alle Profile in derselben Store-Datei —
+        sonst still, der Nutzer sieht nur die Skills fremder Profile in seinen Treffern.
+        """
+        basis = str(hermes_home or "").strip()
+        if not basis:
+            return
+        basis_abs = os.path.abspath(os.path.expanduser(basis))
+        default_home = os.path.dirname(os.path.dirname(
+            os.path.abspath(os.path.expanduser(DEFAULT_DB))))
+        if basis_abs == default_home or basis_abs == self._isolation_warned_for:
+            return
+        ziel = _profile_db_path(basis_abs)
+        if not ziel or os.path.abspath(ziel) == os.path.abspath(os.path.expanduser(DEFAULT_DB)):
+            return
+        self._isolation_warned_for = basis_abs
+        aktuell = os.path.abspath(os.path.expanduser(
+            str(self._settings.get("dbPath") or DEFAULT_DB)))
+        logger.warning(
+            "fts5_memory: Profil-Home %s nutzt ohne profileIsolation die gemeinsame "
+            "Store-Datei %s (alle Profile teilen Index und Skills). Fuer Trennung "
+            "memory.fts5Memory.profileIsolation=true setzen und importer.py/"
+            "fts5_reindex.py auf den Profil-Pfad %s richten.",
+            basis_abs, aktuell, ziel)
 
     def on_profile_created(self, profile_name: str, hermes_home: str) -> None:
         """Verzeichnis fuer die Store-Datei des neuen Profils anlegen (nur mit Isolation)."""
