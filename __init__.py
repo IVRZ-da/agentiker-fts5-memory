@@ -15,6 +15,8 @@ import os
 import re
 import sqlite3
 import threading
+import time
+import uuid
 from typing import Any, Optional
 from urllib.request import pathname2url
 
@@ -821,6 +823,171 @@ def _hermes_home() -> str:
     return os.path.abspath(os.path.dirname(os.path.dirname(DEFAULT_DB)))
 
 
+# ------------------------------------------------------ write_approval-Gate
+# memory.write_approval gilt im Host fuer das Built-in memory-Tool. Die
+# Provider-Werkzeuge (add/forget) und die Auto-Writes der Hooks laufen dort vorbei
+# (tools/memory_tool.py gated nur den eigenen Store). Hier bekommen sie denselben
+# Gate: erlauben, ablehnen, oder in ein eigenes Pending stagen.
+#
+# Eigenes Pending-Unterverzeichnis statt <HERMES_HOME>/pending/memory: /memory
+# approve spielt ausschliesslich die Built-in-Aktionen (add/replace/remove/batch
+# auf MEMORY.md/USER.md) ab — ein FTS5-Datensatz wuerde dort nie angewendet.
+
+PENDING_DIRNAME = "fts5_memory"
+PENDING_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def _pending_dir() -> str:
+    """Ablage fuer wartende fts5-Schreibvorgaenge: <HERMES_HOME>/pending/fts5_memory."""
+    try:
+        from hermes_constants import get_hermes_home
+        basis = str(get_hermes_home() or "")
+    except Exception:
+        basis = ""
+    return os.path.join(basis or _hermes_home(), "pending", PENDING_DIRNAME)
+
+
+def _pending_path(pending_id: str) -> Optional[str]:
+    if not isinstance(pending_id, str) or not PENDING_ID_RE.fullmatch(pending_id):
+        return None
+    return os.path.join(_pending_dir(), f"{pending_id}.json")
+
+
+def _pending_write(payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
+    """Legt einen Pending-Record atomar ab; ``payload`` ist der Replay-Parameter."""
+    pending_id = uuid.uuid4().hex[:8]
+    record = {"id": pending_id, "summary": (summary or "").strip(),
+              "origin": origin or "foreground", "created_at": time.time(),
+              "payload": payload}
+    ordner = _pending_dir()
+    os.makedirs(ordner, exist_ok=True)
+    ziel = os.path.join(ordner, f"{pending_id}.json")
+    tmp = ziel + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False)
+    os.replace(tmp, ziel)
+    return record
+
+
+def _pending_records() -> list[dict[str, Any]]:
+    ordner = _pending_dir()
+    if not os.path.isdir(ordner):
+        return []
+    records: list[dict[str, Any]] = []
+    for name in os.listdir(ordner):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(ordner, name), encoding="utf-8") as fh:
+                record = json.load(fh)
+        except Exception:
+            logger.warning("fts5_memory: unlesbarer Pending-Record %s", name)
+            continue
+        if isinstance(record, dict) and record.get("id"):
+            records.append(record)
+    records.sort(key=lambda r: r.get("created_at", 0))
+    return records
+
+
+def _pending_read(pending_id: str) -> Optional[dict[str, Any]]:
+    pfad = _pending_path(pending_id)
+    if not pfad or not os.path.exists(pfad):
+        return None
+    try:
+        with open(pfad, encoding="utf-8") as fh:
+            record = json.load(fh)
+        return record if isinstance(record, dict) else None
+    except Exception:
+        return None
+
+
+def _pending_remove(pending_id: str) -> bool:
+    pfad = _pending_path(pending_id)
+    if pfad and os.path.exists(pfad):
+        try:
+            os.remove(pfad)
+            return True
+        except OSError as exc:
+            logger.warning("fts5_memory: Pending-Record %s nicht entfernbar: %s", pending_id, exc)
+    return False
+
+
+def _pending_duplicate(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Bereits wartender Record mit demselben Schluessel (Action/Inhalt/Scope/Origin)."""
+    schluessel = ("action", "content", "scope", "origin")
+    for record in _pending_records():
+        alt = record.get("payload") or {}
+        if isinstance(alt, dict) and all(alt.get(k) == payload.get(k) for k in schluessel):
+            return record
+    return None
+
+
+def _write_origin(wa: Any = None) -> str:
+    """Herkunft fuer den Pending-Record (foreground/background_review), wie der Host."""
+    try:
+        if wa is None:
+            from tools import write_approval as wa
+        return str(wa.current_origin() or "foreground")
+    except Exception:
+        return "foreground"
+
+
+def _write_gate(summary: str, detail: str, payload: dict[str, Any]) -> Optional[str]:
+    """Gate fuer die Tool-Writes. ``None`` = jetzt schreiben, sonst die JSON-Antwort.
+
+    Fragt den Host (tools.write_approval.evaluate_gate): im interaktiven CLI darf
+    das Gate inline nachfragen, sonst ``staged``. Fehlt das Host-Modul (Standalone),
+    wird geschrieben wie bisher — dasselbe Fail-open wie im Host-Tool.
+    """
+    try:
+        from tools import write_approval as wa
+    except Exception:
+        return None
+    try:
+        entscheidung = wa.evaluate_gate(wa.MEMORY, inline_summary=summary, inline_detail=detail)
+    except Exception as exc:
+        logger.debug("fts5_memory write gate: %s", exc)
+        return None
+    if entscheidung.allow:
+        return None
+    if entscheidung.blocked:
+        return json.dumps({"success": False, "blocked": True, "message": entscheidung.message},
+                          ensure_ascii=False)
+    # Gate an, kein Inline-OK: stagen statt schreiben (auch bei Fehler nicht durchrutschen).
+    try:
+        vorhanden = _pending_duplicate(payload)
+        record = vorhanden or _pending_write(payload, summary=summary, origin=_write_origin(wa))
+    except Exception as exc:
+        logger.warning("fts5_memory: Staging fehlgeschlagen: %s", exc)
+        return json.dumps({"success": False, "staged": False,
+                           "error": f"Staging fehlgeschlagen: {exc}"}, ensure_ascii=False)
+    return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
+                       "message": entscheidung.message,
+                       "hint": f"Freigabe: fts5_memory_pending action=approve id={record['id']}"},
+                      ensure_ascii=False)
+
+
+def _hook_gate(summary: str, payload: dict[str, Any], origin: str) -> bool:
+    """Gate fuer die Auto-Writes der Hooks. ``True`` = jetzt schreiben, ``False`` = gestaged.
+
+    Hooks haben keinen Anwender am Prompt: mit aktivem memory.write_approval wird
+    nur gestaged (wie der background_review-Fork beim Built-in-Tool). Schlaegt das
+    Stagen fehl, wird NICHT geschrieben — das Gate ist an.
+    """
+    try:
+        from tools import write_approval as wa
+        if not wa.write_approval_enabled(wa.MEMORY):
+            return True
+    except Exception:
+        return True
+    try:
+        if _pending_duplicate(payload) is None:
+            _pending_write(payload, summary=summary, origin=origin)
+    except Exception as exc:
+        logger.warning("fts5_memory: Hook-Staging fehlgeschlagen: %s", exc)
+    return False
+
+
 # R16-18: Der Vertrag ist ein ABC. Ohne die Basis akzeptiert der allgemeine
 # PluginContext die Registrierung nicht ("does not inherit from MemoryProvider") und
 # `hermes memory setup`/das Dashboard sehen keine Felder. Standalone (direkter Import
@@ -1264,13 +1431,21 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         if not text or not self._darf_schreiben():
             return
         try:
-            store = self._store_instance()
             origin = f"{DELEGATION_ORIGIN}:{child_session_id or 'unbekannt'}"
             kopf = f"Delegation: {(task or '').strip()[:200]}"
             bloecke = _chunk_text(text[:MAX_DELEGATION_CHARS], 1200)
+            store = None
             for i, block in enumerate(bloecke):
-                store.add(f"{kopf}\n\n{block}" if i == 0 else block,
-                          source="manual", origin=origin, scope="delegation", skill="")
+                inhalt = f"{kopf}\n\n{block}" if i == 0 else block
+                payload = {"action": "auto_add", "content": inhalt, "source": "manual",
+                           "scope": "delegation", "origin": origin, "skill": ""}
+                if not _hook_gate(f"delegation -> fts5 memory: {kopf}", payload,
+                                  origin="hook:on_delegation"):
+                    continue
+                if store is None:
+                    store = self._store_instance()
+                store.add(inhalt, source="manual", origin=origin,
+                          scope="delegation", skill="")
         except Exception as exc:  # pragma: no cover - Hooks duerfen den Turn nie brechen
             logger.debug("fts5_memory on_delegation: %s", exc)
 
@@ -1284,10 +1459,14 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         try:
             fakten = _extract_identifiers(_messages_text(messages))
             if fakten and self._darf_schreiben():
-                self._store_instance().add(
-                    "Session-Bezeichner vor Kompression: " + ", ".join(fakten),
-                    source="manual", origin=f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}",
-                    scope="session", skill="")
+                inhalt = "Session-Bezeichner vor Kompression: " + ", ".join(fakten)
+                origin = f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}"
+                payload = {"action": "auto_add", "content": inhalt, "source": "manual",
+                           "scope": "session", "origin": origin, "skill": ""}
+                if _hook_gate("session identifiers before compression", payload,
+                              origin="hook:on_pre_compress"):
+                    self._store_instance().add(inhalt, source="manual", origin=origin,
+                                               scope="session", skill="")
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory on_pre_compress: %s", exc)
         return ""
@@ -1302,10 +1481,14 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         try:
             fakten = _extract_identifiers(_messages_text(messages))
             if fakten and self._darf_schreiben():
-                self._store_instance().add(
-                    "Session-Bezeichner am Ende: " + ", ".join(fakten),
-                    source="manual", origin=f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}",
-                    scope="session", skill="")
+                inhalt = "Session-Bezeichner am Ende: " + ", ".join(fakten)
+                origin = f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}"
+                payload = {"action": "auto_add", "content": inhalt, "source": "manual",
+                           "scope": "session", "origin": origin, "skill": ""}
+                if _hook_gate("session identifiers at session end", payload,
+                              origin="hook:on_session_end"):
+                    self._store_instance().add(inhalt, source="manual", origin=origin,
+                                               scope="session", skill="")
         except Exception as exc:  # pragma: no cover
             logger.debug("fts5_memory on_session_end: %s", exc)
 
@@ -1683,6 +1866,13 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                    "Selbstdiagnose im laufenden Prozess: tote Datei-Handles auf memory.db*, "
                    "registrierte Verbindungen, WAL-Zustand. Fuer Fehlersuche bei "
                    "'disk I/O error'.", {}),
+            schema("fts5_memory_pending",
+                   "Listet, genehmigt oder verwirft wartende FTS5-Memory-Schreibvorgaenge "
+                   "(aktiv bei memory.write_approval).",
+                   {"action": {"type": "string",
+                               "description": "list (default) | approve | reject"},
+                    "id": {"type": "string",
+                           "description": "Pending-ID (8 Hex-Zeichen) fuer approve/reject"}}),
         ]
 
     @staticmethod
@@ -1741,7 +1931,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
     TOOL_NAMES = frozenset({
         "fts5_memory_search", "fts5_memory_context", "fts5_memory_add",
         "fts5_memory_list", "fts5_memory_forget", "fts5_memory_stats",
-        "fts5_memory_doctor"})
+        "fts5_memory_doctor", "fts5_memory_pending"})
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         if not isinstance(tool_name, str) or tool_name not in self.TOOL_NAMES:
@@ -1959,10 +2149,16 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                     # "id": null}) — "verworfen" und "war schon da" waren nicht trennbar.
                     return json.dumps({"added": False, "id": None, "reason": "empty"},
                                       ensure_ascii=False)
-                new_id = store.add(inhalt,
-                                   source=self._text_arg(args, "source") or "manual",
-                                   scope=self._text_arg(args, "scope"), origin="tool",
-                                   skill=self._text_arg(args, "skill"))
+                quelle = self._text_arg(args, "source") or "manual"
+                scope = self._text_arg(args, "scope")
+                skill = self._text_arg(args, "skill")
+                payload = {"action": "add", "content": inhalt, "source": quelle,
+                           "scope": scope, "skill": skill}
+                gated = _write_gate(f"add to fts5 memory: {inhalt[:120]}", inhalt[:500], payload)
+                if gated is not None:
+                    return gated
+                new_id = store.add(inhalt, source=quelle, scope=scope,
+                                   origin="tool", skill=skill)
                 return json.dumps({"added": new_id is not None, "id": new_id}, ensure_ascii=False)
 
             if tool_name == "fts5_memory_list":
@@ -1998,6 +2194,11 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 # die id seit jeher explizit, forget jetzt auch.
                 if not entry_id:
                     return json.dumps({"error": "id fehlt"}, ensure_ascii=False)
+                payload = {"action": "forget", "id": entry_id}
+                gated = _write_gate(f"delete fts5 memory entry {entry_id}",
+                                    f"forget id={entry_id}", payload)
+                if gated is not None:
+                    return gated
                 ok = store.forget(entry_id)
                 return json.dumps({"deleted": ok}, ensure_ascii=False)
 
@@ -2010,11 +2211,65 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
 
             if tool_name == "fts5_memory_doctor":
                 return json.dumps(store.doctor(), ensure_ascii=False)
+
+            if tool_name == "fts5_memory_pending":
+                aktion = (self._text_arg(args, "action") or "list").strip().lower()
+                pending_id = (self._text_arg(args, "id") or "").strip()
+                if aktion == "list":
+                    records = _pending_records()
+                    return json.dumps({"pending": records, "count": len(records)},
+                                      ensure_ascii=False)
+                if aktion not in {"approve", "reject"}:
+                    return json.dumps({"error": f"unbekannte Aktion: {aktion!r} "
+                                                "(list|approve|reject)"}, ensure_ascii=False)
+                if not pending_id:
+                    return json.dumps({"error": "id fehlt"}, ensure_ascii=False)
+                record = _pending_read(pending_id)
+                if record is None:
+                    return json.dumps({"error": f"unbekannte Pending-ID: {pending_id}"},
+                                      ensure_ascii=False)
+                if aktion == "reject":
+                    entfernt = _pending_remove(pending_id)
+                    return json.dumps({"rejected": entfernt, "id": pending_id},
+                                      ensure_ascii=False)
+                try:
+                    ergebnis = self._apply_pending(record.get("payload") or {})
+                except Exception as exc:
+                    return json.dumps({"approved": False, "id": pending_id,
+                                       "error": str(exc)}, ensure_ascii=False)
+                _pending_remove(pending_id)
+                return json.dumps({"approved": True, "id": pending_id, **ergebnis},
+                                  ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps({"error": f"unbekanntes Tool: {tool_name}"}, ensure_ascii=False)
 
     # ---------------------------------------------------------------- intern
+    def _apply_pending(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Replay eines Pending-Records nach Freigabe (fts5_memory_pending approve).
+
+        Laeuft absichtlich OHNE das Gate: die Freigabe ist die Zustimmung.
+        """
+        aktion = str(payload.get("action") or "")
+        store = self._store_instance()
+        if aktion == "add":
+            new_id = store.add(str(payload.get("content") or ""),
+                               source=str(payload.get("source") or "manual"),
+                               scope=str(payload.get("scope") or ""),
+                               origin="tool",
+                               skill=str(payload.get("skill") or ""))
+            return {"added": new_id is not None, "id": new_id}
+        if aktion == "forget":
+            return {"deleted": store.forget(int(payload.get("id") or 0))}
+        if aktion == "auto_add":
+            new_id = store.add(str(payload.get("content") or ""),
+                               source=str(payload.get("source") or "manual"),
+                               scope=str(payload.get("scope") or ""),
+                               origin=str(payload.get("origin") or "hook"),
+                               skill=str(payload.get("skill") or ""))
+            return {"added": new_id is not None, "id": new_id}
+        raise ValueError(f"unbekannte Aktion im Pending-Record: {aktion!r}")
+
     def _store_instance(self) -> Store:
         """Store lazy anlegen — mit Lock.
 
