@@ -1047,6 +1047,26 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         """CLI-Pfad von ``hermes memory setup``: gleiche Semantik wie die UI."""
         self.write_config_fields(values, hermes_home)
 
+    def get_status_config(self, config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Aufbereitete Werte fuer ``hermes memory status``.
+
+        Ohne diesen Hook druckt der Host die rohe ``memory.fts5Memory``-Sektion —
+        also nur explizit gesetzte Keys, leer bei einer reinen Default-Konfiguration.
+        Hier stehen alle effektiven Werte (geladene Settings inkl. Profil-Bindung und
+        Env-Overrides), dazu welche Keys aus config.yaml kommen und ob der Config-Leser
+        einen Fehler gemeldet hat. Keine Secrets enthalten.
+        """
+        effektiv = dict(DEFAULTS)
+        effektiv.update(self._settings or {})
+        anzeige = {key: effektiv.get(key, DEFAULTS[key]) for key in DEFAULTS}
+        roh = config if isinstance(config, dict) else {}
+        gesetzt = [key for key in DEFAULTS if key in roh]
+        if gesetzt:
+            anzeige["ausConfig"] = ", ".join(gesetzt)
+        if _CONFIG_FEHLER:
+            anzeige["configFehler"] = _CONFIG_FEHLER
+        return anzeige
+
     def is_available(self) -> bool:
         if not self._settings.get("enabled", True):
             return False
