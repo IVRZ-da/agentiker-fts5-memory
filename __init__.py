@@ -1449,26 +1449,43 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         except Exception as exc:  # pragma: no cover - Hooks duerfen den Turn nie brechen
             logger.debug("fts5_memory on_delegation: %s", exc)
 
-    def on_pre_compress(self, messages: list[dict[str, Any]], **kwargs) -> str:
-        """Bezeichner aus dem Transcript retten, bevor es verdichtet wird.
+    # Checkpoint API v2: was hier erfolgreich zurueckkehrt, ist DURABEL im Store.
+    pre_compress_checkpoint_api_version = 2
+
+    def on_pre_compress(self, messages: list[dict[str, Any]], *,
+                        require_checkpoint: bool = False, **kwargs) -> str:
+        """Bezeichner aus dem Transcript retten, bevor es verdichtet wird (API v2).
+
+        Hermes reicht v2-Providern die normalisierten ``evidence_messages`` (nur
+        user/assistant-Prosa, ohne Tool-Rows/Summaries) als ``messages`` herein.
+        Jeder Fehler wirft: mit ``require_checkpoint`` (gesetzt von
+        ``compression.checkpoint_required``) behaelt der Host das unkomprimierte
+        Transcript, ohne Flag loggt er den Fehler nur. Ein Rueckgabewert "" heisst
+        damit: Bezeichner sind durabel gespeichert — bzw. bei aktivem
+        memory.write_approval durabel als Pending-Record vorgemerkt.
 
         Rueckgabe bleibt leer: der Hook-Text landet im Summary-Prompt und kostet dort
-        Tokens. Die Fakten gehen stattdessen in den Index (``source="manual"``,
-        ``origin="session:<id>"``) und sind danach nachschlagbar.
+        Tokens. Die Fakten stehen stattdessen im Index (``source="manual"``,
+        ``origin="session:<id>"``).
         """
-        try:
-            fakten = _extract_identifiers(_messages_text(messages))
-            if fakten and self._darf_schreiben():
-                inhalt = "Session-Bezeichner vor Kompression: " + ", ".join(fakten)
-                origin = f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}"
-                payload = {"action": "auto_add", "content": inhalt, "source": "manual",
-                           "scope": "session", "origin": origin, "skill": ""}
-                if _hook_gate("session identifiers before compression", payload,
-                              origin="hook:on_pre_compress"):
-                    self._store_instance().add(inhalt, source="manual", origin=origin,
-                                               scope="session", skill="")
-        except Exception as exc:  # pragma: no cover
-            logger.debug("fts5_memory on_pre_compress: %s", exc)
+        fakten = _extract_identifiers(_messages_text(messages))
+        if not fakten or not self._darf_schreiben():
+            return ""
+        inhalt = "Session-Bezeichner vor Kompression: " + ", ".join(fakten)
+        origin = f"{SESSION_ORIGIN}:{self._session_id or 'unbekannt'}"
+        payload = {"action": "auto_add", "content": inhalt, "source": "manual",
+                   "scope": "session", "origin": origin, "skill": ""}
+        if not _hook_gate("session identifiers before compression", payload,
+                          origin="hook:on_pre_compress"):
+            # Gestaged (write_approval) ODER Staging fehlgeschlagen. Ein required
+            # Checkpoint darf nie "ok" melden, wenn weder Store noch Pending den Fakt hat.
+            if require_checkpoint and _pending_duplicate(payload) is None:
+                raise RuntimeError("fts5_memory: Checkpoint weder gespeichert noch vorgemerkt")
+            return ""
+        self._store_instance().add(inhalt, source="manual", origin=origin,
+                                   scope="session", skill="")
+        logger.debug("fts5_memory on_pre_compress: Checkpoint gespeichert (%s)",
+                     "required" if require_checkpoint else "best-effort")
         return ""
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
