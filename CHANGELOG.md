@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.63] — 2026-12-22
+
+**Hermes-Memory-Konfigurationslücken (Runde 24): Dashboard-Schema, Status, write_approval, Checkpoint v2, Profil-Isolation.**
+
+- **Dashboard/Status**: `config_schema.py` (CONFIG_SCHEMA, storage=STORAGE_PROVIDER, alle 15 Felder)
+  fuer das deklarative Hermes-Dashboard-Panel (`surface=declared`); `get_status_config()` fuer
+  `hermes memory status` (effektive Werte, ausConfig-Liste, configFehler). Parity-Test zu
+  DEFAULTS/CONFIG_FELDER.
+- **write_approval**: `memory.write_approval` gilt jetzt auch fuer `fts5_memory_add`/`fts5_memory_forget`
+  und die Auto-Writes (`on_pre_compress`, `on_session_end`, `on_delegation`). Staging im eigenen
+  `<HERMES_HOME>/pending/fts5_memory/` plus neues Tool `fts5_memory_pending` (list|approve|reject);
+  der Host-`/memory approve` kennt nur MEMORY.md/USER.md-Aktionen. Fail-closed bei Staging-Fehlern,
+  Gate-Fehler wie im Host fail-open.
+- **Checkpoint API v2**: `pre_compress_checkpoint_api_version = 2`; `on_pre_compress` nimmt
+  `require_checkpoint` entgegen, schreibt synchron und wirft bei Fehlern —
+  `compression.checkpoint_required` bricht die Kompression dann ab. Verhaltenswechsel: Fehler in
+  `on_pre_compress` werden nicht mehr still verschluckt.
+- **Profile**: Warnung (einmal pro Profil-Home), wenn ein Nicht-Default-Profil ohne
+  `profileIsolation` auf der gemeinsamen Store-Datei arbeitet; README-Abschnitt
+  "Profiles and profile isolation".
+- **Tests**: neu `test_config_schema.py`, `test_write_approval.py`, `test_checkpoint_v2.py`,
+  `test_profile_isolation.py`; Tool-Namensliste in `test_provider.py` um `fts5_memory_pending`
+  erweitert. Volle Suite gruen (Coverage 93 %).
+
 ## [0.1.62] — 2026-12-10
 
 **Runde 23, Restarbeiten: B8 zu Ende (Hash-Normalisierung mit Migration), B17, C1.**
