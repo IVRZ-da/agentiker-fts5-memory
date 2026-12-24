@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.66] — 2026-12-24
+
+**Welle A/T1 — query_log-Messlücke: `chars_in` + `skip_reason` + Skip-Zeilen. Der Effekt
+der 0.1.64/0.1.65-Gates (Normalizer, Follow-up) war aus dem Log nicht messbar: Skips
+schrieben keine Zeile, und der Input vor der Bereinigung fehlte.**
+
+- **Schema v7** (`store.py`): `query_log.chars_in INTEGER NOT NULL DEFAULT 0` (Zeichen der
+  Rohanfrage VOR `normalize_query`) und `skip_reason TEXT NOT NULL DEFAULT ''`
+  (`''` | `norm_empty` | `followup` | `no_terms`). Migration per ALTER TABLE wie in
+  0.1.65 (`ms`/`chars_out`/`tokens_out`), SCHEMA_VERSION 7.
+- **log_query**: neue Keyword-Parameter `chars_in`, `skip_reason` (INSERT 11 Spalten).
+- **prefetch**: `roh` vor der Bereinigung; die drei bislang stummen Ausstiege schreiben
+  jetzt eine Zeile mit hits=0, ms und chars_in — `prefetch+skip:norm` (`norm_empty`),
+  `prefetch+skip:followup` (`followup`) und neu `prefetch+skip:no_terms`, wenn
+  `build_match_query` leer bleibt (z. B. "C++"). Regulaerer Log-Aufruf traegt `chars_in`.
+- **tool**: `_log` um `chars_in` + `channel`/`skip_reason` erweitert (Definition vor die
+  Normalisierung gezogen); leerer MATCH-Ausdruck → `tool+skip:empty`/`no_terms`;
+  leerer Bereinigungs-Rest → `tool+skip:norm`/`norm_empty`.
+- **Miss-Report bleibt sauber**: `query_log()` und `query_log_stats()` filtern
+  `channel NOT LIKE '%+skip:%'` — Skip-Zeilen sind Gate-Telemetrie, keine unbeantworteten
+  Fragen.
+- Tests: `tests/test_query_log_fields.py` um Migration, alle Skip-Kanaele, `chars_in` im
+  Normalpfad und den Filter in `query_log()`/`query_log_stats()` erweitert.
+
 ## [0.1.65] — 2026-12-24
 
 **Runde 29 — Audit-Nachzug (23.12.): Bench-Report, Normalizer-Reste, query_log-Messfelder,

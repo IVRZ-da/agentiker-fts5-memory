@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.65"
+PLUGIN_VERSION = "0.1.66"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -1692,6 +1692,24 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         """BM25-Suche mit hartem Budget. Leerer String = kein Kontext, keine Tokens."""
         # 0.1.65: Latenz fuer query_log.ms (Audit 2026-12-23)
         t0 = time.perf_counter()
+        # 0.1.66: Rohanfrage VOR der Bereinigung — query_log.chars_in macht den Effekt
+        # der Normalizer-/Follow-up-Gates messbar (Skip-Zeilen tragen den Grund).
+        roh = (query or "").strip()
+
+        def _skip(channel: str, reason: str) -> None:
+            """Skip-Zeile fuer die Gate-Quote: 0 Treffer, Input-Laenge, Grund."""
+            if not (self._settings.get("queryLog", True)
+                    and not self._settings.get("readOnly")):
+                return
+            try:
+                self._store_instance().log_query(
+                    roh, 0, 0.0, channel=channel,
+                    session_id=session_id or self._session_id,
+                    ms=(time.perf_counter() - t0) * 1000.0,
+                    chars_in=len(roh), skip_reason=reason)
+            except Exception as exc:  # pragma: no cover - Log darf den Turn nie brechen
+                logger.debug("fts5_memory log_query: %s", exc)
+
         if not self._settings.get("enabled", True):
             self._last_hits = 0   # recall_status darf keinen alten Stand weiterzeigen
             return ""
@@ -1728,10 +1746,18 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 sauber = normalize_query(query)
                 normalisiert = bool(sauber) and sauber != (query or "").strip()
                 if not sauber:
+                    _skip("prefetch+skip:norm", "norm_empty")
                     self._last_hits = 0
                     return ""
                 query = sauber
             if is_followup_only(query):
+                _skip("prefetch+skip:followup", "followup")
+                self._last_hits = 0
+                return ""
+            if not build_match_query(query):
+                # 0.1.66: 'C++' o.ae. — kein suchbarer Term, der MATCH-Ausdruck waere
+                # leer. Eigene Skip-Zeile statt eines Schein-Misses im Report.
+                _skip("prefetch+skip:no_terms", "no_terms")
                 self._last_hits = 0
                 return ""
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
@@ -1866,7 +1892,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                                 session_id=session_id or self._session_id,
                                 ms=(time.perf_counter() - t0) * 1000.0,
                                 chars_out=len(_out_text),
-                                tokens_out=len(_out_text) // 4)
+                                tokens_out=len(_out_text) // 4,
+                                chars_in=len(roh), skip_reason="")
             except Exception as exc:  # pragma: no cover
                 logger.debug("fts5_memory log_query: %s", exc)
         if not gezeigt:
@@ -2083,9 +2110,32 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             if tool_name == "fts5_memory_search":
                 t_start = time.perf_counter()  # 0.1.65: query_log.ms
                 query = args["query"]
+                # 0.1.66: Rohanfrage vor der Bereinigung (query_log.chars_in)
+                roh = query.strip()
                 # Dieselbe Bereinigung wie im prefetch-Pfad: ein Agent, der einen
                 # System-Block zitiert, sucht sonst mit 30 statt 3 Termen.
                 normalisiert = False
+
+                def _log(n_treffer: int, score: float, text: str = "",
+                         channel: str = "", skip_reason: str = "") -> None:
+                    """Loggt, was im Kontext ankommt — nicht, was die Suche gefunden hat.
+
+                    0.1.66: chars_in = Rohanfrage vor der Bereinigung; Skip-Zeilen
+                    ('tool+skip:norm', 'tool+skip:empty') tragen den Grund in skip_reason.
+                    """
+                    if not self._settings.get("queryLog", True):
+                        return
+                    try:
+                        store.log_query(
+                            query, n_treffer, score,
+                            channel=channel or ("tool+norm" if normalisiert else "tool"),
+                            session_id=self._session_id,
+                            ms=(time.perf_counter() - t_start) * 1000.0,
+                            chars_out=len(text), tokens_out=len(text) // 4,
+                            chars_in=len(roh), skip_reason=skip_reason)
+                    except Exception as exc:  # pragma: no cover
+                        logger.debug("fts5_memory log_query: %s", exc)
+
                 if self._settings.get("queryNormalize", True):
                     sauber = normalize_query(query)
                     normalisiert = bool(sauber) and sauber != query.strip()
@@ -2101,6 +2151,11 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                                        f"Zeichen)")
                         else:
                             hinweis = "Anfrage bestand nur aus einem System-Block"
+                        if roh:
+                            # 0.1.66: auch der leere Bereinigungs-Rest ist eine
+                            # Gate-Messung, kein stiller Return (query-Log zaehlt
+                            # sonst nur die durchgelassenen Aufrufe).
+                            _log(0, 0.0, channel="tool+skip:norm", skip_reason="norm_empty")
                         return json.dumps({"results": [], "hint": hinweis},
                                           ensure_ascii=False)
                     query = sauber
@@ -2108,6 +2163,9 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 # MATCH-Ausdruck bleibt leer und die Antwort lautete "kein Treffer",
                 # obwohl nie gesucht wurde. Eigener Hinweis statt falscher Auskunft.
                 if not build_match_query(query):
+                    # 0.1.66: ohne diese Zeile waren genau diese Aufrufe unsichtbar
+                    # (weder Treffer noch Miss im Log).
+                    _log(0, 0.0, channel="tool+skip:empty", skip_reason="no_terms")
                     return json.dumps(
                         {"results": [],
                          "hint": "keine suchbaren Begriffe — Terme brauchen mindestens "
@@ -2131,19 +2189,6 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 if allowed:
                     hits = [h for h in hits
                             if (h.get("source") or "").lower() in allowed][:limit]
-                def _log(n_treffer: int, score: float, text: str = "") -> None:
-                    """Loggt, was im Kontext ankommt — nicht, was die Suche gefunden hat."""
-                    if not self._settings.get("queryLog", True):
-                        return
-                    try:
-                        store.log_query(query, n_treffer, score,
-                                        channel="tool+norm" if normalisiert else "tool",
-                                        session_id=self._session_id,
-                                        ms=(time.perf_counter() - t_start) * 1000.0,
-                                        chars_out=len(text), tokens_out=len(text) // 4)
-                    except Exception as exc:  # pragma: no cover
-                        logger.debug("fts5_memory log_query: %s", exc)
-
                 if not hits:
                     _log(0, 0.0)
                     hinweis = "kein Treffer"

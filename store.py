@@ -82,7 +82,11 @@ MIN_BESTAND_FUER_ANTEIL = 20
 # Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
 # v5 (R23-B4): gefaltete Indexspalte entries.fold, damit ß und ss sich gegenseitig finden.
 # v6 (0.1.65): query_log.ms / chars_out / tokens_out (Latenz-/Groessenbeleg je Suche).
-SCHEMA_VERSION = 6
+# v7 (0.1.66): query_log.chars_in / skip_reason (Input-Groesse vor der Bereinigung
+#   und Grund, warum ein Turn gar nicht gesucht hat). Ohne diese zwei Felder ist der
+#   Effekt der Normalizer-/Follow-up-Gates aus dem Log nicht messbar: bereinigte und
+#   uebersprungene Anfragen sahen bisher aus wie "kein Treffer".
+SCHEMA_VERSION = 7
 # Sicherung vor Schema-Arbeit (executescript/Migration). Der Praefix landet hinter dem
 # DB-Namen, damit die Cron-Rotation die Dateien mitzaehlt: memory.db.bak-migr-<ts>.
 MIGRATION_BACKUP_PREFIX = ".bak-migr-"
@@ -364,7 +368,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS query_log (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at TEXT    NOT NULL,
-  channel    TEXT    NOT NULL DEFAULT 'prefetch',  -- prefetch | tool
+  channel    TEXT    NOT NULL DEFAULT 'prefetch',  -- prefetch | tool | *+skip:<grund>
   query      TEXT    NOT NULL,
   hits       INTEGER NOT NULL DEFAULT 0,
   best_score REAL    NOT NULL DEFAULT 0,           -- bm25 des Top-Treffers, negativer = besser
@@ -372,7 +376,10 @@ CREATE TABLE IF NOT EXISTS query_log (
   -- 0.1.65 (Audit 2026-12-23): Messfelder je Suche — Latenz und gelieferter Kontext
   ms         REAL    NOT NULL DEFAULT 0,           -- Dauer der Suche in ms (0 = nicht gemessen)
   chars_out  INTEGER NOT NULL DEFAULT 0,           -- gelieferte Zeichen (Kontextblock/Toolantwort)
-  tokens_out INTEGER NOT NULL DEFAULT 0            -- chars_out // 4 (Hermes-Tokenrechnung)
+  tokens_out INTEGER NOT NULL DEFAULT 0,           -- chars_out // 4 (Hermes-Tokenrechnung)
+  -- 0.1.66: Input-Groesse VOR der Bereinigung und Grund eines Skips
+  chars_in   INTEGER NOT NULL DEFAULT 0,           -- Zeichen der Rohanfrage (vor normalize_query)
+  skip_reason TEXT   NOT NULL DEFAULT ''           -- '' | norm_empty | followup | no_terms
 );
 CREATE INDEX IF NOT EXISTS query_log_created_idx ON query_log(created_at);
 
@@ -1931,7 +1938,10 @@ class Store:
         qcols = [r[1] for r in conn.execute("PRAGMA table_info(query_log)")]
         for qname, qddl in (("ms", "REAL NOT NULL DEFAULT 0"),
                             ("chars_out", "INTEGER NOT NULL DEFAULT 0"),
-                            ("tokens_out", "INTEGER NOT NULL DEFAULT 0")):
+                            ("tokens_out", "INTEGER NOT NULL DEFAULT 0"),
+                            # 0.1.66: Input-Groesse + Skip-Grund (Audit 2026-12-24)
+                            ("chars_in", "INTEGER NOT NULL DEFAULT 0"),
+                            ("skip_reason", "TEXT NOT NULL DEFAULT ''")):
             if qname not in qcols:
                 conn.execute(f"ALTER TABLE query_log ADD COLUMN {qname} {qddl}")
         conn.execute("CREATE INDEX IF NOT EXISTS entries_valid_idx ON entries(valid_until)")
@@ -2896,8 +2906,15 @@ class Store:
     @_heilt_io_fehler
     def log_query(self, query: str, hits: int, best_score: float = 0.0,
                   channel: str = "prefetch", session_id: str = "",
-                  ms: float = 0.0, chars_out: int = 0, tokens_out: int = 0) -> None:
+                  ms: float = 0.0, chars_out: int = 0, tokens_out: int = 0,
+                  chars_in: int = 0, skip_reason: str = "") -> None:
         """Eine Suchanfrage mitschreiben — Grundlage fuer datengetriebene Gold-Fragen.
+
+        0.1.66: ``chars_in`` ist die Laenge der Rohanfrage VOR der Bereinigung, und
+        Skip-Zeilen (``channel`` mit ``+skip:``, ``hits=0``) tragen in ``skip_reason``
+        den Grund (``norm_empty`` | ``followup`` | ``no_terms``). Nur mit beidem ist
+        der Effekt der Normalizer-/Follow-up-Gates messbar; miss_report blendet die
+        Skip-Kanaele aus (siehe ``query_log``/``query_log_stats``).
 
         Laeuft im Turn-Pfad, deshalb bewusst duenn: ein INSERT plus ein COUNT auf
         hoechstens QUERY_LOG_MAX_ROWS Zeilen (~0,05 ms). Der Rollover laeuft exakt bei
@@ -2928,10 +2945,11 @@ class Store:
             def arbeit() -> int:
                 cur = conn.execute(
                     "INSERT INTO query_log(created_at, channel, query, hits, best_score, "
-                    "session_id, ms, chars_out, tokens_out) VALUES(?,?,?,?,?,?,?,?,?)",
+                    "session_id, ms, chars_out, tokens_out, chars_in, skip_reason) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
                      float(best_score), session_id or "", float(ms), int(chars_out),
-                     int(tokens_out)))
+                     int(tokens_out), int(chars_in), str(skip_reason or "")))
                 neue_id = cur.lastrowid or 0
                 # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet
                 # ~0,05 ms und haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung
@@ -2971,7 +2989,10 @@ class Store:
         sql = ("SELECT query, channel, COUNT(*) AS n, SUM(hits=0) AS leer, "
                "MAX(hits) AS max_hits, MIN(best_score) AS score_best, "
                "MAX(best_score) AS score_worst, MAX(created_at) AS zuletzt "
-               "FROM query_log WHERE created_at >= ? ")
+               # 0.1.66: Skip-Zeilen (channel '*+skip:*') sind Gate-Telemetrie, keine
+               # unbeantworteten Fragen — sonst stuenden Normalizer-/Follow-up-Skips
+               # als "ohne Treffer"-Misses im Miss-Report.
+               "FROM query_log WHERE created_at >= ? AND channel NOT LIKE '%+skip:%' ")
         if misses_only:
             sql += "AND hits=0 "
         sql += "GROUP BY query, channel "
@@ -2988,7 +3009,7 @@ class Store:
         conn = self._connect()
         row = conn.execute(
             "SELECT COUNT(*), SUM(hits=0), MIN(created_at), MAX(created_at) "
-            "FROM query_log").fetchone()
+            "FROM query_log WHERE channel NOT LIKE '%+skip:%'").fetchone()
         gesamt, leer, von, bis = (row[0] or 0), (row[1] or 0), row[2], row[3]
         return {"queries": gesamt, "without_hits": leer,
                 "share_without_hits": round(100.0 * leer / gesamt, 1) if gesamt else 0.0,
