@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.65] — 2026-12-24
+
+**Runde 29 — Audit-Nachzug (23.12.): Bench-Report, Normalizer-Reste, query_log-Messfelder,
+3 Bench-Misses. Der 0.1.64-Fix (Follow-up-Gate, FOLD-/Notification-Normalizer) aktiviert
+sich erst mit dem Gateway-Neustart (Prozess lief seit 21.12. 09:30).**
+
+- **bench.py Report-Labels** (`tests/bench.py`): "nur always-on findet" und "nur fts5 findet"
+  waren vertauscht (die List-Comprehensions nahmen die jeweils falsche Miss-Liste). Jetzt
+  `nur_miss_gruppen()`/`nur_miss_zeilen()`; Docstring 3.021 Tok/Turn (12.084 Zeichen) statt
+  2.100. Quoten selbst unveraendert.
+- **Normalizer-Katalog** (`__init__.py`): `SYSTEM_HEAD_HINTS` um die nach 0.1.64 uebrigen
+  Koepfe ergaenzt ("blocking checks", "files skipped due to complete coverage", "testsuiten
+  erfolgreich") + `_OK_SUMMARY_RE` fuer die "N ok"-Zeile; `FOLLOWUP_WORDS` um "go"/"welle"
+  ("go welle 2", "mach welle 3"). 14-d-Simulation: 252 -> 220 uebrige Prefetch-Queries.
+- **query_log-Messfelder** (`store.py`, `__init__.py`): `ms`, `chars_out`, `tokens_out`
+  (chars//4) je Suche — SCHEMA_VERSION 6, Migration per ALTER (Bestand 0). prefetch: t0 bis
+  Blockende; Tool: t_start im fts5_memory_search-Zweig + `_log(..., ausgabe)`.
+- **3 Bench-Misses → 43/45 (95,6 %)** (`__init__.py`): U08 ("systemd-Unit Dovecot/IMAP")
+  traf dovecot.service nicht. Zwei Ursachen: pool war bei kind limit*3 (=12), die Treffer
+  stehen auf Rang 30/37 → jetzt limit*10; in der unit-passt-Gruppe zuerst Treffer, deren
+  Unit-Name einen Query-Term (>=4 Zeichen) traegt. K07/C01 bleiben (Antwort nur in
+  MEMORY.md/USER.md, always-on) — both 100 %.
+- Tests: `tests/test_bench_report_labels.py` (4), `tests/test_query_norm.py` (+7),
+  `tests/test_query_log_fields.py` (4), `tests/test_bench_misses.py` (4).
+
 ## [0.1.64] — 2026-12-22
 
 **Runde 28 — Query-Normalisierung gegen die heutigen Core-Systemblöcke, Follow-up-Gate.**

@@ -10,7 +10,7 @@ Misst vier Konfigurationen mit derselben Rubric (score_one aus evaluate.py):
 
 Die Differenz always_on vs. fts5_prefetch beantwortet die Frage, ob der
 always-on-Block noch noetig ist: was immer_on allein findet und fts5 nicht,
-ist der Preis der 2.100 Tokens pro Turn.
+ist der Preis der 3.021 Tokens pro Turn (12.084 Zeichen always-on, Stand 2026-12-23).
 
 Aufruf:
   python3 tests/bench.py                       # Tabelle fuer K=4,6,10
@@ -191,6 +191,31 @@ def measure(ev, questions: list[dict], answerer, *, warmup_store: Store | None =
     }
 
 
+def nur_miss_gruppen(
+    fts5_misses: list[str], always_misses: list[str]
+) -> tuple[list[str], list[str]]:
+    """Teilt die Miss-Listen in "nur always-on" und "nur fts5" (Befund 2026-12-23).
+
+    Eine Frage, die fts5 verfehlt und always-on loest, findet NUR always-on.
+    Eine Frage, die always-on verfehlt und fts5 loest, findet NUR fts5.
+    Die fruehere Fassung im main hatte die beiden Differenzen vertauscht.
+    """
+    nur_always = [m for m in fts5_misses if m not in always_misses]
+    nur_fts5 = [m for m in always_misses if m not in fts5_misses]
+    return nur_always, nur_fts5
+
+
+def nur_miss_zeilen(kcase: dict) -> tuple[str, str]:
+    """Die zwei Report-Zeilen eines K-Falls (Differenz der Miss-Listen)."""
+    nur_always, nur_fts5 = nur_miss_gruppen(
+        kcase["fts5_prefetch"]["misses"], kcase["always_on"]["misses"]
+    )
+    return (
+        f"      nur always-on findet: {', '.join(nur_always) or '-'}",
+        f"      nur fts5 findet:      {', '.join(nur_fts5) or '-'}",
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--questions", default=QUESTIONS)
@@ -332,10 +357,9 @@ def main() -> int:
                   f"{', '.join(c['fts5_prefetch']['misses']) or '-'}")
             print(f"      always-on-Misses ({len(c['always_on']['misses'])}): "
                   f"{', '.join(c['always_on']['misses']) or '-'}")
-            only_always = [m for m in c["always_on"]["misses"] if m not in c["fts5_prefetch"]["misses"]]
-            only_fts5 = [m for m in c["fts5_prefetch"]["misses"] if m not in c["always_on"]["misses"]]
-            print(f"      nur always-on findet: {', '.join(only_always) or '-'}")
-            print(f"      nur fts5 findet:      {', '.join(only_fts5) or '-'}")
+            zeile_always, zeile_fts5 = nur_miss_zeilen(c)
+            print(zeile_always)
+            print(zeile_fts5)
 
     if args.assert_min is not None:
         kk = ks[0]

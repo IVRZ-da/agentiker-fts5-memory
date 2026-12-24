@@ -81,7 +81,8 @@ MIN_BESTAND_FUER_ANTEIL = 20
 # Wird in PRAGMA user_version geschrieben, nachdem Schema und Migrationen durch sind.
 # Bei jeder Schema-Aenderung erhoehen: der Store prueft dann wieder per executescript.
 # v5 (R23-B4): gefaltete Indexspalte entries.fold, damit ß und ss sich gegenseitig finden.
-SCHEMA_VERSION = 5
+# v6 (0.1.65): query_log.ms / chars_out / tokens_out (Latenz-/Groessenbeleg je Suche).
+SCHEMA_VERSION = 6
 # Sicherung vor Schema-Arbeit (executescript/Migration). Der Praefix landet hinter dem
 # DB-Namen, damit die Cron-Rotation die Dateien mitzaehlt: memory.db.bak-migr-<ts>.
 MIGRATION_BACKUP_PREFIX = ".bak-migr-"
@@ -367,7 +368,11 @@ CREATE TABLE IF NOT EXISTS query_log (
   query      TEXT    NOT NULL,
   hits       INTEGER NOT NULL DEFAULT 0,
   best_score REAL    NOT NULL DEFAULT 0,           -- bm25 des Top-Treffers, negativer = besser
-  session_id TEXT    NOT NULL DEFAULT ''
+  session_id TEXT    NOT NULL DEFAULT '',
+  -- 0.1.65 (Audit 2026-12-23): Messfelder je Suche — Latenz und gelieferter Kontext
+  ms         REAL    NOT NULL DEFAULT 0,           -- Dauer der Suche in ms (0 = nicht gemessen)
+  chars_out  INTEGER NOT NULL DEFAULT 0,           -- gelieferte Zeichen (Kontextblock/Toolantwort)
+  tokens_out INTEGER NOT NULL DEFAULT 0            -- chars_out // 4 (Hermes-Tokenrechnung)
 );
 CREATE INDEX IF NOT EXISTS query_log_created_idx ON query_log(created_at);
 
@@ -1922,6 +1927,13 @@ class Store:
             conn.execute("ALTER TABLE entries ADD COLUMN valid_until TEXT NOT NULL DEFAULT ''")
         if "superseded_by" not in columns:
             conn.execute("ALTER TABLE entries ADD COLUMN superseded_by INTEGER NOT NULL DEFAULT 0")
+        # 0.1.65: query_log-Messfelder (Latenz/Groesse je Suche; Audit 2026-12-23)
+        qcols = [r[1] for r in conn.execute("PRAGMA table_info(query_log)")]
+        for qname, qddl in (("ms", "REAL NOT NULL DEFAULT 0"),
+                            ("chars_out", "INTEGER NOT NULL DEFAULT 0"),
+                            ("tokens_out", "INTEGER NOT NULL DEFAULT 0")):
+            if qname not in qcols:
+                conn.execute(f"ALTER TABLE query_log ADD COLUMN {qname} {qddl}")
         conn.execute("CREATE INDEX IF NOT EXISTS entries_valid_idx ON entries(valid_until)")
         # UPDATE-Trigger auf die indexierten Spalten verengen: alte Trigger aus frueheren
         # Versionen kennen das "OF content, scope" nicht und wuerden bei jedem skill-Update
@@ -2883,7 +2895,8 @@ class Store:
 
     @_heilt_io_fehler
     def log_query(self, query: str, hits: int, best_score: float = 0.0,
-                  channel: str = "prefetch", session_id: str = "") -> None:
+                  channel: str = "prefetch", session_id: str = "",
+                  ms: float = 0.0, chars_out: int = 0, tokens_out: int = 0) -> None:
         """Eine Suchanfrage mitschreiben — Grundlage fuer datengetriebene Gold-Fragen.
 
         Laeuft im Turn-Pfad, deshalb bewusst duenn: ein INSERT plus ein COUNT auf
@@ -2915,9 +2928,10 @@ class Store:
             def arbeit() -> int:
                 cur = conn.execute(
                     "INSERT INTO query_log(created_at, channel, query, hits, best_score, "
-                    "session_id) VALUES(?,?,?,?,?,?)",
+                    "session_id, ms, chars_out, tokens_out) VALUES(?,?,?,?,?,?,?,?,?)",
                     (time.strftime("%Y-%m-%dT%H:%M:%S"), channel, text, int(hits),
-                     float(best_score), session_id or ""))
+                     float(best_score), session_id or "", float(ms), int(chars_out),
+                     int(tokens_out)))
                 neue_id = cur.lastrowid or 0
                 # Rollover exakt statt "ungefaehr": ein COUNT auf 5.000 Zeilen kostet
                 # ~0,05 ms und haelt die Tabelle wirklich klein. Mit einer Modulo-Pruefung

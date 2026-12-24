@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.64"
+PLUGIN_VERSION = "0.1.65"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -131,12 +131,16 @@ def _antwort_muster(kind: str):
     return {"unit": _UNIT_NAME, "pfad": _PATH_NAME, "port": _NUMBER}.get(kind)
 
 
-def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def prefer_answer_type(kind: str, hits: list[dict[str, Any]],
+                       query: str = "") -> list[dict[str, Any]]:
     """Treffer mit passender Antwortform nach vorn, Rest hinten anhaengen.
 
-    Die Reihenfolge innerhalb der beiden Gruppen bleibt die bm25-Reihenfolge. Wuerde der
-    Filter alles wegnehmen (kein Treffer enthaelt die Antwortform), bleibt die Liste
-    unveraendert — der Filter darf nie einen Treffer kosten, nur umsortieren.
+    Die Reihenfolge innerhalb der beiden Gruppen bleibt die bm25-Reihenfolge — ausser bei
+    ``unit``: dort stehen Treffer vorn, deren Unit-Name einen Suchbegriff traegt
+    (0.1.65/T4, Audit 2026-12-23: Frage "Dovecot/IMAP" lieferte email-processor.service
+    vor dovecot.service). Wuerde der Filter alles wegnehmen (kein Treffer enthaelt die
+    Antwortform), bleibt die Liste unveraendert — der Filter darf nie einen Treffer
+    kosten, nur umsortieren.
     """
     if not hits or kind not in ("port", "unit", "pfad"):
         return hits
@@ -150,6 +154,16 @@ def prefer_answer_type(kind: str, hits: list[dict[str, Any]]) -> list[dict[str, 
         else:
             ok = bool(_PATH_NAME.search(text))
         (passt if ok else rest).append(h)
+    if kind == "unit" and passt and query:
+        terms = [t for t in _WORT_RE.findall(query.lower()) if len(t) >= 4]
+        if terms:
+            mit, ohne = [], []
+            for h in passt:
+                text = (h.get("content") or "").lower()
+                units = [m.group(0).lower() for m in _UNIT_NAME.finditer(text)]
+                (mit if any(t in u for u in units for t in terms) else ohne).append(h)
+            if mit:
+                passt = mit + ohne
     return passt + rest if passt else hits
 
 
@@ -191,7 +205,10 @@ SYSTEM_HEAD_HINTS = ("delivery:", "command:", "output:", "exit code",
                      # by a pre-run script." (Cron-/Automation-Turn, Core 2026-12)
                      "collected by a pre-run script",
                      # Pre-Commit-Report-Boxen des lokalen Hooks (Rest nach gestripptem BG-Block)
-                     "warnings (non-blocking)", "-- docs: https://docs.pytest.org")
+                     "warnings (non-blocking)", "-- docs: https://docs.pytest.org",
+                     # Runde 29 (0.1.65): Pre-Commit-/pytest-Reste, gemessen 2026-12-23
+                     "blocking checks", "files skipped due to complete coverage",
+                     "testsuiten erfolgreich")
 # Rahmen-Bloecke: Sie oeffnen einen mehrblockigen Systemtext, der aus vielen Absaetzen
 # besteht (eine SKILL.md hat 30-60 Leerzeilen-Absaetze). Ohne Rahmen-Logik wuerde nur die
 # Marker-Zeile verschwinden und der komplette Skill-Text als Query bleiben — genau der
@@ -214,10 +231,16 @@ MIN_QUERY_CHARS = 3
 _BLOCK_SPLIT = re.compile(r"\n\s*\n")
 
 
+_OK_SUMMARY_RE = re.compile(r"^\d+ ok$")
+
+
 def _ist_system_block(block: str) -> bool:
     """True, wenn der Block ein System-/Prozess-Block ist (Marker oder Kopf-Indikator)."""
     b = block.lstrip()
     if b.startswith(SYSTEM_BLOCK_PREFIXES):
+        return True
+    # Runde 29 (0.1.65): "5 ok" aus Pre-Commit-/Suite-Zusammenfassungen (Audit 2026-12-23)
+    if _OK_SUMMARY_RE.match(b.strip()):
         return True
     head = b[:SYSTEM_HEAD_CHARS].lower()
     return any(hint in head for hint in SYSTEM_HEAD_HINTS)
@@ -292,6 +315,8 @@ FOLLOWUP_WORDS = frozenset((
     "ja", "gerne", "bitte", "danke", "ok", "okay", "passt", "gut", "genau", "weiter",
     "los", "leg", "mach", "das", "so", "mal", "schön", "super", "perfekt", "klar",
     "verstanden", "alles", "und", "dann",
+    # Runde 29 (0.1.65): "go welle 2", "mach welle 3" (die Zahl zieht _WORT_RE nicht mit)
+    "go", "welle",
 ))
 _WORT_RE = re.compile(r"[a-zäöüß]+")
 
@@ -1665,6 +1690,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """BM25-Suche mit hartem Budget. Leerer String = kein Kontext, keine Tokens."""
+        # 0.1.65: Latenz fuer query_log.ms (Audit 2026-12-23)
+        t0 = time.perf_counter()
         if not self._settings.get("enabled", True):
             self._last_hits = 0   # recall_status darf keinen alten Stand weiterzeigen
             return ""
@@ -1713,13 +1740,16 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             # die besten `limit` Treffer fremder Quellen und die Antwort leer, obwohl
             # passende Eintraege existieren (gemessen: 4x memory + 3x skill, maxHits=4,
             # includeSources="skill" -> prefetch "").
-            pool = limit * 3 if kind else limit
+            # 0.1.65 (T4, Audit 2026-12-23): kind=unit braucht einen tieferen Pool —
+            # die Unit-Namen-Treffer stehen bei "Dovecot/IMAP" auf Rang 30/37, limit*3=12
+            # schnitt sie ab, bevor prefer_answer_type sie nach vorn holen konnte.
+            pool = limit * 10 if kind else limit
             if allowed:
                 pool = max(pool, limit * 8)
             store = self._store_instance()
             hits = store.search(query, limit=pool)
             if kind:
-                hits = prefer_answer_type(kind, hits)
+                hits = prefer_answer_type(kind, hits, query)
         except Exception as exc:
             logger.debug("fts5_memory prefetch: %s", exc)
             self._last_hits = 0
@@ -1827,12 +1857,16 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             # gar nicht erst geschrieben und der Zustand ist an der Config ablesbar
             # (queryLog=true bei readOnly=true ergibt keinen Eintrag).
             try:
+                _out_text = "\n".join(lines + ([schluss] if gezeigt else []))
                 store.log_query(query, gezeigt,
                                 hits[0]["score"] if gezeigt else 0.0,
                                 # "+norm" trennt bereinigte von rohen Anfragen: sonst ist
                                 # die Statistik ab dem Einbau nicht mehr vergleichbar.
                                 channel="prefetch+norm" if normalisiert else "prefetch",
-                                session_id=session_id or self._session_id)
+                                session_id=session_id or self._session_id,
+                                ms=(time.perf_counter() - t0) * 1000.0,
+                                chars_out=len(_out_text),
+                                tokens_out=len(_out_text) // 4)
             except Exception as exc:  # pragma: no cover
                 logger.debug("fts5_memory log_query: %s", exc)
         if not gezeigt:
@@ -2047,6 +2081,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         try:
             store = self._store_instance()
             if tool_name == "fts5_memory_search":
+                t_start = time.perf_counter()  # 0.1.65: query_log.ms
                 query = args["query"]
                 # Dieselbe Bereinigung wie im prefetch-Pfad: ein Agent, der einen
                 # System-Block zitiert, sucht sonst mit 30 statt 3 Termen.
@@ -2096,14 +2131,16 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 if allowed:
                     hits = [h for h in hits
                             if (h.get("source") or "").lower() in allowed][:limit]
-                def _log(n_treffer: int, score: float) -> None:
+                def _log(n_treffer: int, score: float, text: str = "") -> None:
                     """Loggt, was im Kontext ankommt — nicht, was die Suche gefunden hat."""
                     if not self._settings.get("queryLog", True):
                         return
                     try:
                         store.log_query(query, n_treffer, score,
                                         channel="tool+norm" if normalisiert else "tool",
-                                        session_id=self._session_id)
+                                        session_id=self._session_id,
+                                        ms=(time.perf_counter() - t_start) * 1000.0,
+                                        chars_out=len(text), tokens_out=len(text) // 4)
                     except Exception as exc:  # pragma: no cover
                         logger.debug("fts5_memory log_query: %s", exc)
 
@@ -2168,7 +2205,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 # fand. Vorher standen 6 im Log bei 2 Ergebnissen im Kontext (Prefetch macht
                 # das seit 0.1.9 genauso) — das Miss-Log ist die Quelle fuer neue Gold-Fragen.
                 _log(stand["n"],
-                     min((r["score"] for r in results[:stand["n"]]), default=0.0))
+                     min((r["score"] for r in results[:stand["n"]]), default=0.0),
+                     ausgabe)
                 return ausgabe
 
             if tool_name == "fts5_memory_context":

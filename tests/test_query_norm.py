@@ -341,3 +341,31 @@ def test_prefetch_followup_liefert_nichts(tmp_path, q):
 def test_prefetch_frage_mit_inhalt_bleibt(tmp_path):
     p = _provider(tmp_path)
     assert "3002" in p.prefetch("Port 3002")
+
+# --- Runde 29 (0.1.65): Rest-Klassen aus dem 14-Tage-Log (Audit 2026-12-23) -----------
+
+
+def test_pre_commit_blocking_checks_box_wird_entfernt():
+    box = ("── 🔴 Blocking Checks ─────────────────────────────────────────────\n"
+           "  📝 README generieren... ✅\n"
+           "  ✅ Schema-Budget: code_intel: 7 Tools, 19,594 Zeichen")
+    assert normalize_query(box) == ""
+    assert normalize_query(box + "\n\n" + FRAGE) == FRAGE
+
+
+def test_pytest_coverage_summary_wird_entfernt():
+    out = ("21 files skipped due to complete coverage.\n"
+           "5455 passed, 40 skipped, 8 warnings in 458.49s (0:07:38)")
+    assert normalize_query(out) == ""
+    assert normalize_query(out + "\n\n" + FRAGE) == FRAGE
+
+
+def test_testsuiten_erfolgreich_und_ok_zeile_werden_entfernt():
+    out = "5 ok\n\nAlle 49 Testsuiten erfolgreich (459 Prüfungen)."
+    assert normalize_query(out) == ""
+    assert normalize_query(out + "\n\n" + FRAGE) == FRAGE
+
+
+@pytest.mark.parametrize("q", ["go welle 2", "go welle 3", "mach welle 2", "mach welle 3"])
+def test_is_followup_only_welle_befehle(q):
+    assert is_followup_only(q)
