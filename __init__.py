@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.66"
+PLUGIN_VERSION = "0.1.67"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -56,8 +56,12 @@ DEFAULTS = {
     # 400 Tokens / 400 Zeichen Snippet = 85,0 % Recall bei 342 Tokens/Turn.
     # 350 / 250 = 85,0 % bei 259 Tokens/Turn — gleicher Recall, 24 % weniger Kontext.
     # Unter 350 faellt der Recall (300 = 82,5 %), ueber 250 bringt das Snippet nichts.
+    # 0.1.67 (Welle A, 24.12.2026, DB-Kopie 34.311 Eintraege): maxHits 4 -> 5 bei
+    # snippetChars 250 und unveraendert 350 Tokens: 88er-Set 89,8 % -> 92,0 % (+2:
+    # C01, F16; paired CI95 [+0,+5]), 45er-Set 95,6 % -> 97,8 % (+1: C01). 6x250
+    # liefert dieselbe Quote mit mehr Zeichen (1.260 vs 1.208 avg) -> 5.
     "prefetchTokens": 350,
-    "maxHits": 4,
+    "maxHits": 5,
     "minScore": 0.0,
     "dbPath": DEFAULT_DB,
     "snippetChars": 250,
@@ -1721,7 +1725,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
         budget_tokens = int(DEFAULTS["prefetchTokens"])
         try:
             budget_tokens = int(self._settings.get("prefetchTokens", DEFAULTS["prefetchTokens"]))
-            limit = int(self._settings.get("maxHits", 4))
+            limit = int(self._settings.get("maxHits", DEFAULTS["maxHits"])
+                        or DEFAULTS["maxHits"])
             min_score = float(self._settings.get("minScore", 0.0) or 0.0)
             snippet = int(self._settings.get("snippetChars", DEFAULTS["snippetChars"]))
         except (TypeError, ValueError, ArithmeticError) as exc:
@@ -1963,6 +1968,11 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
 
     # ------------------------------------------------------------------- Tools
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        # Doku nennt den effektiven Default (Settings, sonst DEFAULTS) — der Wert, den
+        # handle_tool_call tatsaechlich liefert (R9-4-Test); nicht das Modul-Literal.
+        doku_limit = int(self._settings.get("maxHits", DEFAULTS["maxHits"])
+                         or DEFAULTS["maxHits"])
+
         def schema(name: str, description: str, props: dict[str, Any],
                    required: list[str] | None = None) -> dict[str, Any]:
             return {"name": name, "description": description,
@@ -1975,7 +1985,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                    "Pfade, systemd-Unit-Namen, Regeln und fruehere Fakten statt zu raten.",
                    {"query": {"type": "string", "description": "Suchbegriffe, Freitext"},
                     "limit": {"type": "integer",
-                              "description": f"Treffer (default {DEFAULTS['maxHits']}, "
+                              "description": f"Treffer (default {doku_limit}, "
                                              f"max {TOOL_LIMIT_MAX})"},
                     "scope": {"type": "string", "description": "optional: nur ein Scope"},
                     "skill": {"type": "string",
@@ -2173,7 +2183,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                         ensure_ascii=False)
                 # Obergrenze: ohne sie zieht limit=100000 den ganzen Index in den Kontext
                 # (gemessen: 300 Eintraege -> 41.715 Zeichen, Default-Budget ist 6000).
-                standard_limit = int(self._settings.get("maxHits", 4) or 4)
+                standard_limit = int(self._settings.get("maxHits", DEFAULTS["maxHits"])
+                                     or DEFAULTS["maxHits"])
                 limit = self._int_arg(args, "limit", standard_limit)
                 # R13-07: limit=0 meint "Default", nicht "genau ein Treffer".
                 limit = standard_limit if limit <= 0 else min(limit, TOOL_LIMIT_MAX)

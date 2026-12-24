@@ -156,3 +156,11 @@ def test_status_config_meldet_config_fehler(monkeypatch):
     monkeypatch.setattr(plugin, "_CONFIG_FEHLER", "OSError: kaputt")
     prov = plugin.Fts5MemoryProvider(dict(plugin.DEFAULTS))
     assert prov.get_status_config({})["configFehler"] == "OSError: kaputt"
+
+
+def test_default_maxHits_ist_fuenf_seit_01167():
+    # 0.1.67 (Welle A): maxHits 4 -> 5 bei snippetChars 250, Messung in MEASUREMENT.md.
+    assert plugin.DEFAULTS["maxHits"] == 5
+    assert plugin.DEFAULTS["snippetChars"] == 250
+    prov = plugin.Fts5MemoryProvider(dict(plugin.DEFAULTS))
+    assert prov.get_status_config(None)["maxHits"] == 5

@@ -52,7 +52,7 @@ memory:
   fts5Memory:
     enabled: true
     prefetchTokens: 350    # hard budget for the injected block
-    maxHits: 4             # hits per turn
+    maxHits: 5             # hits per turn (0.1.67: 4 -> 5, Messung in MEASUREMENT.md)
     minScore: 0.0          # RELATIVE Schwelle 0..1 gegen den besten Treffer (bm25 ist
                            # negativ; ein absoluter Cutoff wie 0.5 verwirft alles)
     snippetChars: 250      # truncation per hit

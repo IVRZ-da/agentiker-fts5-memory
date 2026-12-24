@@ -6,6 +6,30 @@
 > Bei 88 Fragen ist eine Frage 1,14 pp — Entscheidungen brauchen deshalb den
 > Bootstrap-Vergleich, nicht den Prozentpunkt.
 
+## Welle A — 5 Treffer bei 250 Zeichen (0.1.67, 2026-12-24)
+
+Anlass: Welle-A-Audit vom 24.12. — `maxHits` 4 → 5 bei `snippetChars` 250 und
+unveraendert `prefetchTokens` 350. Messung auf DB-Kopie (34.311 Eintraege, Schema v7),
+paariger Bootstrap (4000 Resamples), `tests/bench.py` + eigenes Skript
+(`t3_bench_bootstrap.py`).
+
+| Set | Config | Quote | Misses | Diff zur Basis (CI95) |
+|---|---|---|---|---|
+| 45er | 4×250 (alt) | 95,6 % (43/45) | K07, C01 | — |
+| 45er | 5×250 | 97,8 % (44/45) | K07 | +1 (C01) [+0, +3] |
+| 45er | 6×250 | 97,8 % (44/45) | K07 | +1 (C01) |
+| 88er | 4×250 (alt) | 89,8 % (79/88) | K07 C01 U12 F16 F17 F18 F21 F22 F27 | — |
+| 88er | 5×250 | 92,0 % (81/88) | K07 U12 F17 F18 F21 F22 F27 | +2 (C01, F16) [+0, +5] |
+| 88er | 6×250 | 92,0 % (81/88) | wie 5×250 | +2 |
+
+- Blockgroesse im 350-Token-Budget (Cap 1.400 Zeichen): 5×250 avg 1.208 / max 1.380;
+  6×250 avg 1.260 / max 1.383.
+- CI schliesst 0 ein (kleine n, paarig) — befuerwortet, nicht bewiesen; beide Suiten
+  zeigen denselben Gewinn ohne Verlust. Entscheidung: `maxHits` 5, `snippetChars` 250
+  bleibt. 6×250 verworfen (gleiche Quote, mehr Zeichen).
+- 0.1.67 gehoert in denselben Zweig wie 0.1.66; 0.1.66 (query_log `chars_in`/`skip_reason`
+  + Skip-Zeilen) aendert am Ranking nichts.
+
 ## Erweiterte Messbasis (0.1.6, 2026-11-21)
 
 88 Fragen (45 kuratiert + 44 einzeln geprüft, 5 negativ), Store 21.090 Einträge,

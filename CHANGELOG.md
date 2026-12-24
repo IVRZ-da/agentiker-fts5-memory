@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.67] — 2026-12-24
+
+**Welle A/T3 — `maxHits` 4 → 5 bei `snippetChars` 250 (gleiches 350-Token-Budget).**
+
+- **Messung** (DB-Kopie, 34.311 Eintraege, Schema v7, paariger Bootstrap 4000):
+  88er-Set 89,8 % → 92,0 % (+2: C01, F16; CI95 [+0, +5]); 45er-Set 95,6 % → 97,8 %
+  (+1: C01); keine Verluste. 6×250 identisch in der Quote, aber mehr Zeichen
+  (1.260 vs 1.208 avg) → verworfen. Block bleibt unter dem 1.400-Zeichen-Cap
+  (5×250 max 1.380). CI schliesst 0 ein → befuerwortet, nicht bewiesen; beide Suiten
+  zeigen denselben Gewinn.
+- `DEFAULTS["maxHits"]` 4 → 5 (`__init__.py`), README-Defaults-Block, neuer Abschnitt
+  in `MEASUREMENT.md`, Test `test_default_maxHits_ist_fuenf_seit_01167` in
+  `tests/test_config_schema.py`.
+- 0.1.66 (query_log `chars_in`/`skip_reason` + Skip-Zeilen) aendert am Ranking nichts.
+
 ## [0.1.66] — 2026-12-24
 
 **Welle A/T1 — query_log-Messlücke: `chars_in` + `skip_reason` + Skip-Zeilen. Der Effekt

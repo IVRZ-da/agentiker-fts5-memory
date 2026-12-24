@@ -43,7 +43,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             env_fallbacks=("FTS5_MEMORY_TOKENS",),
         ),
         ProviderField(
-            key="maxHits", label="Treffer pro Turn", kind=KIND_NUMBER, default="4",
+            key="maxHits", label="Treffer pro Turn", kind=KIND_NUMBER, default="5",
             description="Treffer pro Turn im Prefetch", info="Erlaubt 1-20, Schritt 1.",
             inline=True, env_fallbacks=("FTS5_MEMORY_MAX_HITS",),
         ),
