@@ -211,6 +211,31 @@ class TestMemoryWriteSpiegelung:
         provider.on_memory_write("irgendwas_neues", "memory", "sollte ignoriert werden")
         assert provider._store_instance().stats()["entries"] == vorher
 
+    def test_add_mit_datei_twin_wird_nicht_gespiegelt(self, provider):
+        """Welle B/T4 (0.1.69): Datei-Origin ist Master — kein memory-tool-Dublett."""
+        store = provider._store_instance()
+        text = "Fakt der schon in MEMORY.md steht und gespiegelt wuerde"
+        store.add(text, source="memory", origin="/home/jo/.hermes/memories/MEMORY.md",
+                  scope="memory:7")
+        vorher = store.stats()["entries"]
+        provider.on_memory_write("add", "memory", text)
+        assert store.stats()["entries"] == vorher
+        zeilen = store._connect().execute(
+            "SELECT count(*) FROM entries WHERE origin='memory-tool'").fetchone()[0]
+        assert zeilen == 0
+
+    def test_replace_mit_datei_twin_spiegelt_nicht(self, provider):
+        alt = "Kalter Fakt 7711"
+        neu = "Neuer Fakt 7712 steht in USER.md"
+        provider.on_memory_write("add", "memory", alt)
+        store = provider._store_instance()
+        store.add(neu, source="user", origin="/tmp/x/memories/USER.md", scope="user:1")
+        provider.on_memory_write("replace", "memory", neu, {"previous_content": alt})
+        zeilen = store._connect().execute(
+            "SELECT count(*) FROM entries WHERE origin='memory-tool' AND hash IN "
+            "(SELECT hash FROM entries WHERE content=?)", (neu,)).fetchone()[0]
+        assert zeilen == 0
+
     def test_memory_tool_fakt_ueberlebt_den_reindex(self, provider):
         """Regression: origin=memory-tool muss in PROTECTED_ORIGINS stehen.
 

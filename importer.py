@@ -402,10 +402,14 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
                                             under=_scan_wurzeln(),
                                             unterbrochen=unlesbar,
                                             home_tag=HOME_TAG)
+        # Welle B/T4 (0.1.69): Datei-Origin ist Master — identische memory-tool-Zeilen
+        # (Spiegel aus on_memory_write) entfernen, sonst steht derselbe Fakt doppelt.
+        tool_dupes = store.drop_tool_duplicates([p for p in gelesen if p in MEMORIES])
     else:  # pragma: no cover - nur fuer Altvergleiche
         result = {"added": store.add_many(items), "removed": 0,
                   "superseded": 0, "reactivated": 0}
         stale = 0
+        tool_dupes = 0
 
     store.set_meta("last_index_run", time.strftime("%Y-%m-%dT%H:%M:%S"))
     store.set_meta("last_index_added", str(result["added"]))
@@ -422,6 +426,7 @@ def import_all(store: "Store | None", dry_run: bool = False, verbose: bool = Fal
     return {"dry_run": False, "candidates": len(items), "origins": len(by_origin),
             "added": result["added"], "removed": result["removed"], "stale": stale,
             "superseded": result["superseded"], "reactivated": result["reactivated"],
+            "tool_dupes_removed": tool_dupes,
             "optimized": bool(geaendert), "stats": store.stats()}
 
 

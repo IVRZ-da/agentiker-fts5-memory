@@ -20,7 +20,8 @@ ORIGIN = "skills/demo/SKILL.md"
 @pytest.fixture()
 def store(tmp_path):
     st = Store(os.path.join(str(tmp_path), "s.db"))
-    return st
+    yield st
+    st.close()
 
 
 def _replace(st, texte):

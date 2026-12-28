@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.69] — 2026-12-28
+
+**Welle B/T3 — Such-Dedupe: Befund + Regressionstests (kein Verhaltens-Diff).**
+
+- Befund: `search()` dedupliziert textidentische Treffer bereits seit R26-B7
+  (`gesehen_text`, store.py:3346-3368); Messung 88er-Bench: alle 88 Queries liefern 5
+  Treffer, 0 Duplikatzeilen im Pool. Bestand: 44 Gruppen / 134 extra Zeilen / 19.203
+  Bytes von 15,7 MB content (0,12 %) — kein Index-Eingriff (Skill-Filter-Recall).
+- Regressionstests in `tests/test_store.py`: Identischer Text aus zwei Origins → ein
+  Treffer; limit wird trotz Duplikaten aufgefuellt; kein `_prio` in der Rueckgabe.
+- **Welle B/T4 — Memory-Spiegel**: Datei-Origin (memories/MEMORY.md|USER.md) ist Master.
+  `Store.has_file_twin()` + `drop_tool_duplicates()`; `on_memory_write` spiegelt
+  identische Datei-Fakten nicht mehr, `import_all` raeumt bestehende memory-tool-Dubletten
+  auf (`tool_dupes_removed`). Live 5 memory-tool-Dubletten entfernt (Backup
+  memory.db.bak-dedupe-20261228-184256, Trockenlauf 5 -> danach 0).
+- Testhygiene: Stores in `test_runde16.py`, `test_runde17.py`, `test_supersession.py`
+  werden geschlossen (GC-ResourceWarning `unclosed database` brach den Pre-Commit-Pytest
+  unter Coverage sporadisch ab).
+
 ## [0.1.68] — 2026-12-26
 
 **Welle B/T1 — Follow-up-Whitelist erweitert (Bestaetigungs-/Kommandowoerter).**

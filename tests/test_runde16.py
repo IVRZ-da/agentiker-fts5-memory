@@ -16,8 +16,21 @@ from fts5_memory.store import Store
 DOC = "/home/jo/.hermes/skills/ivory-green/demo/SKILL.md"
 
 
+_OFFEN = []
+
+
+@pytest.fixture(autouse=True)
+def _stores_schliessen():
+    """Pre-Commit/Coverage GC'd nicht benutzte Stores und meldet ResourceWarning."""
+    yield
+    while _OFFEN:
+        _OFFEN.pop().close()
+
+
 def _store(tmp_path, name="m.db"):
-    return Store(str(tmp_path / name))
+    st = Store(str(tmp_path / name))
+    _OFFEN.append(st)
+    return st
 
 
 def _prov(tmp_path, name="p.db", **extra):

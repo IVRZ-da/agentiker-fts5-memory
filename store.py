@@ -3325,6 +3325,46 @@ class Store:
         # Aufrufer-Transaktion laeuft der Loeschvorgang jetzt als SAVEPOINT darin.
         return _in_schreib_tx(self, conn, "fts5_forget_content", arbeit)
 
+    # Welle B/T4 (0.1.69): Datei-Origin (memories/MEMORY.md|USER.md) ist Master; der
+    # on_memory_write-Spiegel (origin 'memory-tool') legte textidentische Zeilen doppelt
+    # ab (10 Paare in der Live-DB, 2026-12-26). Die Suche dedupliziert Text zwar schon
+    # (R26-B7), die Zeilen kosteten aber Index und sauberes replace/remove.
+
+    def has_file_twin(self, content: str) -> bool:
+        """True, wenn derselbe Inhalt (normalisiert) schon als Gedaechtnis-Datei-Zeile gilt."""
+        text = (content or "").strip()
+        if not text:
+            return False
+        h = _norm_hash(text)
+        row = self._connect().execute(
+            "SELECT 1 FROM entries WHERE hash=? AND valid_until='' "
+            "AND (origin LIKE '%/memories/MEMORY.md' OR origin LIKE '%/memories/USER.md') "
+            "LIMIT 1", (h,)).fetchone()
+        return row is not None
+
+    def drop_tool_duplicates(self, memory_origins: list[str], dry_run: bool = False) -> int:
+        """Entfernt gueltige memory-tool-Zeilen, die identisch zu Gueltigen der Datei-Origins sind.
+
+        Rueckgabe: Anzahl betroffener Zeilen (dry_run: nur gezaehlt, nichts geloescht).
+        """
+        if not memory_origins:
+            return 0
+        conn = self._connect()
+        platz = ",".join("?" for _ in memory_origins)
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM entries WHERE origin='memory-tool' AND valid_until='' AND hash IN "
+            f"(SELECT hash FROM entries WHERE valid_until='' AND origin IN ({platz}))",
+            list(memory_origins))]
+        if not ids or dry_run:
+            return len(ids)
+
+        def arbeit() -> int:
+            conn.execute("DELETE FROM entries WHERE id IN (%s)" % ",".join("?" for _ in ids), ids)
+            self._raeume_tote_verweise(conn)
+            return len(ids)
+
+        return _in_schreib_tx(self, conn, "fts5_drop_tool_duplicates", arbeit)
+
     # ------------------------------------------------------------------ reads
     @_heilt_io_fehler
     def search(self, query: str, limit: int = 6, scope: str = "",

@@ -6,6 +6,17 @@
 > Bei 88 Fragen ist eine Frage 1,14 pp — Entscheidungen brauchen deshalb den
 > Bootstrap-Vergleich, nicht den Prozentpunkt.
 
+## Welle B — Such-Dedupe (0.1.69, 2026-12-28)
+
+Befund (DB-Kopie 34.311 Eintraege, 88er-Bench):
+- `search()` dedupliziert textidentische Treffer seit R26-B7 (normalisierter content,
+  `gesehen_text`, store.py:3346-3368), vor dem limit-Schnitt.
+- 88 Queries: alle liefern 5 Treffer, 0 Duplikatzeilen im Pool (pool_cap 24).
+- Bestand: 44 Gruppen (178 Zeilen, 134 extra), 19.203 Bytes extra von 15.761.595 Bytes
+  content (0,12 %); scout 19 Gruppen, skills 15, memory-tool/'' 5, session/delegation 5.
+- Ein Index-Eingriff (Zeilen loeschen) spart nichts Messbares und wuerde den
+  skill-Filter-Recall gefaehrden → verworfen. Neu nur Regressionstests (test_store.py).
+
 ## Welle B — Follow-up-Whitelist (0.1.68, 2026-12-26)
 
 Anlass: Welle-B-Audit — kurze Bestaetigungen wie „hab ich gemacht“ (15 Zeichen, hits=5,

@@ -8,13 +8,27 @@ fehlt die Antwort auf "wodurch wurde B abgeloest".
 """
 from __future__ import annotations
 
+import pytest
 from fts5_memory.store import Store
 
 DOC = "/home/jo/.hermes/skills/ivory-green/demo/SKILL.md"
 
 
+_OFFEN = []
+
+
+@pytest.fixture(autouse=True)
+def _stores_schliessen():
+    """Pre-Commit/Coverage GC'd nicht benutzte Stores und meldet ResourceWarning."""
+    yield
+    while _OFFEN:
+        _OFFEN.pop().close()
+
+
 def _store(tmp_path):
-    return Store(str(tmp_path / "m.db"))
+    st = Store(str(tmp_path / "m.db"))
+    _OFFEN.append(st)
+    return st
 
 
 def _replace(st, texte):

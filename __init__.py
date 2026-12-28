@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.68"
+PLUGIN_VERSION = "0.1.69"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -1959,7 +1959,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             previous = str(meta.get("previous_content") or meta.get("old_text") or "")
 
             if action == "add":
-                if content:
+                if content and not store.has_file_twin(content):
                     store.add(content, source=source, origin=TOOL_ORIGIN, scope=scope)
                 return
 
@@ -1967,7 +1967,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             # aeltere Caller den alten Eintrag ebenfalls verlieren.
             if action in {"replace", "patch", "remove"}:
                 removed = store.forget_content(previous, origin=TOOL_ORIGIN) if previous else 0
-                if action != "remove" and content:
+                if action != "remove" and content and not store.has_file_twin(content):
                     store.add(content, source=source, origin=TOOL_ORIGIN, scope=scope)
                 if action != "remove" and not removed and previous:
                     logger.debug("fts5_memory on_memory_write: previous_content ohne Treffer "

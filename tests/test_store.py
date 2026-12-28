@@ -1207,3 +1207,78 @@ def test_whitespace_varianten_sind_ein_fakt(tmp_path):
     st.close()
     assert zweiter is None
     assert zeilen == 1
+
+
+# --- Welle B/T3 (0.1.69): Such-Dedupe ueber Origin-Grenzen ----------------------------
+
+def test_suche_dedupliziert_identischen_text_aus_zwei_origins(tmp_path):
+    """R26-B7: derselbe Absatz in MEMORY.md und einer SKILL.md belegt EINEN Treffer."""
+    db = os.path.join(str(tmp_path), "d.db")
+    st = Store(db)
+    text = "Firecrawl laeuft auf Port 3002 und ist nur lokal erreichbar"
+    assert st.add(text, source="memory", origin="memory-tool") is not None
+    assert st.add(text, source="skill", origin="skills/x/SKILL.md") is not None
+    treffer = st.search("Firecrawl Port 3002", limit=5)
+    st.close()
+    assert len(treffer) == 1
+    assert treffer[0]["content"] == text
+
+
+def test_suche_fuellt_limit_trotz_duplikaten_auf(tmp_path):
+    """Dedupe darf das limit nicht verkuerzen: 5 unique Treffer, keine < limit-Rueckgabe."""
+    db = os.path.join(str(tmp_path), "f.db")
+    st = Store(db)
+    for i in range(5):
+        st.add(f"Port 3002 Dienst Nummer {i} laeuft auf dem Hetzner Host", source="skill",
+               origin=f"skills/dienst-{i}/SKILL.md")
+    st.add("Port 3002 Dienst Nummer 0 laeuft auf dem Hetzner Host", source="memory",
+           origin="memory-tool")
+    treffer = st.search("Port 3002 Hetzner", limit=5)
+    st.close()
+    inhalte = [t["content"] for t in treffer]
+    assert len(treffer) == 5
+    assert len(set(inhalte)) == 5
+
+
+def test_suche_dedupe_laesst_keinen_prio_schluessel_stehen(tmp_path):
+    """Die interne Pool-Prioritaet (_prio) darf nicht in der Rueckgabe landen."""
+    db = os.path.join(str(tmp_path), "p.db")
+    st = Store(db)
+    st.add("Firecrawl laeuft auf Port 3002")
+    st.add("Firecrawl Port 3002 am lokalen Host")
+    treffer = st.search("Firecrawl Port 3002", limit=5)
+    st.close()
+    assert treffer
+    assert all("_prio" not in t for t in treffer)
+    assert [t["score"] for t in treffer] == sorted(t["score"] for t in treffer)
+
+
+# --- Welle B/T4 (0.1.69): Memory-Spiegel (Datei-Origin ist Master) --------------------
+
+def test_has_file_twin_erkennt_memory_datei_zeile(tmp_path):
+    db = os.path.join(str(tmp_path), "h.db")
+    st = Store(db)
+    st.add("Fakt mit Datei", source="memory", origin="/home/x/.hermes/memories/USER.md",
+           scope="user:1")
+    twin = st.has_file_twin("Fakt   mit Datei")
+    fremd = st.has_file_twin("Fakt anderes")
+    st.close()
+    assert twin is True
+    assert fremd is False
+
+
+def test_drop_tool_duplicates_entfernt_nur_datei_twins(tmp_path):
+    db = os.path.join(str(tmp_path), "t.db")
+    st = Store(db)
+    datei = "/x/memories/MEMORY.md"
+    st.add("Fakt doppelt", source="memory", origin=datei, scope="memory:1")
+    st.add("Fakt doppelt", source="memory", origin="memory-tool", scope="memory")
+    st.add("Fakt nur tool", source="memory", origin="memory-tool", scope="memory")
+    trocken = st.drop_tool_duplicates([datei], dry_run=True)
+    echt = st.drop_tool_duplicates([datei])
+    rest = [r[0] for r in st._connect().execute(
+        "SELECT content FROM entries WHERE valid_until='' AND origin='memory-tool'")]
+    st.close()
+    assert trocken == 1
+    assert echt == 1
+    assert rest == ["Fakt nur tool"]
