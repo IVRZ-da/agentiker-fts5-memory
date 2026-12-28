@@ -6,6 +6,23 @@
 > Bei 88 Fragen ist eine Frage 1,14 pp — Entscheidungen brauchen deshalb den
 > Bootstrap-Vergleich, nicht den Prozentpunkt.
 
+## Welle B — Follow-up-Whitelist (0.1.68, 2026-12-26)
+
+Anlass: Welle-B-Audit — kurze Bestaetigungen wie „hab ich gemacht“ (15 Zeichen, hits=5,
+best_score -12.0) und „ja mach den plan“ liefen als normaler Prefetch durch.
+
+Replay `query_log` (DB-Kopie, 1177 Zeilen channel prefetch/prefetch+norm, 30 Tage):
+
+| Stand | gated Zeilen | Anteil | marginal |
+|---|---|---|---|
+| alte Liste (27 Woerter) | 258 | 21,9 % | — |
+| erweiterte Liste (+52 Woerter) | 286 | 24,3 % | +28 Zeilen / 26 distinct |
+
+Alle 26 marginal neu geskippten Queries haben negativen `best_score` (-5,9 bis -12,9),
+keine Inhaltsfrage darunter. Negativ-Tests unveraendert negativ („wie gehts weiter?“,
+„Port 3002“, „mach code intel commit“, „ja aber wo steht der port“).
+Wörter mit Ziffern (v11, p3, 15) bleiben aussen vor — Tokens mit Ziffern blockieren weiter.
+
 ## Welle A — 5 Treffer bei 250 Zeichen (0.1.67, 2026-12-24)
 
 Anlass: Welle-A-Audit vom 24.12. — `maxHits` 4 → 5 bei `snippetChars` 250 und

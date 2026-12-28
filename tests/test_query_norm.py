@@ -318,7 +318,12 @@ def test_r28_beispiele_sind_idempotent():
 # --- Runde 28: Follow-up-Gate (131 von 610 Prefetch-Queries im 14-Tage-Log) -------------
 
 @pytest.mark.parametrize("q", ["leg los", "weiter", "mach weiter", "ja bitte", "ja mach das",
-                               "ja leg los", "ja gerne", "gut so", "passt, danke!"])
+                               "ja leg los", "ja gerne", "gut so", "passt, danke!",
+                               # Welle B (0.1.68): gemessene Bestaetigungs-/Kommandowörter
+                               "hab ich gemacht", "ja mach den plan", "mach einen plan",
+                               "beides", "mach beides", "setze um", "runde 12 bitte",
+                               "prüfe das erstmal", "schau es dir an", "zieh nach",
+                               "neugestartet mach weiter", "erst plan", "option 1 dann option 2"])
 def test_is_followup_only_floskeln(q):
     assert is_followup_only(q)
 
@@ -326,7 +331,10 @@ def test_is_followup_only_floskeln(q):
 @pytest.mark.parametrize("q", ["Auf welchem Port laeuft die Firecrawl API?", "wie gehts weiter?",
                                "weiter mit dem bughunt auf scout", "Port 3002",
                                "mach code intel commit", "ja aber wo steht der port",
-                               "leg los erst fixwellen"])
+                               "leg los erst fixwellen",
+                               # Welle B: Inhaltsfragen mit weichen Woertern bleiben offen
+                               "erstelle eine uebersicht der ports", "plan den umbau",
+                               "mach die tests gruen"])
 def test_is_followup_only_laesst_fragen(q):
     assert not is_followup_only(q)
 

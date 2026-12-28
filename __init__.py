@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.67"
+PLUGIN_VERSION = "0.1.68"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -321,6 +321,18 @@ FOLLOWUP_WORDS = frozenset((
     "verstanden", "alles", "und", "dann",
     # Runde 29 (0.1.65): "go welle 2", "mach welle 3" (die Zahl zieht _WORT_RE nicht mit)
     "go", "welle",
+    # Welle B (0.1.68, 2026-12-26): Bestaetigungs-/Kommandowörter aus dem 30-Tage-Replay
+    # (1177 prefetch-Zeilen): marginal 28 Zeilen / 26 distinct mehr, alle best_score
+    # negativ (-5.9 bis -12.9); z. B. "hab ich gemacht", "ja mach den plan", "beides",
+    # "setze um", "runde 12 bitte". "wie" bleibt absichtlich aussen -> "wie gehts
+    # weiter?" ist weiter Inhaltsfrage (Negativ-Test).
+    "hab", "ich", "habe", "gemacht", "erledigt", "fertig", "gestartet", "neustart",
+    "neugestartet", "starte", "starten", "startest", "setze", "setzen", "umsetzen", "um",
+    "noch", "nach", "zieh", "nachziehen", "beides", "sofort", "jetzt", "erstmal",
+    "einmal", "schau", "prüfe", "nimm", "mit", "auch", "dir", "es", "an", "aus", "den",
+    "einen", "eine", "plan", "erstellen", "erstelle", "bauen", "daraus", "option",
+    "variante", "runde", "phase", "neue", "version", "machn", "dran", "sind", "erst",
+    "siehts", "gehts",
 ))
 _WORT_RE = re.compile(r"[a-zäöüß]+")
 

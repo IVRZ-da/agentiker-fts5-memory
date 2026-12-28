@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.68] — 2026-12-26
+
+**Welle B/T1 — Follow-up-Whitelist erweitert (Bestaetigungs-/Kommandowoerter).**
+
+- Replay ueber 1177 Prefetch-Zeilen des 30-Tage-`query_log` (Read-only-Kopie):
+  Follow-up-Gate greift +28 Zeilen (26 distinct, 21,9 % -> 24,3 %), alle mit negativem
+  `best_score` (-5,9 bis -12,9). Referenzfaelle 2026-12-26: „hab ich gemacht“,
+  „ja mach den plan“.
+- `FOLLOWUP_WORDS` um gemessene Woerter erweitert (`__init__.py`); „wie“ bleibt absichtlich
+  aussen, „wie gehts weiter?“ bleibt Inhaltsfrage (Negativ-Test).
+- Tests in `tests/test_query_norm.py` um 13 Positiv- und 3 Negativfaelle erweitert.
+
 ## [0.1.67] — 2026-12-24
 
 **Welle A/T3 — `maxHits` 4 → 5 bei `snippetChars` 250 (gleiches 350-Token-Budget).**
