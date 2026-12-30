@@ -227,9 +227,22 @@ def test_approve_unbekannte_payload_aktion(prov, gate):
     assert (pending / f"{record['id']}.json").exists(), "Record bleibt bei Fehler stehen"
 
 
-def test_pending_tool_im_schema(prov):
+def test_pending_tool_im_schema(prov, gate):
+    # 0.1.70: Schema nur bei aktivem Gate — ohne Gate waere es tote Eager-Flaeche.
+    wa, _pending = gate
+    wa.enabled = True
     namen = {s["name"] for s in prov.get_tool_schemas()}
     assert "fts5_memory_pending" in namen
+    wa.enabled = False
+    namen = {s["name"] for s in prov.get_tool_schemas()}
+    assert "fts5_memory_pending" not in namen
+
+
+def test_write_approval_aktiv_faellt_ohne_hostmodul_auf_false(monkeypatch):
+    # Kein Host-Modul importierbar -> Gate gilt als aus (wie _hook_gate: direkt schreiben).
+    monkeypatch.setitem(sys.modules, "tools", None)
+    monkeypatch.setitem(sys.modules, "tools.write_approval", None)
+    assert plugin._write_approval_aktiv() is False
 
 
 # ------------------------------------------------------------------ Hooks

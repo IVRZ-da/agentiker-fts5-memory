@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.69"
+PLUGIN_VERSION = "0.1.70"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -1052,6 +1052,24 @@ def _write_gate(summary: str, detail: str, payload: dict[str, Any]) -> Optional[
                       ensure_ascii=False)
 
 
+def _write_approval_aktiv() -> bool:
+    """True, wenn ``memory.write_approval`` im Host aktiv ist (Gate an).
+
+    Ohne Gate ist das Pending-Werkzeug totes Schema: Tool-Writes und Hooks schreiben
+    direkt, es entsteht nie ein Record. Hermes injiziert Memory-Provider-Tools immer
+    eager (memory_manager_tools::inject_memory_provider_tools, kein Deferral-Seam) —
+    jedes Schema kostet jeden Turn (gemessen 106,8 Tok/Turn bei 0 Calls in 30 Tagen).
+    Deshalb erscheint ``fts5_memory_pending`` nur, wenn das Gate es braucht.
+    Fehlt das Host-Modul (Standalone/Hook-Lauf), gilt das Gate als aus — dieselbe
+    Richtung wie ``_hook_gate`` (ohne Modul wird direkt geschrieben, nie gestaged).
+    """
+    try:
+        from tools import write_approval as wa
+        return bool(wa.write_approval_enabled(wa.MEMORY))
+    except Exception:
+        return False
+
+
 def _hook_gate(summary: str, payload: dict[str, Any], origin: str) -> bool:
     """Gate fuer die Auto-Writes der Hooks. ``True`` = jetzt schreiben, ``False`` = gestaged.
 
@@ -1991,7 +2009,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                     "parameters": {"type": "object", "properties": props,
                                    "required": required or []}}
 
-        return [
+        schemas = [
             schema("fts5_memory_search",
                    "Exakte Volltextsuche im lokalen FTS5-Memory (BM25). Nutze es fuer Ports, "
                    "Pfade, systemd-Unit-Namen, Regeln und fruehere Fakten statt zu raten.",
@@ -2043,14 +2061,21 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                    "Selbstdiagnose im laufenden Prozess: tote Datei-Handles auf memory.db*, "
                    "registrierte Verbindungen, WAL-Zustand. Fuer Fehlersuche bei "
                    "'disk I/O error'.", {}),
-            schema("fts5_memory_pending",
-                   "Listet, genehmigt oder verwirft wartende FTS5-Memory-Schreibvorgaenge "
-                   "(aktiv bei memory.write_approval).",
-                   {"action": {"type": "string",
-                               "description": "list (default) | approve | reject"},
-                    "id": {"type": "string",
-                           "description": "Pending-ID (8 Hex-Zeichen) fuer approve/reject"}}),
         ]
+        # 0.1.70 (Plugin-Ökonomie): Das Pending-Tool kostet als eager Schema jeden Turn
+        # (106,8 Tok/Turn gemessen), wird ohne aktives Gate aber nie aufgerufen (0 Calls in
+        # 30 Tagen, memory.write_approval=false). Schema deshalb nur bei aktivem Gate.
+        if _write_approval_aktiv():
+            schemas.append(
+                schema("fts5_memory_pending",
+                       "Listet, genehmigt oder verwirft wartende FTS5-Memory-Schreibvorgaenge "
+                       "(aktiv bei memory.write_approval).",
+                       {"action": {"type": "string",
+                                   "description": "list (default) | approve | reject"},
+                        "id": {"type": "string",
+                               "description": "Pending-ID (8 Hex-Zeichen) fuer approve/reject"}}),
+            )
+        return schemas
 
     @staticmethod
     def _banner(rahmen: str, grund: str, budget_tokens: int, kurz: str) -> str:

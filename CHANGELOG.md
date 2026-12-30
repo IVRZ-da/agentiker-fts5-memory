@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.70] — 2026-12-30
+
+**Plugin-Ökonomie — `fts5_memory_pending` nur bei aktivem `memory.write_approval`.**
+
+- Hermes injiziert Memory-Provider-Tools immer eager (`inject_memory_provider_tools`,
+  kein Deferral-Seam): 8 Schemas = 3.612 Zeichen ≈ 903 Tok/Turn = 4,7 % des Tool-Prompts
+  (40 Tools, 19.281 Tok, 2026-12-30). `fts5_memory_pending` allein kostet 106,8 Tok/Turn
+  bei 0 Calls in 30 Tagen (auch all-time 0) — `memory.write_approval` ist false.
+- `get_tool_schemas()` haengt das Pending-Schema an `_write_approval_aktiv()`
+  (`tools.write_approval.write_approval_enabled("memory")`). Ohne Gate 7 Tools, mit Gate 8;
+  fehlendes Host-Modul = Gate aus (gleiche Richtung wie `_hook_gate` — direkt schreiben).
+  `handle_tool_call` unveraendert, das Werkzeug bleibt bei aktivem Gate klickbar.
+- Tests: `test_provider::test_tool_schemas` deterministisch per monkeypatch (7 ↔ 8),
+  `test_write_approval::test_pending_tool_im_schema` positiv + negativ, Fallback-Test ohne
+  Hostmodul.
+
 ## [0.1.69] — 2026-12-28
 
 **Welle B/T3 — Such-Dedupe: Befund + Regressionstests (kein Verhaltens-Diff).**

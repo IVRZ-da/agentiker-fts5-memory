@@ -6,6 +6,30 @@
 > Bei 88 Fragen ist eine Frage 1,14 pp — Entscheidungen brauchen deshalb den
 > Bootstrap-Vergleich, nicht den Prozentpunkt.
 
+## Plugin-Ökonomie — Eager-Tool-Fläche (0.1.70, 2026-12-30)
+
+Messung am letzten Tool-Prompt (system_prompts rowid 686, 40 Tools, 77.127 chars ≈ 19.281 Tok):
+
+| Tool | Tok/Turn | Calls 30d | Kosten-Nutzen |
+|---|---|---|---|
+| fts5_memory_search | 203,2 | 109 | Hauptpfad |
+| fts5_memory_add | 152,5 | 67 | |
+| fts5_memory_context | 136,2 | 5 | |
+| fts5_memory_list | 115,5 | 3 | |
+| fts5_memory_pending | 106,8 | 0 | tote Flaeche ohne Gate |
+| fts5_memory_doctor | 75,2 | 8 | |
+| fts5_memory_forget | 60,2 | 6 | |
+| fts5_memory_stats | 53,2 | 28 | |
+| **Summe eager** | **903** | 224 | 4,7 % des Tool-Prompts |
+
+- Root-Cause Eager: `agent/memory_manager_tools.py::inject_memory_provider_tools` haengt
+  die Provider-Schemas direkt an `agent.tools`; Gate ist nur das Toolset `memory`, kein
+  `tool_search`-Deferral (Plugin-Tools werden deferrt, Provider-Tools nicht).
+- Prefetch-Block daneben: 1.215 chars ≈ 304 Tok (26/26 Calls seit 12-28 liefern einen Block,
+  Budget 350 = Cap 1.368 chars); `system_prompt_block` 167 chars ≈ 42 Tok.
+- Entscheidung 0.1.70: `fts5_memory_pending` nur bei aktivem `memory.write_approval` im
+  Schema (−106,8 Tok/Turn, kein Verhaltens-Diff bei aktivem Gate).
+
 ## Welle B — Such-Dedupe (0.1.69, 2026-12-28)
 
 Befund (DB-Kopie 34.311 Eintraege, 88er-Bench):

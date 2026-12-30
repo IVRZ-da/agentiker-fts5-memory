@@ -68,7 +68,15 @@ class TestAbcVertrag:
         sig = provider.identity_signature()
         assert sig["provider"] == "fts5_memory" and sig["version"] == plugin.PLUGIN_VERSION
 
-    def test_tool_schemas(self, provider):
+    def test_tool_schemas(self, provider, monkeypatch):
+        # 0.1.70: fts5_memory_pending ist nur bei aktivem memory.write_approval im Schema
+        # (eager Provider-Tools kosten jeden Turn; gemessen 106,8 Tok/Turn, 0 Calls in 30d).
+        monkeypatch.setattr(plugin, "_write_approval_aktiv", lambda: False)
+        names = {s["name"] for s in provider.get_tool_schemas()}
+        assert names == {"fts5_memory_search", "fts5_memory_add", "fts5_memory_list",
+                         "fts5_memory_forget", "fts5_memory_stats", "fts5_memory_doctor",
+                         "fts5_memory_context"}
+        monkeypatch.setattr(plugin, "_write_approval_aktiv", lambda: True)
         names = {s["name"] for s in provider.get_tool_schemas()}
         assert names == {"fts5_memory_search", "fts5_memory_add", "fts5_memory_list",
                          "fts5_memory_forget", "fts5_memory_stats", "fts5_memory_doctor",
