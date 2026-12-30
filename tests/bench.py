@@ -227,6 +227,9 @@ def main() -> int:
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--variants", default="",
                     help="Prefetch-Varianten als hits x snippet, z.B. '6x300,4x400,3x500,2x800'")
+    ap.add_argument("--prefetch-exclude", default=None,
+                    help="prefetchExcludeOrigins fuer den Prefetch (Default aus DEFAULTS; "
+                         "'off' = Filter aus)")
     ap.add_argument("--noise", default="",
                     help="Rauschmodus: cron,bg,scout,plan,skill (oder all) — Praeambel x Position")
     ap.add_argument("--assert-noise-min", type=float, default=None,
@@ -246,14 +249,21 @@ def main() -> int:
     def topk_answerer(k: int):
         return lambda q: "\n".join(h["content"] for h in store.search(q["question"], limit=k))
 
-    def prefetch_answerer(k: int, snippet: Optional[int] = None, tokens: Optional[int] = None):
+    def prefetch_answerer(k: int, snippet: Optional[int] = None, tokens: Optional[int] = None,
+                          exclude: Optional[str] = None):
         snippet = int(plugin.DEFAULTS["snippetChars"]) if snippet is None else snippet
         # Budget immer aus DEFAULTS: sonst misst der Bench eine Konfiguration, die so
         # nicht ausgeliefert wird (der 400er-Wert war hier hart verdrahtet).
         tokens = int(plugin.DEFAULTS["prefetchTokens"]) if tokens is None else tokens
+        # 0.1.71: Log-Origin-Filter mitmessen (Default aus DEFAULTS; 'off' = leer).
+        if exclude is None:
+            exclude = str(plugin.DEFAULTS["prefetchExcludeOrigins"])
+        elif str(exclude).strip().lower() in ("off", "aus", "none"):
+            exclude = ""
         provider = plugin.Fts5MemoryProvider({
             "enabled": True, "prefetchTokens": tokens, "maxHits": k,
             "snippetChars": snippet, "minScore": 0.0, "includeSources": "",
+            "prefetchExcludeOrigins": exclude,
             # Der Bench darf das Miss-Log nicht fluten: 88 Fragen x Varianten wuerden die
             # Auswertung des echten Bedarfs unbrauchbar machen.
             "queryLog": False,
@@ -264,12 +274,12 @@ def main() -> int:
     for k in ks:
         case = {
             "fts5_topk": measure(ev, questions, topk_answerer(k)),
-            "fts5_prefetch": measure(ev, questions, prefetch_answerer(k)),
+            "fts5_prefetch": measure(ev, questions, prefetch_answerer(k, exclude=args.prefetch_exclude)),
             "always_on": measure(ev, questions, lambda q: base_text),
         }
         case["both"] = measure(
             ev, questions,
-            lambda q: prefetch_answerer(k)(q) + "\n" + base_text)
+            lambda q: prefetch_answerer(k, exclude=args.prefetch_exclude)(q) + "\n" + base_text)
         out["kcases"][f"k{k}"] = case
 
     if args.variants:
@@ -283,7 +293,7 @@ def main() -> int:
                 continue
             hits_s, _, snip_s = spec.partition("x")
             k, snip = int(hits_s), int(snip_s or "300")
-            fn = prefetch_answerer(k, snip)
+            fn = prefetch_answerer(k, snip, exclude=args.prefetch_exclude)
             m = measure(ev, questions, fn)
             blocks = [len(fn(q)) for q in questions]
             out["variants"][spec] = {
