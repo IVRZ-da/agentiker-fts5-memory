@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - standalone-Fallback (Tests, direkter I
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.1.70"
+PLUGIN_VERSION = "0.1.71"
 INDICATOR = "FTS5"
 
 # R22-B2: Zustand des Config-Lesers (None = zuletzt erfolgreich gelesen). Ein Lesefehler
@@ -67,6 +67,12 @@ DEFAULTS = {
     "snippetChars": 250,
     "toolMaxChars": 6000,  # Gesamtbudget einer fts5_memory_search-Antwort
     "includeSources": "",  # kommasepariert, leer = alle
+    # 0.1.71 (Plugin-Ökonomie): Log-Origins belegten im Replay von 40 echten
+    # Prefetch-Queries 53 von 198 Treffern (27 %: 33 session:, 20 delegation:*/plan_follow/*)
+    # — Slots im 5-Treffer/350-Token-Budget ohne Fakten (Session-Bezeichner-Listen,
+    # Delegations-Prompts, Plan-States). Praefixe (origin.startswith, case-insensitiv),
+    # Komma-Liste; leer = aus. Die Tool-Suche (fts5_memory_search) filtert NICHT.
+    "prefetchExcludeOrigins": "session:,delegation:,plan_follow/",
     "answerTypeBoost": True,  # Frage nach Port/Unit -> Treffer mit Zahl/.service bevorzugen
     # R21-27: Beide wurden von prefetch() gelesen, standen aber nicht in DEFAULTS —
     # _load_settings verwarf sie als "unbekannt", das Schema kannte sie nicht. Ein
@@ -518,6 +524,34 @@ def _erlaubte_quellen(wert: Any) -> set[str]:
     return erlaubt
 
 
+def _ausschluss_praefixe(wert: Any) -> tuple[str, ...]:
+    """``prefetchExcludeOrigins``: Komma-String ODER YAML-Liste -> Praefix-Tupel.
+
+    Verglichen wird ``origin.startswith(praefix)``, case-insensitiv. Leere Eintraege
+    fallen weg, Duplikate werden entfernt. Kaputte Eingaben (bool/Zahl) ergeben ein
+    leeres Tupel — der Prefetch laeuft dann ungefiltert weiter, statt still Recall zu
+    verlieren (ein Tippfehler darf nicht heimlich alles ausschliessen, das kann dieser
+    Filter nur mit einem leeren Praefix, und der fliegt raus).
+    """
+    if isinstance(wert, (bool, int, float)):
+        return ()
+    roh = _quellen_liste(wert)
+    if not roh:
+        return ()
+    praefixe: list[str] = []
+    for teil in roh.split(","):
+        p = teil.strip().lower()
+        if p and p not in praefixe:
+            praefixe.append(p)
+    return tuple(praefixe)
+
+
+def _origin_ausgeschlossen(origin: Any, praefixe: tuple[str, ...]) -> bool:
+    """True, wenn ``origin`` mit einem der Praefixe beginnt (case-insensitiv)."""
+    o = str(origin or "").lower()
+    return bool(o) and any(o.startswith(p) for p in praefixe)
+
+
 def _load_settings() -> dict[str, Any]:
     """Liest memory.fts5Memory aus config.yaml; jeder Fehler faellt auf Defaults zurueck."""
     global _CONFIG_FEHLER, _CONFIG_WARNUNG
@@ -563,7 +597,7 @@ def _load_settings() -> dict[str, Any]:
                     logger.warning("fts5_memory: %s — Default bleibt", exc)
                 continue
             ziel = type(DEFAULTS[key])
-            if key == "includeSources":
+            if key in ("includeSources", "prefetchExcludeOrigins"):
                 value = _quellen_liste(value)
             if isinstance(value, bool) and ziel is not bool:
                 # R18-03: bool ist int. prefetchTokens: true wurde zu 1 und schaltete
@@ -1118,6 +1152,8 @@ CONFIG_FELDER: dict[str, tuple[str, dict[str, Any]]] = {
     "toolMaxChars": ("Zeichenbudget einer Tool-Antwort",
                      {"type": "integer", "minimum": 200, "maximum": 200000, "step": 100}),
     "includeSources": ("Nur diese Quellen, Komma-Liste (leer = alle)", {"type": "text"}),
+    "prefetchExcludeOrigins": ("Prefetch: Origins mit diesen Praefixen ueberspringen "
+                              "(Komma-Liste, leer = aus)", {"type": "text"}),
     "answerTypeBoost": ("Treffer nach Antworttyp umsortieren", {"type": "boolean"}),
     # R21-27: beide wurden von prefetch() gelesen, fehlten aber hier und in DEFAULTS.
     "snippetAnchor": ("Fenster-Anker im Snippet: coverage (Termzahl) oder seltenheit",
@@ -1242,7 +1278,7 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             if wert is None:
                 abschnitt.pop(key, None)
                 continue
-            if key == "includeSources":
+            if key in ("includeSources", "prefetchExcludeOrigins"):
                 wert = _quellen_liste(wert)
             ziel = type(DEFAULTS[key])
             if ziel is bool:
@@ -1797,6 +1833,8 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
                 return ""
             kind = answer_type(query) if self._settings.get("answerTypeBoost", True) else ""
             allowed = _erlaubte_quellen(self._settings.get("includeSources"))
+            exclude = _ausschluss_praefixe(self._settings.get(
+                "prefetchExcludeOrigins", DEFAULTS["prefetchExcludeOrigins"]))
             # Der Quellenfilter wird NACH der Suche angewendet. Ohne groesseren Pool waeren
             # die besten `limit` Treffer fremder Quellen und die Antwort leer, obwohl
             # passende Eintraege existieren (gemessen: 4x memory + 3x skill, maxHits=4,
@@ -1806,6 +1844,11 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             # schnitt sie ab, bevor prefer_answer_type sie nach vorn holen konnte.
             pool = limit * 10 if kind else limit
             if allowed:
+                pool = max(pool, limit * 8)
+            if exclude:
+                # 0.1.71: dieselbe Falle wie bei includeSources — sind die besten
+                # `limit` Treffer Log-Origins, bliebe der Block leer, obwohl Fakten
+                # tiefer stehen.
                 pool = max(pool, limit * 8)
             store = self._store_instance()
             hits = store.search(query, limit=pool)
@@ -1850,6 +1893,12 @@ class Fts5MemoryProvider(_MemoryProviderBasis):
             # wurde direkt verglichen — ein Eintrag mit source='Skill' war im Tool
             # sichtbar, im automatisch injizierten Kontext aber unsichtbar.
             hits = [h for h in hits if (h.get("source") or "").lower() in allowed]
+        if exclude:
+            # 0.1.71: Log-Origins (Session-Bezeichner-Listen, Delegations-Reports,
+            # plan_follow-States) sind Suchrauschen fuer den Prefetch — 27 % der Treffer
+            # im Replay, nie eine Antwort. Vor minScore, damit die relative Schwelle
+            # gegen echte Treffer normiert. Die Tool-Suche filtert bewusst NICHT.
+            hits = [h for h in hits if not _origin_ausgeschlossen(h.get("origin"), exclude)]
         # minScore ist RELATIV zum besten Treffer (0..1): bm25 liefert Rohwerte um 1e-6,
         # ein absoluter Schwellwert wie 1.0 war damit unerreichbar und schaltete den
         # Recall komplett ab (gemessen: 0.001 -> 0 Treffer, 0.0 -> 184 Zeichen).

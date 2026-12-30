@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.71] — 2026-12-30
+
+**Plugin-Ökonomie — `prefetchExcludeOrigins`: Log-Origins fliegen aus dem Prefetch.**
+
+- Befund (Replay 40 echter Prefetch-Queries, DB-Kopie): 53/198 Treffer (27 %) kamen aus
+  `session:` (33), `delegation:*`/`plan_follow/*` (20) — Session-Bezeichner-Listen,
+  Delegations-Prompts, Plan-States; nie eine Faktenantwort, aber 5 Slots im 350-Token-Budget.
+  Eine Pfad-Query lieferte 5/5 session-Treffer.
+- Neuer Schalter `prefetchExcludeOrigins` (Default `session:,delegation:,plan_follow/`,
+  Komma-Liste oder YAML-Liste, `origin.startswith` case-insensitiv, leer = aus). Filter wirkt
+  NACH `includeSources`, VOR `minScore`; Pool waechst wie bei `includeSources` auf
+  `max(limit*8)` (sonst waere der Block bei Noise an der Spitze leer). Die Tool-Suche
+  (`fts5_memory_search`) filtert bewusst NICHT.
+- Messung A/B (`tests/bench.py`-Suite, DB-Kopie 34.964 Eintraege): 45er 97,8 % → 97,8 %
+  (Miss K07), 88er 92,0 % → 92,0 % (Misses K07 U12 F17 F18 F21 F22 F27) — kein Verlust.
+  Replay 40 echte Queries: 20/40 Bloecke aendern sich, Blockgroesse 1.125 → 1.142 chars avg
+  (Slots mit echten Treffern neu gefuellt), Log-Origin-Anteil in Top-5 53/200 → 0.
+- Config-Schema (`config_schema.py` / `CONFIG_FELDER` / `DEFAULTS`) + Setup-UI-Feld;
+  Tests in `tests/test_prefetch_exclude_origins.py` (Normalisierung, Default/leer/YAML-Liste,
+  Pool-Bump, Tool bleibt ungefiltert, leerer Block bei nur gefilterten Treffern).
+
 ## [0.1.70] — 2026-12-30
 
 **Plugin-Ökonomie — `fts5_memory_pending` nur bei aktivem `memory.write_approval`.**

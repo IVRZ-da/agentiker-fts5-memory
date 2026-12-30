@@ -72,6 +72,13 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             placeholder="skill,reference,manual",
         ),
         ProviderField(
+            key="prefetchExcludeOrigins", label="Prefetch: Origins ausschliessen",
+            kind=KIND_TEXT, default="session:,delegation:,plan_follow/",
+            description="Prefetch: Origins mit diesen Praefixen ueberspringen (Komma-Liste, leer = aus)",
+            info="Betrifft nur den automatischen Prefetch; die Tool-Suche filtert nicht.",
+            placeholder="session:,delegation:,plan_follow/",
+        ),
+        ProviderField(
             key="answerTypeBoost", label="Antworttyp-Boost", kind=KIND_BOOL, default="true",
             description="Treffer nach Antworttyp umsortieren",
         ),

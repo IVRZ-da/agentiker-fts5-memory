@@ -6,6 +6,21 @@
 > Bei 88 Fragen ist eine Frage 1,14 pp — Entscheidungen brauchen deshalb den
 > Bootstrap-Vergleich, nicht den Prozentpunkt.
 
+## Plugin-Ökonomie — Log-Origins im Prefetch (0.1.71, 2026-12-30)
+
+Replay 40 echter Prefetch-Queries (DB-Kopie, 34.964 Eintraege): 198 Top-5-Treffer, davon
+skills 131, session: 33, delegation:/plan_follow/ 20, memories 4, tool 1 — 53/198 = 27 %
+Log-Rauschen; eine Pfad-Query lieferte 5/5 session-Treffer.
+
+| Suite | alt (leer) | neu (Default exclude) | Misses |
+|---|---|---|---|
+| 45er | 97,8 % | 97,8 % | K07 (beide) |
+| 88er | 92,0 % | 92,0 % | K07 U12 F17 F18 F21 F22 F27 (beide) |
+
+Live-Replay (gleiche 40 Queries): 20/40 Bloecke aendern sich; Blockgroesse 1.125 → 1.142 chars
+avg (gefilterte Slots fuellen sich mit echten Treffern), Log-Origin-Anteil Top-5 53/200 → 0.
+Default: `prefetchExcludeOrigins = "session:,delegation:,plan_follow/"`; Tool-Suche ungefiltert.
+
 ## Plugin-Ökonomie — Eager-Tool-Fläche (0.1.70, 2026-12-30)
 
 Messung am letzten Tool-Prompt (system_prompts rowid 686, 40 Tools, 77.127 chars ≈ 19.281 Tok):
